@@ -192,21 +192,19 @@ export const KpiCards = memo(function KpiCards({
   const thinkingPct = (totals.thinkingTokens / safeOut) * 100;
   const responsePct = Math.max(0, 100 - thinkingPct);
 
-  // 3. 按模型归并等效 API 成本并保证所有模型色值互不撞色
+  // 3. 按模型家族归并等效 API 成本并保证色值与下方图表完全一致且互不撞色
   const { displayCostItems, rawModelSlicesWithColor } = useMemo(() => {
     const familyCostMap = new Map<
       string,
       { familyKey: string; label: string; color: string; costUsd: number }
     >();
     const rawSorted = [...byModel].sort((a, b) => b.estimatedCostUsd - a.estimatedCostUsd);
-    const rawDecorated = ensureDistinctColors(
-      rawSorted.map((m, idx) => {
-        const st = resolveModelStyle(m.modelName, idx);
-        return { model: m, color: st.color, shortLabel: st.shortLabel, familyKey: st.familyKey };
-      })
-    );
+    const rawStyled = rawSorted.map((m, idx) => {
+      const st = resolveModelStyle(m.modelName, idx);
+      return { model: m, color: st.color, shortLabel: st.shortLabel, familyKey: st.familyKey };
+    });
 
-    for (const item of rawDecorated) {
+    for (const item of rawStyled) {
       const cur = familyCostMap.get(item.familyKey);
       if (cur) {
         cur.costUsd += item.model.estimatedCostUsd;
@@ -222,6 +220,14 @@ export const KpiCards = memo(function KpiCards({
     const familySlices = ensureDistinctColors(
       [...familyCostMap.values()].sort((a, b) => b.costUsd - a.costUsd)
     );
+    const familyColorMap = new Map(familySlices.map((f) => [f.familyKey, f.color]));
+    const rawDecorated =
+      familySlices.length === 1 && rawStyled.length > 1
+        ? ensureDistinctColors(rawStyled)
+        : rawStyled.map((item) => ({
+            ...item,
+            color: familyColorMap.get(item.familyKey) ?? item.color,
+          }));
     const display =
       familySlices.length === 1 && rawDecorated.length > 1
         ? rawDecorated.map((item) => ({
@@ -247,8 +253,8 @@ export const KpiCards = memo(function KpiCards({
     >
       <div className="grid grid-cols-2 gap-px lg:grid-cols-4">
         {/* Cell 1: 总消耗 Token */}
-        <div className="flex min-w-0 flex-col justify-between gap-2.5 bg-[var(--theme-surface)] px-3 py-3 transition-colors hover:bg-[var(--theme-surface-elevated)]/45 sm:gap-3 sm:px-5 sm:py-4.5">
-          <div className="flex items-center justify-between gap-1.5 text-[11px] font-medium text-[var(--theme-text-muted)] sm:text-[12px]">
+        <div className="flex min-w-0 flex-col gap-2.5 bg-[var(--theme-surface)] px-3 py-3 transition-colors hover:bg-[var(--theme-surface-elevated)]/45 sm:gap-3 sm:px-5 sm:py-4.5">
+          <div className="flex h-4 items-center justify-between gap-1.5 text-[11px] font-medium text-[var(--theme-text-muted)] sm:text-[12px]">
             <span className="truncate">
               {activeModelLabel ? `${activeModelLabel}消耗` : "总消耗 Token"}
             </span>
@@ -282,7 +288,7 @@ export const KpiCards = memo(function KpiCards({
             )}
           </div>
 
-          <div className="flex items-end justify-between gap-2 sm:gap-3">
+          <div className="flex min-h-[26px] items-end justify-between gap-2 sm:min-h-[30px] sm:gap-3">
             <Tooltip>
               <TooltipTrigger asChild>
                 <span className="cursor-default text-[22px] leading-none font-semibold tracking-[-0.035em] text-[var(--theme-text)] tabular-nums sm:text-[28px] lg:text-[30px]">
@@ -315,15 +321,15 @@ export const KpiCards = memo(function KpiCards({
         </div>
 
         {/* Cell 2: Prompt 缓存命中率 */}
-        <div className="flex min-w-0 flex-col justify-between gap-2.5 bg-[var(--theme-surface)] px-3 py-3 transition-colors hover:bg-[var(--theme-surface-elevated)]/45 sm:gap-3 sm:px-5 sm:py-4.5">
-          <div className="flex items-center justify-between gap-1.5 text-[11px] font-medium text-[var(--theme-text-muted)] sm:text-[12px]">
+        <div className="flex min-w-0 flex-col gap-2.5 bg-[var(--theme-surface)] px-3 py-3 transition-colors hover:bg-[var(--theme-surface-elevated)]/45 sm:gap-3 sm:px-5 sm:py-4.5">
+          <div className="flex h-4 items-center justify-between gap-1.5 text-[11px] font-medium text-[var(--theme-text-muted)] sm:text-[12px]">
             <span className="truncate">缓存命中率</span>
             <span className="shrink-0 font-mono text-[10.5px] font-medium tabular-nums sm:text-[11px]" style={{ color: "var(--theme-chart-2)" }}>
               省 {formatUsd(totals.cacheSavedUsd)}
             </span>
           </div>
 
-          <div className="flex items-end justify-between gap-2 sm:gap-3">
+          <div className="flex min-h-[26px] items-end justify-between gap-2 sm:min-h-[30px] sm:gap-3">
             <span className="text-[22px] leading-none font-semibold tracking-[-0.035em] text-[var(--theme-text)] tabular-nums sm:text-[28px] lg:text-[30px]">
               {formatPercent(totals.cacheHitRate)}
             </span>
@@ -348,8 +354,8 @@ export const KpiCards = memo(function KpiCards({
         </div>
 
         {/* Cell 3: 输出与速率 */}
-        <div className="flex min-w-0 flex-col justify-between gap-2.5 bg-[var(--theme-surface)] px-3 py-3 transition-colors hover:bg-[var(--theme-surface-elevated)]/45 sm:gap-3 sm:px-5 sm:py-4.5">
-          <div className="flex items-center justify-between gap-1.5 text-[11px] font-medium text-[var(--theme-text-muted)] sm:text-[12px]">
+        <div className="flex min-w-0 flex-col gap-2.5 bg-[var(--theme-surface)] px-3 py-3 transition-colors hover:bg-[var(--theme-surface-elevated)]/45 sm:gap-3 sm:px-5 sm:py-4.5">
+          <div className="flex h-4 items-center justify-between gap-1.5 text-[11px] font-medium text-[var(--theme-text-muted)] sm:text-[12px]">
             <span className="truncate">输出与速率</span>
             <Tooltip>
               <TooltipTrigger asChild>
@@ -367,7 +373,7 @@ export const KpiCards = memo(function KpiCards({
             </Tooltip>
           </div>
 
-          <div className="flex items-end justify-between gap-2 sm:gap-3">
+          <div className="flex min-h-[26px] items-end justify-between gap-2 sm:min-h-[30px] sm:gap-3">
             <span className="text-[22px] leading-none font-semibold tracking-[-0.035em] text-[var(--theme-text)] tabular-nums sm:text-[28px] lg:text-[30px]">
               {formatTokens(totals.outputTokens)}
             </span>
@@ -399,8 +405,8 @@ export const KpiCards = memo(function KpiCards({
         </div>
 
         {/* Cell 4: 等效成本与分模型拆解 */}
-        <div className="flex min-w-0 flex-col justify-between gap-2.5 bg-[var(--theme-surface)] px-3 py-3 transition-colors hover:bg-[var(--theme-surface-elevated)]/45 sm:gap-3 sm:px-5 sm:py-4.5">
-          <div className="flex items-center justify-between gap-1.5 text-[11px] font-medium text-[var(--theme-text-muted)] sm:text-[12px]">
+        <div className="flex min-w-0 flex-col gap-2.5 bg-[var(--theme-surface)] px-3 py-3 transition-colors hover:bg-[var(--theme-surface-elevated)]/45 sm:gap-3 sm:px-5 sm:py-4.5">
+          <div className="flex h-4 items-center justify-between gap-1.5 text-[11px] font-medium text-[var(--theme-text-muted)] sm:text-[12px]">
             <span className="inline-flex items-center gap-1 truncate">
               等效成本
               <Tooltip>
@@ -447,7 +453,7 @@ export const KpiCards = memo(function KpiCards({
             </span>
           </div>
 
-          <div className="flex items-end justify-between gap-2 sm:gap-3">
+          <div className="flex min-h-[26px] items-end justify-between gap-2 sm:min-h-[30px] sm:gap-3">
             <span className="text-[22px] leading-none font-semibold tracking-[-0.035em] text-[var(--theme-text)] tabular-nums sm:text-[28px] lg:text-[30px]">
               {formatUsd(totals.estimatedCostUsd)}
             </span>
@@ -506,74 +512,75 @@ export const KpiCards = memo(function KpiCards({
                 ))}
               </TooltipContent>
             </Tooltip>
-
-            {isWeeklyPoolView && (
-              <div className="flex flex-wrap items-center justify-between gap-1.5 border-t border-[var(--theme-border)] pt-2 text-[10.5px] tabular-nums">
-                <label className="inline-flex shrink-0 items-center gap-1 text-[var(--theme-text-muted)]">
-                  <span>周剩</span>
-                  <Input
-                    type="text"
-                    inputMode="decimal"
-                    disabled={!canWriteWeeklyCalibration}
-                    title={
-                      calibrationSyncError
-                        ? calibrationSyncError
-                        : canWriteWeeklyCalibration
-                          ? undefined
-                          : "历史周视图或同步中仅支持只读查看，切回当前 7d 整池可修改校准"
-                    }
-                    aria-label="输入官方周剩余百分比以反算周满额"
-                    placeholder="--"
-                    value={draftPct}
-                    onChange={(e) => handleRemainingPctChange(e.target.value)}
-                    onBlur={onDraftBlur}
-                    className="h-5 w-14 rounded px-1.5 text-center font-mono text-[11px] tabular-nums"
-                  />
-                  <span>%</span>
-                </label>
-                {weeklyProjection && activeCalibration ? (
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <span className="truncate font-mono text-[10.5px] font-medium text-amber-700 dark:text-amber-300">
-                        满额 ≈ {formatUsd(weeklyProjection.fullCostUsd)} ·{" "}
-                        {formatTokens(weeklyProjection.fullTokens)}
-                      </span>
-                    </TooltipTrigger>
-                    <TooltipContent className="max-w-xs space-y-1 p-2.5 text-[11px] tabular-nums">
-                      <div className="font-medium">
-                        按官方周剩 {activeCalibration.remainingPct}% 反算（已用{" "}
-                        {Number((100 - activeCalibration.remainingPct).toFixed(1))}%）
-                      </div>
-                      <div>
-                        100% 周满额：{formatUsd(weeklyProjection.fullCostUsd)} ·{" "}
-                        {formatTokens(weeklyProjection.fullTokens)} tokens
-                      </div>
-                      <div>
-                        当前推算剩余：约 {weeklyProjection.estimatedRemainingPct.toFixed(1)}%（
-                        {formatUsd(weeklyProjection.estimatedRemainingCostUsd)} ·{" "}
-                        {formatTokens(weeklyProjection.estimatedRemainingTokens)}）
-                      </div>
-                      <div className="text-[10px] opacity-75">
-                        校准基准：{formatUsd(activeCalibration.calibratedCostUsd)} /{" "}
-                        {formatTokens(activeCalibration.calibratedTokens)}（
-                        {formatDateTime(activeCalibration.calibratedAt).slice(0, 11)}）
-                      </div>
-                    </TooltipContent>
-                  </Tooltip>
-                ) : calibrationSyncError ? (
-                  <span title={calibrationSyncError} className="truncate text-[10px] text-amber-600 dark:text-amber-400">
-                    校准同步异常（已保留本地）
-                  </span>
-                ) : (
-                  <span className="truncate text-[10px] text-[var(--theme-text-muted)]">
-                    填剩余%反算满额
-                  </span>
-                )}
-              </div>
-            )}
           </div>
         </div>
       </div>
+
+      {/* 单池 7d 周配额校准底栏（跨全宽独立成条，避免撑高第 4 格破坏双列/四列进度条齐平） */}
+      {isWeeklyPoolView && (
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-t border-[var(--theme-border)] bg-[var(--theme-surface)] px-3 py-2 text-[11px] tabular-nums sm:px-5">
+          <label className="inline-flex shrink-0 items-center gap-1.5 text-[var(--theme-text-muted)]">
+            <span>周剩</span>
+            <Input
+              type="text"
+              inputMode="decimal"
+              disabled={!canWriteWeeklyCalibration}
+              title={
+                calibrationSyncError
+                  ? calibrationSyncError
+                  : canWriteWeeklyCalibration
+                    ? undefined
+                    : "历史周视图或同步中仅支持只读查看，切回当前 7d 整池可修改校准"
+              }
+              aria-label="输入官方周剩余百分比以反算周满额"
+              placeholder="--"
+              value={draftPct}
+              onChange={(e) => handleRemainingPctChange(e.target.value)}
+              onBlur={onDraftBlur}
+              className="h-5.5 w-14 rounded px-1.5 text-center font-mono text-[11px] tabular-nums"
+            />
+            <span>%</span>
+          </label>
+          {weeklyProjection && activeCalibration ? (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <span className="truncate font-mono text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                  满额 ≈ {formatUsd(weeklyProjection.fullCostUsd)} ·{" "}
+                  {formatTokens(weeklyProjection.fullTokens)}
+                </span>
+              </TooltipTrigger>
+              <TooltipContent className="max-w-xs space-y-1 p-2.5 text-[11px] tabular-nums">
+                <div className="font-medium">
+                  按官方周剩 {activeCalibration.remainingPct}% 反算（已用{" "}
+                  {Number((100 - activeCalibration.remainingPct).toFixed(1))}%）
+                </div>
+                <div>
+                  100% 周满额：{formatUsd(weeklyProjection.fullCostUsd)} ·{" "}
+                  {formatTokens(weeklyProjection.fullTokens)} tokens
+                </div>
+                <div>
+                  当前推算剩余：约 {weeklyProjection.estimatedRemainingPct.toFixed(1)}%（
+                  {formatUsd(weeklyProjection.estimatedRemainingCostUsd)} ·{" "}
+                  {formatTokens(weeklyProjection.estimatedRemainingTokens)}）
+                </div>
+                <div className="text-[10px] opacity-75">
+                  校准基准：{formatUsd(activeCalibration.calibratedCostUsd)} /{" "}
+                  {formatTokens(activeCalibration.calibratedTokens)}（
+                  {formatDateTime(activeCalibration.calibratedAt).slice(0, 11)}）
+                </div>
+              </TooltipContent>
+            </Tooltip>
+          ) : calibrationSyncError ? (
+            <span title={calibrationSyncError} className="truncate text-[10.5px] text-amber-600 dark:text-amber-400">
+              校准同步异常（已保留本地）
+            </span>
+          ) : (
+            <span className="truncate text-[10.5px] text-[var(--theme-text-muted)]">
+              填剩余%反算满额
+            </span>
+          )}
+        </div>
+      )}
     </section>
   );
 });

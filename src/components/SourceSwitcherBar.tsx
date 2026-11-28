@@ -184,7 +184,7 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
                     </span>
                   </span>
                   {(gQuota || cQuota) && (
-                    <span className="inline-flex shrink-0 items-center gap-1.5 border-l border-[var(--theme-border)] pl-2">
+                    <span className="inline-flex min-w-[118px] shrink-0 items-center justify-between gap-1.5 border-l border-[var(--theme-border)] pl-2 sm:min-w-0 sm:justify-start">
                       {gQuota && <InlineQuotaBadge shortLabel="G" badge={gQuota} />}
                       {cQuota && <InlineQuotaBadge shortLabel="C" badge={cQuota} />}
                     </span>
