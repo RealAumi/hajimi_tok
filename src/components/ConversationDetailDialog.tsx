@@ -23,7 +23,8 @@ import {
   formatCompactGap,
   type StepCacheTtlAnnotation,
 } from "@/lib/cacheTtl";
-import { resolveModelStyle, stripModelBrandPrefix } from "@/lib/models";
+import { stripModelBrandPrefix } from "@/lib/models";
+import { resolveModelStyle } from "@/lib/modelStyle";
 import {
   buildAreaPath,
   buildLinePath,
@@ -129,14 +130,14 @@ function ConversationCacheRateChart({
   const dotRadius = chart.plotted.length <= 40 ? 2.8 : chart.plotted.length <= 100 ? 2.1 : 1.4;
 
   return (
-    <div className="min-w-0 shrink-0 rounded-lg border border-slate-200/80 bg-slate-50/70 px-3 py-2 dark:border-slate-800 dark:bg-slate-900/70">
+    <div className="min-w-0 shrink-0 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-surface-muted)]/60 px-3 py-2">
       <div className="mb-1 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11px]">
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
           <Percent className="size-3.5 shrink-0 text-emerald-500" />
-          <span className="font-semibold text-slate-800 dark:text-slate-100">
+          <span className="font-semibold text-[var(--theme-text)]">
             单步缓存命中率变化
           </span>
-          <span className="font-mono text-[10px] text-slate-500 tabular-nums dark:text-slate-400">
+          <span className="font-mono text-[10px] text-[var(--theme-text-muted)] tabular-nums">
             均 {formatPercent(overallCacheHitRate)} · 范围 {formatPercent(chart.minRate)} ~{" "}
             {formatPercent(chart.maxRate)}
           </span>
@@ -402,7 +403,7 @@ export function ConversationDetailDialog({
   // 2.1. 渲染受控弹窗主体（高密度压缩头部 + 竖屏整页可滑防明细被挤扁 + 宽屏表内独立滚动）
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="flex max-h-[92vh] w-[calc(100vw-1rem)] max-w-[calc(100vw-1rem)] flex-col gap-2 overflow-hidden border-slate-200 bg-white p-3 text-slate-900 sm:w-[calc(100vw-2rem)] sm:max-w-6xl sm:p-4 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-50">
+      <DialogContent className="flex max-h-[92vh] w-[calc(100vw-1rem)] max-w-[calc(100vw-1rem)] flex-col gap-2 overflow-hidden p-3 sm:w-[calc(100vw-2rem)] sm:max-w-6xl sm:p-4">
         <DialogHeader className="min-w-0 shrink-0 space-y-0.5 pr-6 text-left">
           <div className="flex flex-wrap items-center gap-1.5">
             <DialogTitle className="truncate text-sm font-semibold sm:text-base">
@@ -465,7 +466,7 @@ export function ConversationDetailDialog({
                 detail.contextLimit
               );
               return (
-                <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 rounded-md border border-slate-200/80 bg-slate-50/70 px-2.5 py-1.5 text-[11px] tabular-nums dark:border-slate-800 dark:bg-slate-900/70">
+                <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 rounded-md border border-[var(--theme-border)] bg-[var(--theme-surface-muted)]/60 px-2.5 py-1.5 text-[11px] tabular-nums">
                   <span title={`精确总计: ${formatExactNumber(detail.totalTokens)}`}>
                     <span className="text-slate-400">总 </span>
                     <strong className="font-semibold">{formatTokens(detail.totalTokens)}</strong>
@@ -558,10 +559,10 @@ export function ConversationDetailDialog({
             )}
 
             {/* 竖屏保证充足高度可顺滑滚动，宽屏自适应剩余高度独立滚动，逐轮默认倒序（最新在前） */}
-            <div className="min-h-[300px] min-w-0 flex-1 overflow-auto rounded-lg border border-slate-200 lg:min-h-0 dark:border-slate-800 [&_[data-slot=table-container]]:overflow-visible">
+            <div className="min-h-[300px] min-w-0 flex-1 overflow-auto rounded-lg border border-[var(--theme-border)] lg:min-h-0 [&_[data-slot=table-container]]:overflow-visible">
               <Table>
-                <TableHeader className="sticky top-0 z-10 bg-slate-50 dark:bg-slate-900">
-                  <TableRow className="border-slate-200 bg-slate-50 hover:bg-slate-50 dark:border-slate-800 dark:bg-slate-900 dark:hover:bg-slate-900">
+                <TableHeader className="sticky top-0 z-10 bg-[var(--theme-surface-elevated)]">
+                  <TableRow className="border-[var(--theme-border)] bg-[var(--theme-surface-elevated)] hover:bg-[var(--theme-surface-elevated)]">
                     <TableHead>轮次 ↓</TableHead>
                     <TableHead>时间</TableHead>
                     <TableHead>模型</TableHead>

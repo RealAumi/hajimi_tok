@@ -43,7 +43,7 @@ export interface ThemePresetMeta {
 
 export const THEME_MODE_STORAGE_KEY = "agy_theme_mode"; // 外观明暗模式持久化键
 export const THEME_PRESET_STORAGE_KEY = "agy_theme_preset"; // 主题配色方案持久化键
-export const DEFAULT_THEME_MODE: ThemeMode = "system"; // 默认跟随操作系统浅色/深色偏好
+export const DEFAULT_THEME_MODE: ThemeMode = "light"; // 默认保留清爽的白天亮色模式（仍支持随时切换深色或跟随系统）
 export const DEFAULT_THEME_PRESET: ThemePresetId = "classic"; // 默认保留经典原版（Slate + Indigo 清爽配色）
 
 const VALID_MODES = new Set<ThemeMode>(["light", "dark", "system"]);

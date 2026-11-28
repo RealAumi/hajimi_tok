@@ -119,7 +119,7 @@ export function CacheTtlPanel({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex min-w-0 flex-wrap items-center gap-2">
             <Timer className="size-3.5 shrink-0 text-emerald-500" />
-            <CardTitle className="text-sm font-semibold text-slate-900 dark:text-slate-50">
+            <CardTitle className="text-[13.5px] font-semibold tracking-tight text-[var(--theme-text)]">
               缓存 TTL
             </CardTitle>
             <Badge variant="secondary" className="h-4 px-1.5 font-mono text-[11px] tabular-nums">
@@ -276,14 +276,14 @@ export function CacheTtlPanel({
         )}
 
         {workspacesWithTtl.length > 0 && (
-          <div className="flex flex-wrap items-center gap-1.5 border-t border-slate-100 pt-1.5 text-[10.5px] dark:border-slate-800/80">
+          <div className="flex flex-wrap items-center gap-1.5 border-t border-[var(--theme-border)] pt-1.5 text-[10.5px]">
             <button
               type="button"
               onClick={() => setSelectedWs("")}
               className={`cursor-pointer rounded px-1.5 py-0.5 font-medium transition-colors ${
                 effectiveWs === ""
-                  ? "bg-indigo-600 text-white"
-                  : "bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
+                  ? "bg-[var(--theme-accent)] text-[var(--theme-accent-contrast)]"
+                  : "bg-[var(--theme-surface-elevated)] text-[var(--theme-text-secondary)] hover:text-[var(--theme-text)]"
               }`}
             >
               全部项目
@@ -307,8 +307,8 @@ export function CacheTtlPanel({
                   title={`${ws.workspaceName}：样本 ${ttl.sampleCount} 笔，最长保活 ${formatCompactGap(ttl.maxKeptGapMs)}，失效中位 ${formatCompactGap(ttl.medianExpiredGapMs ?? ttl.minExpiredGapMs)}`}
                   className={`inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 font-mono tabular-nums transition-colors ${
                     isSelected
-                      ? "bg-indigo-600 text-white"
-                      : "bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800/90 dark:text-slate-300 dark:hover:bg-slate-700"
+                      ? "bg-[var(--theme-accent)] text-[var(--theme-accent-contrast)]"
+                      : "bg-[var(--theme-surface-elevated)] text-[var(--theme-text-secondary)] hover:text-[var(--theme-text)]"
                   }`}
                 >
                   <span className="max-w-24 truncate font-sans font-medium">
@@ -317,7 +317,7 @@ export function CacheTtlPanel({
                   <span
                     className={
                       isSelected
-                        ? "text-indigo-100"
+                        ? "opacity-85"
                         : ttl.lastEventKind === "expired"
                           ? "text-rose-600 dark:text-rose-400"
                           : "text-emerald-600 dark:text-emerald-400"
@@ -328,7 +328,7 @@ export function CacheTtlPanel({
                 </button>
               );
             })}
-            <span className="ml-auto text-[10px] text-slate-400 dark:text-slate-500">
+            <span className="ml-auto text-[10px] text-[var(--theme-text-muted)]">
               {keepWarmHint}
             </span>
           </div>

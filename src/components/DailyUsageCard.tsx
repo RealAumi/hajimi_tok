@@ -11,10 +11,13 @@ import type {
   UsageTimeBucket,
 } from "@/types/telemetry";
 import {
+  extractTodayCallSummary,
   formatExactNumber,
   formatTokens,
   formatUsd,
   readStoredJson,
+  resolveDayMeta,
+  toLocalDayKey,
   writeStoredJson,
 } from "@/lib/format";
 import {
@@ -25,6 +28,8 @@ import {
 } from "@/components/ModelCallChart";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+
+export { extractTodayCallSummary, resolveDayMeta, toLocalDayKey };
 
 /** 图表时间粒度模式：按日堆叠柱状图 vs 今日单次调用节点折线 */
 type TrendGranularityMode = "7d" | "today";
@@ -80,7 +85,6 @@ const PAD_LEFT = 50; // 左侧纵轴刻度留白
 const PAD_RIGHT = 14; // 右侧留白
 const PAD_TOP = 24; // 顶部柱顶数字标签留白
 const PAD_BOTTOM = 24; // 底部日期横轴留白
-const WEEKDAY_NAMES = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
 
 /**
  * 职责：构造仅顶部带圆角、底部齐平坐标轴的柱体 SVG 路径（用于堆叠柱体统一圆角裁剪）。
@@ -106,122 +110,6 @@ function buildTopRoundedRectPath(
     `L ${x.toFixed(1)},${bottom.toFixed(1)}`,
     "Z",
   ].join(" ");
-}
-
-/**
- * 职责：将 Date 实例格式化为本地时区 YYYY-MM-DD 字符串。
- * 参数：d — Date 实例。
- * 返回值：YYYY-MM-DD 日期键。
- */
-export function toLocalDayKey(d: Date): string {
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-}
-
-/**
- * 职责：根据 YYYY-MM-DD 日期键解析本地星期标签与是否今日标记。
- * 参数：bucketKey — YYYY-MM-DD 格式日期字符串；todayKey — 今日 YYYY-MM-DD 键。
- * 返回值：包含 weekdayLabel 与 isToday 的对象。
- */
-export function resolveDayMeta(
-  bucketKey: string,
-  todayKey: string
-): { weekdayLabel: string; isToday: boolean } {
-  const isToday = bucketKey === todayKey;
-  const parts = bucketKey.split("-").map(Number);
-  if (parts.length !== 3 || parts.some((n) => Number.isNaN(n))) {
-    return { weekdayLabel: isToday ? "今日" : "", isToday };
-  }
-  const dateObj = new Date(parts[0], parts[1] - 1, parts[2]);
-  const weekday = WEEKDAY_NAMES[dateObj.getDay()] ?? "";
-  return {
-    weekdayLabel: isToday ? `今日·${weekday}` : weekday,
-    isToday,
-  };
-}
-
-/**
- * 职责：筛选自然今日的调用节点并按模型汇总，供「今日」模式折线图复用（当 callTimeline 因 nodeLimit 仅含尾部节点时，自动用 dailyTrend 今日桶补齐真实全天轮数与分模型累计值）。
- * 参数：callTimeline — 调用节点序列；byModel — 周期内分模型汇总；dailyTrend — 可选按日趋势桶。
- * 返回值：包含 todayNodes、todayByModel 与 todayTotalCalls 的对象。
- */
-export function extractTodayCallSummary(
-  callTimeline: CallNodePoint[],
-  byModel: ModelUsageBreakdown[],
-  dailyTrend?: UsageTimeBucket[]
-): { todayNodes: CallNodePoint[]; todayByModel: ModelUsageBreakdown[]; todayTotalCalls: number } {
-  const todayKey = toLocalDayKey(new Date());
-  const matchedNodes = callTimeline.filter((n) => {
-    const parsed = new Date(n.timestamp);
-    return !Number.isNaN(parsed.getTime()) && toLocalDayKey(parsed) === todayKey;
-  });
-  const todayBucket = dailyTrend?.find((b) => b.bucketKey === todayKey);
-  const todayTotalCalls = Math.max(matchedNodes.length, todayBucket?.callCount ?? 0);
-  const toBreakdown = (
-    modelName: string,
-    s: {
-      modelId?: string;
-      callCount?: number;
-      inputTokens: number;
-      cacheReadTokens: number;
-      outputTokens: number;
-      totalTokens: number;
-      estimatedCostUsd?: number;
-    }
-  ): ModelUsageBreakdown => {
-    const ref = byModel.find((item) => item.modelName === modelName);
-    const promptSum = s.inputTokens + s.cacheReadTokens;
-    return {
-      modelName,
-      modelId: s.modelId || ref?.modelId || modelName,
-      conversationCount: 0,
-      callCount: s.callCount ?? 0,
-      inputTokens: s.inputTokens,
-      cacheReadTokens: s.cacheReadTokens,
-      outputTokens: s.outputTokens,
-      thinkingTokens: 0,
-      responseTokens: 0,
-      totalTokens: s.totalTokens,
-      cacheHitRate: promptSum > 0 ? s.cacheReadTokens / promptSum : 0,
-      avgLatencyMs: 0,
-      avgOutputTps: ref?.avgOutputTps ?? 0,
-      avgStreamingTps: ref?.avgStreamingTps ?? 0,
-      estimatedCostUsd: s.estimatedCostUsd ?? 0,
-      cacheSavedUsd: 0,
-      shareOfTotalTokens: 0,
-    };
-  };
-
-  if (todayBucket?.models && todayBucket.models.length > 0 && todayBucket.callCount > matchedNodes.length) {
-    return {
-      todayNodes: matchedNodes,
-      todayByModel: todayBucket.models.map((m) => toBreakdown(m.modelName, m)),
-      todayTotalCalls,
-    };
-  }
-
-  const modelStatsMap = new Map<
-    string,
-    { inputTokens: number; cacheReadTokens: number; outputTokens: number; totalTokens: number }
-  >();
-  for (const n of matchedNodes) {
-    const cur = modelStatsMap.get(n.modelName) ?? {
-      inputTokens: 0,
-      cacheReadTokens: 0,
-      outputTokens: 0,
-      totalTokens: 0,
-    };
-    cur.inputTokens += n.inputTokens;
-    cur.cacheReadTokens += n.cacheReadTokens;
-    cur.outputTokens += n.outputTokens;
-    cur.totalTokens += n.totalTokens;
-    modelStatsMap.set(n.modelName, cur);
-  }
-  return {
-    todayNodes: matchedNodes,
-    todayByModel: [...modelStatsMap.entries()].map(([name, stats]) => toBreakdown(name, stats)),
-    todayTotalCalls,
-  };
 }
 
 /**

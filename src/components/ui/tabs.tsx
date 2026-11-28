@@ -26,11 +26,11 @@ function Tabs({
 }
 
 const tabsListVariants = cva(
-  "group/tabs-list inline-flex w-fit items-center justify-center rounded-lg p-[3px] text-slate-500 group-data-[orientation=horizontal]/tabs:h-9 group-data-[orientation=vertical]/tabs:h-fit group-data-[orientation=vertical]/tabs:flex-col data-[variant=line]:rounded-none dark:text-slate-400",
+  "group/tabs-list inline-flex w-fit items-center justify-center rounded-lg p-[3px] text-[var(--theme-text-muted)] group-data-[orientation=horizontal]/tabs:h-9 group-data-[orientation=vertical]/tabs:h-fit group-data-[orientation=vertical]/tabs:flex-col data-[variant=line]:rounded-none",
   {
     variants: {
       variant: {
-        default: "",
+        default: "border border-[var(--theme-border)] bg-[var(--theme-surface-muted)]",
         line: "gap-1 border-transparent bg-transparent",
       },
     },
@@ -58,7 +58,7 @@ function TabsTrigger({ className, ...props }: React.ComponentProps<typeof TabsPr
     <TabsPrimitive.Trigger
       data-slot="tabs-trigger"
       className={cn(
-        "relative inline-flex h-[calc(100%-1px)] flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-md border border-transparent px-2.5 py-1 text-xs font-medium whitespace-nowrap text-slate-600 transition-all hover:text-slate-950 focus-visible:ring-[3px] focus-visible:ring-[var(--theme-accent-soft)] disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-3.5 dark:text-slate-400 dark:hover:text-slate-100",
+        "relative inline-flex h-[calc(100%-1px)] flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-md border border-transparent px-2.5 py-1 text-xs font-medium whitespace-nowrap text-[var(--theme-text-muted)] transition-all hover:text-[var(--theme-text)] focus-visible:ring-[3px] focus-visible:ring-[var(--theme-accent-soft)] disabled:pointer-events-none disabled:opacity-50 data-[state=active]:border-[var(--theme-accent-border)] data-[state=active]:bg-[var(--theme-accent-soft)] data-[state=active]:text-[var(--theme-accent-ink)] data-[state=active]:shadow-2xs [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-3.5",
         className
       )}
       {...props}

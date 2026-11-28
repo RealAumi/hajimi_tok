@@ -20,7 +20,8 @@ import {
 } from "@/lib/format";
 import { groupByMainConversation, type MainConversationGroup } from "@/lib/conversationGroups";
 import { formatCompactGap, resolveLiveCacheWarmth } from "@/lib/cacheTtl";
-import { resolveModelStyle, stripModelBrandPrefix } from "@/lib/models";
+import { stripModelBrandPrefix } from "@/lib/models";
+import { resolveModelStyle } from "@/lib/modelStyle";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";

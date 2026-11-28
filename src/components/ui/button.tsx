@@ -19,11 +19,11 @@ const buttonVariants = cva(
         destructive:
           "bg-red-500 text-white hover:bg-red-500/90 focus-visible:ring-red-500/20 dark:bg-red-900 dark:hover:bg-red-900/90 dark:focus-visible:ring-red-900/40",
         outline:
-          "border text-slate-800 shadow-xs hover:text-slate-950 dark:text-slate-100 dark:hover:text-slate-50",
+          "border border-[var(--theme-border)] bg-[var(--theme-surface-solid)] text-[var(--theme-text)] shadow-xs hover:border-[var(--theme-border-strong)] hover:bg-[var(--theme-surface-elevated)]",
         secondary:
-          "bg-[var(--theme-surface-muted)] text-slate-900 hover:opacity-90 dark:text-slate-50",
+          "bg-[var(--theme-surface-muted)] text-[var(--theme-text)] hover:opacity-90",
         ghost:
-          "hover:bg-[var(--theme-surface-muted)] hover:text-slate-900 dark:hover:text-slate-50",
+          "text-[var(--theme-text-secondary)] hover:bg-[var(--theme-surface-muted)] hover:text-[var(--theme-text)]",
         link: "text-[var(--theme-accent-ink)] underline-offset-4 hover:underline",
       },
       size: {

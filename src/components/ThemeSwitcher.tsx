@@ -4,7 +4,7 @@
  * Pos: 全局顶栏外观定制入口组件，供主看板（App.tsx）与重置日历页（ResetCalendarPage.tsx）共同复用（src/components/ThemeSwitcher.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
-import { useEffect, useId, useRef, useState } from "react";
+import { type CSSProperties, useEffect, useId, useRef, useState } from "react";
 import { Check, Monitor, Moon, Palette, Sun } from "lucide-react";
 import {
   THEME_PRESETS,
@@ -30,18 +30,26 @@ const MODE_OPTIONS: ReadonlyArray<{
 ];
 
 /**
- * 职责：渲染顶栏「外观与主题」弹出面板与「一键明暗切换」快捷按钮，支持 3 种明暗模式与 6 套鲜明辨识度整站主题实时预览切换。
- * 思路：每张主题预览卡真实还原该主题的画布底色、卡片材质、圆角几何与 4 色数据图表缩略条，一眼区分 6 套风格世界。
+ * 职责：渲染顶栏「外观与主题」弹出面板与「一键明暗切换」快捷按钮，支持 3 种明暗模式与经典原版（默认）+ 6 套整站主题实时预览切换。
+ * 思路：每张主题预览卡真实还原该主题的画布底色、卡片材质、圆角几何与 4 色数据图表缩略条；移动端（<640px）自动以视口安全居中浮层展示，杜绝窄屏裁切出屏。
  * 参数：props — theme 主题控制器实例。
  * 返回值：顶栏右侧主题操作按钮组节点。
  */
 export function ThemeSwitcher({ theme }: ThemeSwitcherProps) {
   const [open, setOpen] = useState(false);
+  const [panelTop, setPanelTop] = useState(64);
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const panelId = useId();
 
   useEffect(() => {
     if (!open) return;
+    const syncTop = () => {
+      const rect = wrapRef.current?.getBoundingClientRect();
+      if (rect) {
+        setPanelTop(Math.max(48, Math.round(rect.bottom + 8)));
+      }
+    };
+    syncTop();
     const onPointerDown = (event: MouseEvent) => {
       if (wrapRef.current && !wrapRef.current.contains(event.target as Node)) {
         setOpen(false);
@@ -50,9 +58,11 @@ export function ThemeSwitcher({ theme }: ThemeSwitcherProps) {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") setOpen(false);
     };
+    window.addEventListener("resize", syncTop);
     document.addEventListener("mousedown", onPointerDown);
     document.addEventListener("keydown", onKeyDown);
     return () => {
+      window.removeEventListener("resize", syncTop);
       document.removeEventListener("mousedown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown);
     };
@@ -64,7 +74,7 @@ export function ThemeSwitcher({ theme }: ThemeSwitcherProps) {
     : theme.presetMeta.swatches.accent;
 
   return (
-    <div ref={wrapRef} className="relative flex items-center gap-1.5">
+    <div ref={wrapRef} className="relative flex shrink-0 items-center gap-1.5">
       <Tooltip>
         <TooltipTrigger asChild>
           <Button
@@ -76,13 +86,13 @@ export function ThemeSwitcher({ theme }: ThemeSwitcherProps) {
             aria-controls={panelId}
             aria-haspopup="dialog"
             onClick={() => setOpen((prev) => !prev)}
-            className="h-8 gap-2 px-2.5 text-xs font-medium"
+            className="relative h-7 w-7 p-0 text-xs font-medium sm:h-8 sm:w-8 lg:w-auto lg:gap-1.5 lg:px-2.5"
           >
             <span
-              className="size-2.5 shrink-0 rounded-full ring-1 ring-black/15 dark:ring-white/25"
+              className="absolute top-1 right-1 size-1.5 rounded-full lg:static lg:size-2 lg:shrink-0 lg:ring-1 lg:ring-black/15 dark:lg:ring-white/25"
               style={{ backgroundColor: activeSwatchColor }}
             />
-            <Palette className="size-3.5 shrink-0 text-[var(--theme-text-muted)]" />
+            <Palette className="size-3.5 shrink-0 text-[var(--theme-text-secondary)]" />
             <span className="hidden lg:inline">{theme.presetMeta.name}</span>
           </Button>
         </TooltipTrigger>
@@ -99,7 +109,7 @@ export function ThemeSwitcher({ theme }: ThemeSwitcherProps) {
             size="xs"
             aria-label={isDark ? "切换至浅色模式" : "切换至深色模式"}
             onClick={theme.toggleQuickMode}
-            className="h-8 w-8 p-0"
+            className="h-7 w-7 p-0 sm:h-8 sm:w-8"
           >
             {isDark ? (
               <Sun className="size-3.5 text-amber-400" />
@@ -116,7 +126,8 @@ export function ThemeSwitcher({ theme }: ThemeSwitcherProps) {
           id={panelId}
           role="dialog"
           aria-label="主题与外观设置"
-          className="theme-surface-solid absolute top-full right-0 z-50 mt-2 w-[328px] border p-4 sm:w-[368px]"
+          style={{ "--ts-top": `${panelTop}px` } as CSSProperties}
+          className="theme-surface-solid fixed inset-x-3 top-[var(--ts-top)] z-50 max-h-[calc(100dvh-var(--ts-top)-12px)] overflow-y-auto border p-3.5 sm:absolute sm:inset-x-auto sm:top-full sm:right-0 sm:mt-2 sm:max-h-[calc(100dvh-5rem)] sm:w-[368px] sm:p-4"
         >
           {/* 1.1. 标题与当前生效标识 */}
           <div className="mb-3.5 flex items-center justify-between gap-2">
@@ -375,7 +386,7 @@ export function ThemeSwitcher({ theme }: ThemeSwitcherProps) {
                             className="flex size-4 shrink-0 items-center justify-center rounded-full"
                             style={{
                               backgroundColor: previewAccent,
-                              color: isDark ? "#09090b" : "#ffffff",
+                              color: "var(--theme-accent-contrast)",
                             }}
                           >
                             <Check className="size-2.5 stroke-[2.8]" />

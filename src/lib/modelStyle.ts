@@ -97,13 +97,13 @@ export function resolveModelStyle(modelName: string, fallbackIndex: number): Mod
           : lower.includes("neon") && lower.includes("low")
             ? "var(--theme-chart-4)"
             : lower.includes("neon")
-              ? "var(--theme-chart-6)"
+              ? "var(--theme-chart-7)"
               : lower.includes("carbon")
-                ? "var(--theme-chart-2)"
+                ? "var(--theme-chart-5)"
                 : lower.includes("argon")
-                  ? "var(--theme-chart-5)"
+                  ? "var(--theme-chart-2)"
                   : lower.includes("hydrogen")
-                    ? "var(--theme-chart-7)"
+                    ? "var(--theme-chart-1)"
                     : "var(--theme-chart-8)";
     return {
       familyKey: stripped.toLowerCase(),

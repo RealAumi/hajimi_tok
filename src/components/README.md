@@ -11,5 +11,5 @@
 - `ConversationExplorer.tsx`｜主会话折叠表、表头直点排序、首屏分页展开与缓存仍热筛选
 - `ConversationDetailDialog.tsx`｜单会话缓存曲线、所属账号标记与逐轮倒序明细弹窗
 - `ResetCalendarPage.tsx`｜`/calendar` 配额重置月历与在线登记页（支持按账号切换）
-- `ThemeSwitcher.tsx`｜顶栏主题配色面板弹窗（6 套主题色卡实时预览 + 浅色/深色/跟随系统）与一键明暗切换控件
+- `ThemeSwitcher.tsx`｜顶栏主题配色面板弹窗（经典原版默认 + 6 套主题色卡实时预览、浅色/深色/跟随系统、移动端视口安全定位）与一键明暗切换控件
 - `ui/`｜`shadcn/ui` 基础无障碍组件

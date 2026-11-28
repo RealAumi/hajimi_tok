@@ -20,7 +20,7 @@ import { ensureDistinctColors, resolveModelStyle } from "../src/lib/modelStyle";
 
 describe("theme system & virtual CSS tokens", () => {
   it("normalizes theme mode and architectural presets with legacy migration", () => {
-    expect(DEFAULT_THEME_MODE).toBe("system");
+    expect(DEFAULT_THEME_MODE).toBe("light");
     expect(DEFAULT_THEME_PRESET).toBe("classic");
 
     expect(normalizeThemeMode("light")).toBe("light");
@@ -129,6 +129,10 @@ describe("model style & distinct chart palette resolution", () => {
     expect(medium.shortLabel).toBe("Neon Medium");
     expect(base.shortLabel).toBe("Neon");
     expect(new Set([high.color, medium.color, base.color]).size).toBe(3);
+    // 基础 Neon（含去除 (XHigh) 后缀）不得映射到告警红槽位 --theme-chart-6
+    const xhigh = resolveModelStyle("Gemini 4 Neon (XHigh)", 0);
+    expect(xhigh.shortLabel).toBe("Neon");
+    expect(xhigh.color).toBe("var(--theme-chart-7)");
   });
 
   it("deduplicates colliding series colors with ensureDistinctColors", () => {

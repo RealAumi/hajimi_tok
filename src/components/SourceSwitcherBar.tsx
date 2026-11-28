@@ -5,7 +5,7 @@
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { memo } from "react";
-import { Info, Layers, Monitor, Users } from "lucide-react";
+import { Layers, Monitor, Users } from "lucide-react";
 import type { DataSourceInfo, SourcePoolQuotaBadge } from "@/types/telemetry";
 import { formatDateTime, formatPercent, formatTokens, formatUsd } from "@/lib/format";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -80,9 +80,9 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
   return (
     <section
       aria-label="多账号数据源切换"
-      className="theme-account-rail flex flex-wrap items-center justify-between gap-2 rounded-xl border px-2 py-1.5"
+      className="theme-account-rail flex flex-col gap-1 rounded-xl border p-1.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-2 sm:px-2"
     >
-      <div className="flex min-w-0 flex-wrap items-center gap-1">
+      <div className="flex min-w-0 flex-col gap-1 sm:flex-row sm:flex-wrap sm:items-center">
         {/* 全部账号汇总切换项 */}
         <Tooltip>
           <TooltipTrigger asChild>
@@ -90,24 +90,32 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
               type="button"
               aria-pressed={isAllActive}
               onClick={() => onSelectSource("all")}
-              className={`inline-flex h-8 cursor-pointer items-center gap-2 rounded-lg border px-2.5 text-xs transition-all tabular-nums ${
+              className={`inline-flex h-8 w-full cursor-pointer items-center justify-between gap-2 rounded-lg border px-2.5 text-xs transition-all tabular-nums sm:w-auto sm:justify-start ${
                 isAllActive
                   ? "border-[var(--theme-accent-border)] bg-[var(--theme-accent-soft)] font-semibold text-[var(--theme-text)] shadow-[0_1px_2px_rgba(0,0,0,0.04)]"
                   : "border-transparent text-[var(--theme-text-secondary)] hover:bg-[var(--theme-surface-elevated)] hover:text-[var(--theme-text)]"
               }`}
             >
-              <span
-                className={`size-1.5 shrink-0 rounded-full ${
-                  isAllActive ? "bg-[var(--theme-accent)]" : "bg-[var(--theme-border-strong)]"
-                }`}
-              />
-              <Users className="size-3.5 shrink-0 text-[var(--theme-text-muted)]" />
-              <span>全部账号</span>
-              <span className="font-mono text-[10.5px] text-[var(--theme-text-muted)]">
-                {sources.length}源
+              <span className="inline-flex min-w-0 items-center gap-2">
+                <span
+                  className={`size-1.5 shrink-0 rounded-full ${
+                    isAllActive ? "bg-[var(--theme-accent)]" : "bg-[var(--theme-border-strong)]"
+                  }`}
+                />
+                <Users className="size-3.5 shrink-0 text-[var(--theme-text-muted)]" />
+                <span>全部账号</span>
+                <span className="font-mono text-[10.5px] text-[var(--theme-text-muted)]">
+                  {sources.length}源
+                </span>
+              </span>
+              <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-[11px] font-medium text-[var(--theme-text-secondary)] sm:hidden">
+                <span className="text-[var(--theme-text)]">{formatUsd(allCostUsd)}</span>
+                <span className="text-[10px] text-[var(--theme-text-muted)]">
+                  今日 {formatUsd(allTodayCostUsd)}
+                </span>
               </span>
               {!isAllActive && (
-                <span className="font-mono text-[11px] font-medium text-[var(--theme-text-secondary)]">
+                <span className="hidden font-mono text-[11px] font-medium text-[var(--theme-text-secondary)] sm:inline">
                   {formatUsd(allCostUsd)}
                 </span>
               )}
@@ -127,7 +135,7 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
 
         <span className="mx-0.5 hidden h-4 w-px bg-[var(--theme-border)] sm:inline-block" />
 
-        {/* 各独立账号切换项 */}
+        {/* 各独立账号切换项（桌面单行紧凑，手机端同样直览费用与 G/C 周剩余配额） */}
         {sources.map((src) => {
           const active = activeSource === src.id;
           const isMergedT3Native = Boolean(
@@ -150,31 +158,33 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
                   type="button"
                   aria-pressed={active}
                   onClick={() => onSelectSource(src.id)}
-                  className={`inline-flex h-8 max-w-full cursor-pointer items-center gap-2 rounded-lg border px-2.5 text-xs transition-all tabular-nums ${
+                  className={`inline-flex h-8 w-full max-w-full cursor-pointer items-center justify-between gap-2 rounded-lg border px-2.5 text-xs transition-all tabular-nums sm:w-auto sm:justify-start ${
                     active
                       ? "border-[var(--theme-accent-border)] bg-[var(--theme-accent-soft)] font-semibold text-[var(--theme-text)] shadow-[0_1px_2px_rgba(0,0,0,0.04)]"
                       : "border-transparent text-[var(--theme-text-secondary)] hover:bg-[var(--theme-surface-elevated)] hover:text-[var(--theme-text)]"
                   }`}
                 >
-                  <span
-                    className={`size-1.5 shrink-0 rounded-full ${
-                      active ? "bg-[var(--theme-accent)]" : "bg-[var(--theme-border-strong)]"
-                    }`}
-                  />
-                  {src.kind === "t3" ? (
-                    <Layers className="size-3.5 shrink-0 text-[var(--theme-text-muted)]" />
-                  ) : (
-                    <Monitor className="size-3.5 shrink-0 text-[var(--theme-text-muted)]" />
-                  )}
-                  <span className="max-w-[150px] truncate">{src.label}</span>
-                  <span className="hidden rounded bg-[var(--theme-surface-elevated)] px-1 py-0.5 font-mono text-[9.5px] leading-none text-[var(--theme-text-muted)] sm:inline">
-                    {kindLabel}
-                  </span>
-                  <span className="font-mono text-[11px] font-medium text-[var(--theme-text)]">
-                    {formatUsd(src.estimatedCostUsd)}
+                  <span className="inline-flex min-w-0 items-center gap-1.5 sm:gap-2">
+                    <span
+                      className={`size-1.5 shrink-0 rounded-full ${
+                        active ? "bg-[var(--theme-accent)]" : "bg-[var(--theme-border-strong)]"
+                      }`}
+                    />
+                    {src.kind === "t3" ? (
+                      <Layers className="size-3.5 shrink-0 text-[var(--theme-text-muted)]" />
+                    ) : (
+                      <Monitor className="size-3.5 shrink-0 text-[var(--theme-text-muted)]" />
+                    )}
+                    <span className="max-w-[116px] truncate sm:max-w-[150px]">{src.label}</span>
+                    <span className="hidden rounded bg-[var(--theme-surface-elevated)] px-1 py-0.5 font-mono text-[9.5px] leading-none text-[var(--theme-text-muted)] sm:inline">
+                      {kindLabel}
+                    </span>
+                    <span className="font-mono text-[11px] font-medium text-[var(--theme-text)]">
+                      {formatUsd(src.estimatedCostUsd)}
+                    </span>
                   </span>
                   {(gQuota || cQuota) && (
-                    <span className="hidden items-center gap-1.5 border-l border-[var(--theme-border)] pl-2 md:inline-flex">
+                    <span className="inline-flex shrink-0 items-center gap-1.5 border-l border-[var(--theme-border)] pl-2">
                       {gQuota && <InlineQuotaBadge shortLabel="G" badge={gQuota} />}
                       {cQuota && <InlineQuotaBadge shortLabel="C" badge={cQuota} />}
                     </span>
@@ -204,23 +214,6 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
           );
         })}
       </div>
-
-      {/* 右侧极简状态提示（仅桌面宽屏显示，零垂直占用） */}
-      {isAllActive && (
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <span className="hidden cursor-default items-center gap-1 pr-1.5 text-[11px] text-[var(--theme-text-muted)] xl:inline-flex">
-              <Info className="size-3 shrink-0 opacity-75" />
-              <span>点选单账号查独立配额</span>
-            </span>
-          </TooltipTrigger>
-          <TooltipContent className="max-w-xs text-[11px]">
-            {hasMergedAccount
-              ? "当前为本机多账号合并视图（同账号的 T3 与原生目录已自动归并），点选单个账号可查看独立 5h / 7d 窗口与周校准。"
-              : "当前为本机多账号合并视图，点选左侧单个账号可查看其独立 5h / 7d 配额窗口与周校准。"}
-          </TooltipContent>
-        </Tooltip>
-      )}
     </section>
   );
 });

@@ -263,7 +263,7 @@ export function ChartFloatingTooltip({
   return (
     <div
       style={{ left: `${left}px`, top: `${top}px`, width: `${width}px` }}
-      className="pointer-events-none absolute z-20 rounded-lg border border-slate-200 bg-white/95 p-2 text-[11px] shadow-md backdrop-blur-xs dark:border-slate-700 dark:bg-slate-900/95"
+      className="theme-popover-surface pointer-events-none absolute z-20 rounded-lg border p-2 text-[11px] backdrop-blur-xs"
     >
       {children}
     </div>
@@ -324,7 +324,7 @@ export function ChartEmptyBox({ message, height = 152 }: { message: string; heig
   return (
     <div
       style={{ height: `${height}px` }}
-      className="flex items-center justify-center rounded-md border border-dashed border-slate-200 text-xs text-slate-400 dark:border-slate-800 dark:text-slate-500"
+      className="flex items-center justify-center rounded-md border border-dashed border-[var(--theme-border)] text-xs text-[var(--theme-text-muted)]"
     >
       {message}
     </div>

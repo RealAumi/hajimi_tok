@@ -86,7 +86,7 @@ function MiniSparkline({
       viewBox={`0 0 ${w} ${h}`}
       role="img"
       aria-label={label}
-      className="shrink-0 overflow-visible opacity-90"
+      className="hidden shrink-0 overflow-visible opacity-90 sm:block"
     >
       <defs>
         <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
@@ -245,17 +245,17 @@ export const KpiCards = memo(function KpiCards({
       aria-label="核心 Token 消耗指标概览"
       className="theme-kpi-strip overflow-hidden border border-[var(--theme-border)] bg-[var(--theme-border)] shadow-[var(--theme-shadow-card)]"
     >
-      <div className="grid grid-cols-1 gap-px sm:grid-cols-2 lg:grid-cols-4">
+      <div className="grid grid-cols-2 gap-px lg:grid-cols-4">
         {/* Cell 1: 总消耗 Token */}
-        <div className="flex min-w-0 flex-col justify-between gap-3 bg-[var(--theme-surface)] px-5 py-4.5 transition-colors hover:bg-[var(--theme-surface-elevated)]/45">
-          <div className="flex items-center justify-between gap-2 text-[12px] font-medium text-[var(--theme-text-muted)]">
+        <div className="flex min-w-0 flex-col justify-between gap-2.5 bg-[var(--theme-surface)] px-3 py-3 transition-colors hover:bg-[var(--theme-surface-elevated)]/45 sm:gap-3 sm:px-5 sm:py-4.5">
+          <div className="flex items-center justify-between gap-1.5 text-[11px] font-medium text-[var(--theme-text-muted)] sm:text-[12px]">
             <span className="truncate">
               {activeModelLabel ? `${activeModelLabel}消耗` : "总消耗 Token"}
             </span>
             {quotaWindow ? (
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <span className="cursor-default font-mono text-[11px] text-[var(--theme-accent-ink)] tabular-nums">
+                  <span className="shrink-0 cursor-default font-mono text-[10.5px] text-[var(--theme-accent-ink)] tabular-nums sm:text-[11px]">
                     {quotaWindow.mode === "5h" || quotaWindow.mode === "prev-5h"
                       ? `7d ${formatTokens(quotaWindow.active7dTokens)}`
                       : `5h ${formatTokens(quotaWindow.active5hTokens)}`}
@@ -276,16 +276,16 @@ export const KpiCards = memo(function KpiCards({
                 </TooltipContent>
               </Tooltip>
             ) : (
-              <span className="font-mono text-[11px] text-[var(--theme-accent-ink)] tabular-nums">
+              <span className="shrink-0 font-mono text-[10.5px] text-[var(--theme-accent-ink)] tabular-nums sm:text-[11px]">
                 今日 {formatTokens(totals.todayTotalTokens)}
               </span>
             )}
           </div>
 
-          <div className="flex items-end justify-between gap-3">
+          <div className="flex items-end justify-between gap-2 sm:gap-3">
             <Tooltip>
               <TooltipTrigger asChild>
-                <span className="cursor-default text-[28px] leading-none font-semibold tracking-[-0.035em] text-[var(--theme-text)] tabular-nums sm:text-[30px]">
+                <span className="cursor-default text-[22px] leading-none font-semibold tracking-[-0.035em] text-[var(--theme-text)] tabular-nums sm:text-[28px] lg:text-[30px]">
                   {formatTokens(totals.totalTokens)}
                 </span>
               </TooltipTrigger>
@@ -300,7 +300,7 @@ export const KpiCards = memo(function KpiCards({
               <div style={{ width: `${inputPct}%`, backgroundColor: "var(--theme-chart-1)" }} className="transition-all duration-300" />
               <div style={{ width: `${outputPct}%`, backgroundColor: "var(--theme-chart-4)" }} className="transition-all duration-300" />
             </div>
-            <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 font-mono text-[10.5px] text-[var(--theme-text-muted)] tabular-nums">
+            <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 font-mono text-[10px] text-[var(--theme-text-muted)] tabular-nums sm:text-[10.5px]">
               <span className="inline-flex items-center gap-1">
                 <i className="size-1.5 rounded-full" style={{ backgroundColor: "var(--theme-chart-2)" }} />缓 {formatTokens(totals.cacheReadTokens)}
               </span>
@@ -315,16 +315,16 @@ export const KpiCards = memo(function KpiCards({
         </div>
 
         {/* Cell 2: Prompt 缓存命中率 */}
-        <div className="flex min-w-0 flex-col justify-between gap-3 bg-[var(--theme-surface)] px-5 py-4.5 transition-colors hover:bg-[var(--theme-surface-elevated)]/45">
-          <div className="flex items-center justify-between gap-2 text-[12px] font-medium text-[var(--theme-text-muted)]">
+        <div className="flex min-w-0 flex-col justify-between gap-2.5 bg-[var(--theme-surface)] px-3 py-3 transition-colors hover:bg-[var(--theme-surface-elevated)]/45 sm:gap-3 sm:px-5 sm:py-4.5">
+          <div className="flex items-center justify-between gap-1.5 text-[11px] font-medium text-[var(--theme-text-muted)] sm:text-[12px]">
             <span className="truncate">缓存命中率</span>
-            <span className="font-mono text-[11px] font-medium tabular-nums" style={{ color: "var(--theme-chart-2)" }}>
+            <span className="shrink-0 font-mono text-[10.5px] font-medium tabular-nums sm:text-[11px]" style={{ color: "var(--theme-chart-2)" }}>
               省 {formatUsd(totals.cacheSavedUsd)}
             </span>
           </div>
 
-          <div className="flex items-end justify-between gap-3">
-            <span className="text-[28px] leading-none font-semibold tracking-[-0.035em] text-[var(--theme-text)] tabular-nums sm:text-[30px]">
+          <div className="flex items-end justify-between gap-2 sm:gap-3">
+            <span className="text-[22px] leading-none font-semibold tracking-[-0.035em] text-[var(--theme-text)] tabular-nums sm:text-[28px] lg:text-[30px]">
               {formatPercent(totals.cacheHitRate)}
             </span>
             <MiniSparkline values={cacheSpark} color="var(--theme-chart-2)" label="每日缓存命中率走势" />
@@ -340,7 +340,7 @@ export const KpiCards = memo(function KpiCards({
                 className="h-full rounded-full transition-all duration-300"
               />
             </div>
-            <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 font-mono text-[10.5px] text-[var(--theme-text-muted)] tabular-nums">
+            <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 font-mono text-[10px] text-[var(--theme-text-muted)] tabular-nums sm:text-[10.5px]">
               <span>命中 {formatTokens(totals.cacheReadTokens)}</span>
               <span>新增 {formatTokens(totals.inputTokens)}</span>
             </div>
@@ -348,12 +348,12 @@ export const KpiCards = memo(function KpiCards({
         </div>
 
         {/* Cell 3: 输出与速率 */}
-        <div className="flex min-w-0 flex-col justify-between gap-3 bg-[var(--theme-surface)] px-5 py-4.5 transition-colors hover:bg-[var(--theme-surface-elevated)]/45">
-          <div className="flex items-center justify-between gap-2 text-[12px] font-medium text-[var(--theme-text-muted)]">
+        <div className="flex min-w-0 flex-col justify-between gap-2.5 bg-[var(--theme-surface)] px-3 py-3 transition-colors hover:bg-[var(--theme-surface-elevated)]/45 sm:gap-3 sm:px-5 sm:py-4.5">
+          <div className="flex items-center justify-between gap-1.5 text-[11px] font-medium text-[var(--theme-text-muted)] sm:text-[12px]">
             <span className="truncate">输出与速率</span>
             <Tooltip>
               <TooltipTrigger asChild>
-                <span className="cursor-default font-mono text-[11px] font-medium tabular-nums" style={{ color: "var(--theme-chart-3)" }}>
+                <span className="shrink-0 cursor-default font-mono text-[10.5px] font-medium tabular-nums sm:text-[11px]" style={{ color: "var(--theme-chart-3)" }}>
                   {totals.avgOutputTps > 0
                     ? `${totals.avgOutputTps.toFixed(1)} tok/s`
                     : `思考 ${totals.outputTokens > 0 ? `${thinkingPct.toFixed(0)}%` : "0%"}`}
@@ -367,8 +367,8 @@ export const KpiCards = memo(function KpiCards({
             </Tooltip>
           </div>
 
-          <div className="flex items-end justify-between gap-3">
-            <span className="text-[28px] leading-none font-semibold tracking-[-0.035em] text-[var(--theme-text)] tabular-nums sm:text-[30px]">
+          <div className="flex items-end justify-between gap-2 sm:gap-3">
+            <span className="text-[22px] leading-none font-semibold tracking-[-0.035em] text-[var(--theme-text)] tabular-nums sm:text-[28px] lg:text-[30px]">
               {formatTokens(totals.outputTokens)}
             </span>
             <MiniSparkline values={tpsSpark} color="var(--theme-chart-3)" label="近期输出速率走势" />
@@ -385,7 +385,7 @@ export const KpiCards = memo(function KpiCards({
                 className="transition-all duration-300"
               />
             </div>
-            <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 font-mono text-[10.5px] text-[var(--theme-text-muted)] tabular-nums">
+            <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 font-mono text-[10px] text-[var(--theme-text-muted)] tabular-nums sm:text-[10.5px]">
               <span className="inline-flex items-center gap-1">
                 <i className="size-1.5 rounded-full" style={{ backgroundColor: "var(--theme-chart-3)" }} />
                 思考 {formatTokens(totals.thinkingTokens)}
@@ -399,8 +399,8 @@ export const KpiCards = memo(function KpiCards({
         </div>
 
         {/* Cell 4: 等效成本与分模型拆解 */}
-        <div className="flex min-w-0 flex-col justify-between gap-3 bg-[var(--theme-surface)] px-5 py-4.5 transition-colors hover:bg-[var(--theme-surface-elevated)]/45">
-          <div className="flex items-center justify-between gap-1.5 text-[12px] font-medium text-[var(--theme-text-muted)]">
+        <div className="flex min-w-0 flex-col justify-between gap-2.5 bg-[var(--theme-surface)] px-3 py-3 transition-colors hover:bg-[var(--theme-surface-elevated)]/45 sm:gap-3 sm:px-5 sm:py-4.5">
+          <div className="flex items-center justify-between gap-1.5 text-[11px] font-medium text-[var(--theme-text-muted)] sm:text-[12px]">
             <span className="inline-flex items-center gap-1 truncate">
               等效成本
               <Tooltip>
@@ -442,13 +442,13 @@ export const KpiCards = memo(function KpiCards({
                 </TooltipContent>
               </Tooltip>
             </span>
-            <span className="font-mono text-[11px] font-medium tabular-nums" style={{ color: "var(--theme-chart-4)" }}>
+            <span className="shrink-0 font-mono text-[10.5px] font-medium tabular-nums sm:text-[11px]" style={{ color: "var(--theme-chart-4)" }}>
               今日 {formatUsd(totals.todayEstimatedCostUsd)}
             </span>
           </div>
 
-          <div className="flex items-end justify-between gap-3">
-            <span className="text-[28px] leading-none font-semibold tracking-[-0.035em] text-[var(--theme-text)] tabular-nums sm:text-[30px]">
+          <div className="flex items-end justify-between gap-2 sm:gap-3">
+            <span className="text-[22px] leading-none font-semibold tracking-[-0.035em] text-[var(--theme-text)] tabular-nums sm:text-[28px] lg:text-[30px]">
               {formatUsd(totals.estimatedCostUsd)}
             </span>
             <MiniSparkline values={costSpark} color="var(--theme-chart-4)" label="每日等效成本走势" />
@@ -473,23 +473,21 @@ export const KpiCards = memo(function KpiCards({
 
             <Tooltip>
               <TooltipTrigger asChild>
-                <div className="flex cursor-default items-center justify-between gap-2 font-mono text-[10.5px] leading-tight text-[var(--theme-text-muted)] tabular-nums">
+                <div className="flex cursor-default flex-wrap items-center justify-between gap-x-2 gap-y-0.5 font-mono text-[10px] leading-tight text-[var(--theme-text-muted)] tabular-nums sm:text-[10.5px]">
                   {displayCostItems.length > 0 ? (
-                    <span className="inline-flex min-w-0 items-center gap-2 truncate">
-                      {displayCostItems.slice(0, 2).map((item) => (
-                        <span key={item.key} className="inline-flex items-center gap-1 whitespace-nowrap">
-                          <span style={{ backgroundColor: item.color }} className="inline-block size-1.5 shrink-0 rounded-full" />
-                          <span className="max-w-[78px] truncate">{item.label}</span>
-                          <span className="font-medium text-[var(--theme-text-secondary)]">
-                            {formatUsd(item.costUsd)}
-                          </span>
+                    displayCostItems.slice(0, 2).map((item) => (
+                      <span key={item.key} className="inline-flex items-center gap-1 whitespace-nowrap">
+                        <span style={{ backgroundColor: item.color }} className="inline-block size-1.5 shrink-0 rounded-full" />
+                        <span className="max-w-[72px] truncate">{item.label}</span>
+                        <span className="font-medium text-[var(--theme-text-secondary)]">
+                          {formatUsd(item.costUsd)}
                         </span>
-                      ))}
-                    </span>
+                      </span>
+                    ))
                   ) : (
                     <span>主会话 {mainConversationCount}</span>
                   )}
-                  <span className="shrink-0 text-[10px]">
+                  <span className="hidden shrink-0 text-[10px] 2xl:inline">
                     {mainConversationCount}会话·{formatExactNumber(totals.callCount)}轮
                   </span>
                 </div>
@@ -514,10 +512,7 @@ export const KpiCards = memo(function KpiCards({
                 <label className="inline-flex shrink-0 items-center gap-1 text-[var(--theme-text-muted)]">
                   <span>周剩</span>
                   <Input
-                    type="number"
-                    min={0}
-                    max={99}
-                    step={1}
+                    type="text"
                     inputMode="decimal"
                     disabled={!canWriteWeeklyCalibration}
                     title={
@@ -532,7 +527,7 @@ export const KpiCards = memo(function KpiCards({
                     value={draftPct}
                     onChange={(e) => handleRemainingPctChange(e.target.value)}
                     onBlur={onDraftBlur}
-                    className="h-5 w-11 rounded px-1 text-center font-mono text-[11px] tabular-nums"
+                    className="h-5 w-14 rounded px-1.5 text-center font-mono text-[11px] tabular-nums"
                   />
                   <span>%</span>
                 </label>
@@ -547,7 +542,7 @@ export const KpiCards = memo(function KpiCards({
                     <TooltipContent className="max-w-xs space-y-1 p-2.5 text-[11px] tabular-nums">
                       <div className="font-medium">
                         按官方周剩 {activeCalibration.remainingPct}% 反算（已用{" "}
-                        {(100 - activeCalibration.remainingPct).toFixed(0)}%）
+                        {Number((100 - activeCalibration.remainingPct).toFixed(1))}%）
                       </div>
                       <div>
                         100% 周满额：{formatUsd(weeklyProjection.fullCostUsd)} ·{" "}

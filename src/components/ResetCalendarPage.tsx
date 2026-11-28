@@ -228,12 +228,12 @@ export function ResetCalendarPage() {
     <TooltipProvider delayDuration={120}>
       <div className="theme-canvas min-h-screen">
         <header className="theme-header sticky top-0 z-30 border-b">
-          <div className="mx-auto flex max-w-[1320px] flex-wrap items-center justify-between gap-2 px-4 py-2.5 sm:px-6">
-            <div className="flex items-center gap-2.5">
-              <div className="theme-brand-badge flex size-7 items-center justify-center rounded-lg">
+          <div className="mx-auto flex max-w-[1320px] flex-wrap items-center justify-between gap-2 px-3 py-2 sm:px-6 sm:py-2.5">
+            <div className="flex min-w-0 items-center gap-2">
+              <div className="theme-brand-badge flex size-6 shrink-0 items-center justify-center rounded-lg sm:size-7">
                 <Activity className="size-3.5" />
               </div>
-              <h1 className="text-[13px] font-semibold tracking-tight text-[var(--theme-text)]">
+              <h1 className="shrink-0 text-[13px] font-semibold tracking-tight text-[var(--theme-text)]">
                 重置日历
               </h1>
               {sources.length > 1 && (
@@ -250,7 +250,7 @@ export function ResetCalendarPage() {
                   <SelectTrigger
                     aria-label="切换重置日历账号"
                     size="sm"
-                    className="h-8 min-w-[116px] rounded-lg px-2.5 text-xs"
+                    className="h-7 max-w-[110px] rounded-lg px-2 text-xs sm:h-8 sm:min-w-[116px] sm:max-w-none sm:px-2.5"
                   >
                     <SelectValue />
                   </SelectTrigger>
@@ -263,10 +263,10 @@ export function ResetCalendarPage() {
                   </SelectContent>
                 </Select>
               )}
-              <Button variant="outline" size="xs" asChild className="h-8 rounded-lg px-2.5 text-xs">
-                <a href="/">
+              <Button variant="outline" size="xs" asChild className="h-7 shrink-0 rounded-lg px-2 text-xs sm:h-8 sm:px-2.5">
+                <a href="/" aria-label="返回主面板">
                   <ArrowLeft className="size-3.5" />
-                  返回面板
+                  <span className="hidden sm:inline">返回面板</span>
                 </a>
               </Button>
             </div>

@@ -445,22 +445,17 @@ export function App() {
   return (
     <TooltipProvider delayDuration={150}>
       <div className="theme-canvas min-h-screen overflow-x-hidden">
-        {/* 现代极简粘性顶栏（对标 Vercel / Linear） */}
+        {/* 现代极简粘性顶栏（移动端严格 2 行紧凑排布，桌面端单行对齐） */}
         <header className="theme-header sticky top-0 z-30 border-b">
-          <div className="mx-auto flex max-w-[1320px] flex-wrap items-center justify-between gap-3 px-4 py-2.5 sm:px-6">
-            <div className="flex flex-wrap items-center gap-3">
-              <div className="flex shrink-0 items-center gap-2.5">
-                <div className="theme-brand-badge flex size-7 items-center justify-center rounded-lg">
+          <div className="mx-auto flex max-w-[1320px] flex-wrap items-center justify-between gap-2 px-3 py-2 sm:gap-3 sm:px-6 sm:py-2.5">
+            <div className="flex min-w-0 flex-wrap items-center gap-2 sm:gap-3">
+              <div className="flex shrink-0 items-center gap-2">
+                <div className="theme-brand-badge flex size-6 items-center justify-center rounded-lg sm:size-7">
                   <Activity className="size-3.5 stroke-[2.2]" />
                 </div>
-                <div className="flex items-baseline gap-1.5">
-                  <h1 className="text-[14px] font-semibold tracking-tight whitespace-nowrap text-[var(--theme-text)]">
-                    哈吉米统计
-                  </h1>
-                  <span className="hidden font-mono text-[10px] tracking-wider text-[var(--theme-text-muted)] uppercase sm:inline">
-                    Telemetry
-                  </span>
-                </div>
+                <h1 className="text-[14px] font-semibold tracking-tight whitespace-nowrap text-[var(--theme-text)]">
+                  哈吉米统计
+                </h1>
               </div>
 
               <span className="hidden h-4 w-px bg-[var(--theme-border)] sm:inline-block" />
@@ -474,14 +469,14 @@ export function App() {
                 }}
                 aria-label="模型配额池快捷切换"
               >
-                <TabsList className="h-8 rounded-lg p-0.5">
+                <TabsList className="h-7 rounded-lg p-0.5 sm:h-8">
                   {modelShortcuts.map((item) => (
                     <Tooltip key={item.tabValue}>
                       <TooltipTrigger asChild>
                         <span className="inline-flex h-full">
                           <TabsTrigger
                             value={item.tabValue}
-                            className="gap-1.5 rounded-md px-2.5 text-xs font-medium"
+                            className="gap-1.5 rounded-md px-2 text-xs font-medium sm:px-2.5"
                           >
                             <span>{item.label}</span>
                             {item.hotkey && (
@@ -499,7 +494,7 @@ export function App() {
               </Tabs>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex w-full items-center gap-1.5 sm:w-auto sm:flex-wrap sm:gap-2">
               {(() => {
                 const availableCycles = summary?.quotaWindow?.available7dCycles ?? [];
                 const cycleInOptions =
@@ -520,7 +515,7 @@ export function App() {
                   <Select value={cycle} onValueChange={(v) => setCycle(v as QuotaCycleMode)}>
                     <SelectTrigger
                       size="sm"
-                      className="h-8 w-auto min-w-[172px] max-w-[258px] rounded-lg px-2.5 text-xs font-medium tabular-nums"
+                      className="h-7 min-w-0 flex-1 rounded-lg px-2 text-xs font-medium tabular-nums sm:h-8 sm:w-auto sm:flex-none sm:min-w-[172px] sm:max-w-[258px] sm:px-2.5"
                       aria-label="配额周期切换"
                     >
                       <SelectValue placeholder="当前 7d 周周期" />
@@ -610,7 +605,7 @@ export function App() {
                     variant="outline"
                     size="xs"
                     asChild
-                    className="h-8 w-8 rounded-lg p-0"
+                    className="h-7 w-7 shrink-0 rounded-lg p-0 sm:h-8 sm:w-8"
                   >
                     <a
                       href={
