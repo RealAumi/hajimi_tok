@@ -1,10 +1,10 @@
 /**
  * Input: 浏览器 localStorage、matchMedia、document.documentElement 与 React 状态/副作用钩子。
- * Output: 导出主题模式与配色预设类型、经典原版（默认）+ 6 套鲜明辨识度主题元数据（Classic / Vercel / Tokyo / Claude / Nebula / Nord / HUD）、DOM 同步工具函数与 useThemeState 跨标签页同步钩子。
+ * Output: 导出主题模式与配色预设类型、经典原版（默认）+ 6 套高辨识度主题元数据（Classic / Vercel / Tokyo / Claude / Nebula / Nord / Terminal）、localStorage 同步读写工具与 useThemeState 跨标签页持久化钩子。
  * Pos: 前端主题系统核心状态与持久化引擎，为主看板与 /calendar 日历页提供统一外观模式（浅色/深色/跟随系统）与整站级主题切换能力（src/lib/theme.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 /** 外观明暗模式：浅色 / 深色 / 跟随系统 */
 export type ThemeMode = "light" | "dark" | "system";
@@ -27,7 +27,6 @@ export interface ThemePresetMeta {
   id: ThemePresetId; // 主题唯一标识（同步至 html[data-theme]）
   name: string; // 中文显示名
   badge: string; // 灵感风格短标
-  tagline: string; // 简洁风格描述
   radius: number; // 预览与卡片视觉圆角风格（px）
   swatches: {
     lightBg: string; // 浅色模式画布预览色
@@ -73,7 +72,6 @@ export const THEME_PRESETS: readonly ThemePresetMeta[] = [
     id: "classic",
     name: "经典原版",
     badge: "默认",
-    tagline: "原版 Slate 浅灰/深海蓝底色 · 靛蓝与翡翠经典配色 · 零纹理清爽直览",
     radius: 12,
     swatches: {
       lightBg: "#f8fafc",
@@ -90,7 +88,6 @@ export const THEME_PRESETS: readonly ThemePresetMeta[] = [
     id: "mono",
     name: "极简黑白",
     badge: "Vercel",
-    tagline: "纯黑白高对比 · 点阵画布 · 瑞士精密图表",
     radius: 12,
     swatches: {
       lightBg: "#f2f2f5",
@@ -107,7 +104,6 @@ export const THEME_PRESETS: readonly ThemePresetMeta[] = [
     id: "tokyo",
     name: "东京夜幕",
     badge: "Tokyo",
-    tagline: "靛蓝夜幕画布 · 天青极光 · 樱紫数据色盘",
     radius: 14,
     swatches: {
       lightBg: "#dfe6f5",
@@ -124,7 +120,6 @@ export const THEME_PRESETS: readonly ThemePresetMeta[] = [
     id: "claude",
     name: "暖陶纸感",
     badge: "Claude",
-    tagline: "暖米羊皮纸 / 烘焙深咖 · 陶土赤与鼠尾草",
     radius: 18,
     swatches: {
       lightBg: "#ede5d6",
@@ -139,9 +134,8 @@ export const THEME_PRESETS: readonly ThemePresetMeta[] = [
   },
   {
     id: "linear",
-    name: "星云紫境",
+    name: "星云紫",
     badge: "Nebula",
-    tagline: "深邃紫靛星云光晕 · 电光紫与品红渐层",
     radius: 16,
     swatches: {
       lightBg: "#ece6fa",
@@ -158,7 +152,6 @@ export const THEME_PRESETS: readonly ThemePresetMeta[] = [
     id: "stripe",
     name: "北欧霜蓝",
     badge: "Nord",
-    tagline: "经典 Nord 极夜石板蓝 · 冰川青与极光色阶",
     radius: 14,
     swatches: {
       lightBg: "#dce4ef",
@@ -173,9 +166,8 @@ export const THEME_PRESETS: readonly ThemePresetMeta[] = [
   },
   {
     id: "terminal",
-    name: "黑客矩阵",
-    badge: "HUD",
-    tagline: "锐利直角 HUD 网格 · 荧光翡翠磷光遥测",
+    name: "终端绿",
+    badge: "Terminal",
     radius: 6,
     swatches: {
       lightBg: "#dff0e8",
@@ -303,7 +295,31 @@ export interface ThemeController {
 }
 
 /**
- * 职责：提供具备 localStorage 持久化、系统暗色自动监听与多标签页实时同步的 React 主题控制 Hook。
+ * 职责：将外观明暗模式立即写入 localStorage，避免用户切换后立即刷新或关闭页面丢失配置。
+ * 参数：mode — 规范化后的外观明暗模式。
+ */
+export function persistThemeMode(mode: ThemeMode): void {
+  try {
+    window.localStorage.setItem(THEME_MODE_STORAGE_KEY, mode);
+  } catch {
+    /* 忽略受限存储异常 */
+  }
+}
+
+/**
+ * 职责：将主题配色预设立即写入 localStorage，保证下次打开自动恢复。
+ * 参数：preset — 规范化后的主题配色 ID。
+ */
+export function persistThemePreset(preset: ThemePresetId): void {
+  try {
+    window.localStorage.setItem(THEME_PRESET_STORAGE_KEY, preset);
+  } catch {
+    /* 忽略受限存储异常 */
+  }
+}
+
+/**
+ * 职责：提供具备即时 localStorage 持久化、bfcache 回同步、系统暗色监听与多标签页实时同步的 React 主题控制 Hook。
  * 返回值：ThemeController 实例。
  */
 export function useThemeState(): ThemeController {
@@ -312,15 +328,15 @@ export function useThemeState(): ThemeController {
   const [resolvedMode, setResolvedMode] = useState<ResolvedThemeMode>(() =>
     resolveEffectiveMode(resolveInitialThemeMode())
   );
+  const modeRef = useRef<ThemeMode>(mode);
+  const presetRef = useRef<ThemePresetId>(preset);
+  modeRef.current = mode;
+  presetRef.current = preset;
 
   useEffect(() => {
     setResolvedMode(applyThemeToDocument(mode, preset));
-    try {
-      window.localStorage.setItem(THEME_MODE_STORAGE_KEY, mode);
-      window.localStorage.setItem(THEME_PRESET_STORAGE_KEY, preset);
-    } catch {
-      /* 忽略受限存储异常 */
-    }
+    persistThemeMode(mode);
+    persistThemePreset(preset);
   }, [mode, preset]);
 
   useEffect(() => {
@@ -342,20 +358,42 @@ export function useThemeState(): ThemeController {
         setPresetState(normalizeThemePreset(event.newValue));
       }
     };
+    const onPageShow = () => {
+      const storedMode = resolveInitialThemeMode();
+      const storedPreset = resolveInitialThemePreset();
+      if (storedMode !== modeRef.current) setModeState(storedMode);
+      if (storedPreset !== presetRef.current) setPresetState(storedPreset);
+    };
     window.addEventListener("storage", onStorage);
-    return () => window.removeEventListener("storage", onStorage);
+    window.addEventListener("pageshow", onPageShow);
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener("pageshow", onPageShow);
+    };
   }, []);
 
   const setMode = useCallback((next: ThemeMode) => {
-    setModeState(normalizeThemeMode(next));
+    const normalized = normalizeThemeMode(next);
+    modeRef.current = normalized;
+    persistThemeMode(normalized);
+    setResolvedMode(applyThemeToDocument(normalized, presetRef.current));
+    setModeState(normalized);
   }, []);
 
   const setPreset = useCallback((next: ThemePresetId) => {
-    setPresetState(normalizeThemePreset(next));
+    const normalized = normalizeThemePreset(next);
+    presetRef.current = normalized;
+    persistThemePreset(normalized);
+    applyThemeToDocument(modeRef.current, normalized);
+    setPresetState(normalized);
   }, []);
 
   const toggleQuickMode = useCallback(() => {
-    setModeState((prev) => (resolveEffectiveMode(prev) === "dark" ? "light" : "dark"));
+    const next: ThemeMode = resolveEffectiveMode(modeRef.current) === "dark" ? "light" : "dark";
+    modeRef.current = next;
+    persistThemeMode(next);
+    setResolvedMode(applyThemeToDocument(next, presetRef.current));
+    setModeState(next);
   }, []);
 
   return {

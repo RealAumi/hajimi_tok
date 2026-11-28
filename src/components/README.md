@@ -1,6 +1,6 @@
 若本文件夹结构或内容变化，请更新本文件。
 
-- `SourceSwitcherBar.tsx`｜紧凑单行分段式多账号切换指令条、悬浮明细与 7d 周剩余配额徽标
+- `SourceSwitcherBar.tsx`｜紧凑单行分段式多账号切换指令条、悬浮明细与 Google / Claude 品牌图标 7d 周剩余配额徽标
 - `KpiCards.tsx`｜一体化建筑级四列核心指标条（含真实内联 Sparkline、3px 占比条与周剩余 `%` 满额反算）
 - `SvgChartPrimitives.tsx`｜SVG 折线图共享底座（容器宽度监听、图例显隐持久化、网格坐标轴、渐变定义、准星与防溢出浮窗）
 - `DailyUsageCard.tsx`｜按日分模型堆叠圆角柱状图（支持 Token / 费用切换）与今日单次消耗折线
@@ -11,5 +11,5 @@
 - `ConversationExplorer.tsx`｜主会话折叠表、表头直点排序、首屏分页展开与缓存仍热筛选
 - `ConversationDetailDialog.tsx`｜单会话缓存曲线、所属账号标记与逐轮倒序明细弹窗
 - `ResetCalendarPage.tsx`｜`/calendar` 配额重置月历与在线登记页（支持按账号切换）
-- `ThemeSwitcher.tsx`｜顶栏主题配色面板弹窗（经典原版默认 + 6 套主题色卡实时预览、浅色/深色/跟随系统、移动端视口安全定位）与一键明暗切换控件
+- `ThemeSwitcher.tsx`｜顶栏主题配色面板弹窗（经典原版默认 + 6 套精简色卡实时预览、浅色/深色/跟随系统、移动端视口安全定位）与一键明暗切换控件
 - `ui/`｜`shadcn/ui` 基础无障碍组件

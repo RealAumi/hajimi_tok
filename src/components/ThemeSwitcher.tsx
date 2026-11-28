@@ -50,7 +50,7 @@ export function ThemeSwitcher({ theme }: ThemeSwitcherProps) {
       }
     };
     syncTop();
-    const onPointerDown = (event: MouseEvent) => {
+    const onPointerDown = (event: PointerEvent) => {
       if (wrapRef.current && !wrapRef.current.contains(event.target as Node)) {
         setOpen(false);
       }
@@ -59,11 +59,11 @@ export function ThemeSwitcher({ theme }: ThemeSwitcherProps) {
       if (event.key === "Escape") setOpen(false);
     };
     window.addEventListener("resize", syncTop);
-    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("pointerdown", onPointerDown);
     document.addEventListener("keydown", onKeyDown);
     return () => {
       window.removeEventListener("resize", syncTop);
-      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("pointerdown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown);
     };
   }, [open]);
@@ -97,7 +97,7 @@ export function ThemeSwitcher({ theme }: ThemeSwitcherProps) {
           </Button>
         </TooltipTrigger>
         <TooltipContent>
-          外观主题 · {theme.presetMeta.name} ({theme.presetMeta.badge})
+          外观主题 · {theme.presetMeta.name}
         </TooltipContent>
       </Tooltip>
 
@@ -130,26 +130,21 @@ export function ThemeSwitcher({ theme }: ThemeSwitcherProps) {
           className="theme-surface-solid fixed inset-x-3 top-[var(--ts-top)] z-50 max-h-[calc(100dvh-var(--ts-top)-12px)] overflow-y-auto border p-3.5 sm:absolute sm:inset-x-auto sm:top-full sm:right-0 sm:mt-2 sm:max-h-[calc(100dvh-5rem)] sm:w-[368px] sm:p-4"
         >
           {/* 1.1. 标题与当前生效标识 */}
-          <div className="mb-3.5 flex items-center justify-between gap-2">
-            <div>
-              <div className="text-[13px] font-semibold tracking-tight text-[var(--theme-text)]">
-                外观与主题
-              </div>
-              <div className="mt-0.5 text-[11px] text-[var(--theme-text-muted)]">
-                联动画布氛围、卡片圆角与整站图表色盘
-              </div>
+          <div className="mb-3 flex items-center justify-between gap-2">
+            <div className="text-[13px] font-semibold tracking-tight text-[var(--theme-text)]">
+              外观与主题
             </div>
             <span className="theme-accent-pill inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-medium">
               <span
                 className="size-1.5 rounded-full"
                 style={{ backgroundColor: activeSwatchColor }}
               />
-              {theme.presetMeta.badge}
+              {theme.presetMeta.name}
             </span>
           </div>
 
           {/* 1.2. 外观明暗模式三段切换 */}
-          <div className="mb-4 space-y-1.5">
+          <div className="mb-3.5 space-y-1.5">
             <div className="text-[11px] font-medium text-[var(--theme-text-muted)]">
               明暗模式
             </div>
@@ -220,7 +215,7 @@ export function ThemeSwitcher({ theme }: ThemeSwitcherProps) {
                       }`}
                     >
                       <div
-                        className="flex h-12 w-24 shrink-0 flex-col justify-between border p-1.5"
+                        className="flex h-10 w-20 shrink-0 flex-col justify-between border p-1.5"
                         style={{
                           backgroundColor: previewBg,
                           borderColor: previewBorder,
@@ -229,7 +224,7 @@ export function ThemeSwitcher({ theme }: ThemeSwitcherProps) {
                       >
                         <div className="flex items-center justify-between gap-1">
                           <span
-                            className="h-1.5 w-6 rounded-full"
+                            className="h-1.5 w-5 rounded-full"
                             style={{ backgroundColor: previewAccent }}
                           />
                           <span className="flex items-center gap-0.5">
@@ -243,7 +238,7 @@ export function ThemeSwitcher({ theme }: ThemeSwitcherProps) {
                           </span>
                         </div>
                         <div
-                          className="flex h-5 items-end gap-1 border px-1.5 pb-0.5"
+                          className="flex h-4 items-end gap-1 border px-1 pb-0.5"
                           style={{
                             backgroundColor: previewCard,
                             borderColor: previewBorder,
@@ -263,31 +258,26 @@ export function ThemeSwitcher({ theme }: ThemeSwitcherProps) {
                         </div>
                       </div>
 
-                      <div className="min-w-0 flex-1 space-y-0.5">
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-1.5">
-                            <span className="text-xs font-semibold text-[var(--theme-text)]">
-                              {item.name}
-                            </span>
-                            <span className="rounded border border-[var(--theme-border)] bg-[var(--theme-surface-elevated)] px-1.5 py-0 text-[9.5px] font-medium text-[var(--theme-text-muted)]">
-                              {item.badge}
-                            </span>
-                          </div>
-                          {selected && (
-                            <span
-                              className="flex size-4 shrink-0 items-center justify-center rounded-full"
-                              style={{
-                                backgroundColor: previewAccent,
-                                color: "#ffffff",
-                              }}
-                            >
-                              <Check className="size-2.5 stroke-[2.8]" />
-                            </span>
-                          )}
+                      <div className="flex min-w-0 flex-1 items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-xs font-semibold text-[var(--theme-text)]">
+                            {item.name}
+                          </span>
+                          <span className="rounded border border-[var(--theme-border)] bg-[var(--theme-surface-elevated)] px-1.5 py-0 text-[9.5px] font-medium text-[var(--theme-text-muted)]">
+                            {item.badge}
+                          </span>
                         </div>
-                        <div className="truncate text-[10px] text-[var(--theme-text-muted)]">
-                          {item.tagline}
-                        </div>
+                        {selected && (
+                          <span
+                            className="flex size-4 shrink-0 items-center justify-center rounded-full"
+                            style={{
+                              backgroundColor: previewAccent,
+                              color: "var(--theme-accent-contrast)",
+                            }}
+                          >
+                            <Check className="size-2.5 stroke-[2.8]" />
+                          </span>
+                        )}
                       </div>
                     </button>
                   );
@@ -376,30 +366,25 @@ export function ThemeSwitcher({ theme }: ThemeSwitcherProps) {
                       </div>
                     </div>
 
-                    <div className="space-y-0.5">
-                      <div className="flex items-center justify-between gap-1">
-                        <span className="truncate text-xs font-semibold text-[var(--theme-text)]">
-                          {item.name}
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="truncate text-xs font-semibold text-[var(--theme-text)]">
+                        {item.name}
+                      </span>
+                      {selected ? (
+                        <span
+                          className="flex size-4 shrink-0 items-center justify-center rounded-full"
+                          style={{
+                            backgroundColor: previewAccent,
+                            color: "var(--theme-accent-contrast)",
+                          }}
+                        >
+                          <Check className="size-2.5 stroke-[2.8]" />
                         </span>
-                        {selected ? (
-                          <span
-                            className="flex size-4 shrink-0 items-center justify-center rounded-full"
-                            style={{
-                              backgroundColor: previewAccent,
-                              color: "var(--theme-accent-contrast)",
-                            }}
-                          >
-                            <Check className="size-2.5 stroke-[2.8]" />
-                          </span>
-                        ) : (
-                          <span className="font-mono text-[9.5px] text-[var(--theme-text-muted)]">
-                            {item.badge}
-                          </span>
-                        )}
-                      </div>
-                      <div className="truncate text-[10px] text-[var(--theme-text-muted)]">
-                        {item.tagline}
-                      </div>
+                      ) : (
+                        <span className="font-mono text-[9.5px] text-[var(--theme-text-muted)]">
+                          {item.badge}
+                        </span>
+                      )}
                     </div>
                   </button>
                 );

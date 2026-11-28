@@ -7,7 +7,8 @@
     <title>哈吉米统计</title>
     <script>
       try {
-        var mode = localStorage.getItem("agy_theme_mode") || "light";
+        var rawMode = localStorage.getItem("agy_theme_mode");
+        var mode = rawMode === "light" || rawMode === "dark" || rawMode === "system" ? rawMode : "light";
         var rawPreset = localStorage.getItem("agy_theme_preset") || "classic";
         var legacyMap = {
           indigo: "linear",
@@ -21,7 +22,7 @@
         var preset = validPresets[rawPreset] ? rawPreset : (legacyMap[rawPreset] || "classic");
         var isDark =
           mode === "dark" ||
-          (mode !== "light" &&
+          (mode === "system" &&
             window.matchMedia &&
             window.matchMedia("(prefers-color-scheme: dark)").matches);
         document.documentElement.classList.toggle("dark", Boolean(isDark));

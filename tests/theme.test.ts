@@ -1,18 +1,25 @@
 /**
  * Input: vitest 断言原语、../src/lib/theme、../src/lib/themeCss 与 ../src/lib/chartPath 模块。
- * Output: 校验主题模式规范化、系统暗色解析、6 套一线开发工具配色预设完整性、旧预设迁移映射、虚拟样式表 CSS 变量覆盖度以及平滑曲线路径生成。
+ * Output: 校验主题模式规范化、localStorage 持久化回显、系统暗色解析、主题预设完整性、旧预设迁移映射、虚拟样式表 CSS 变量覆盖度以及平滑曲线路径生成。
  * Pos: 前端多主题系统与图表曲线工具的回归单元测试套件（tests/theme.test.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_THEME_MODE,
   DEFAULT_THEME_PRESET,
+  THEME_MODE_STORAGE_KEY,
+  THEME_PRESET_STORAGE_KEY,
   THEME_PRESETS,
+  applyThemeToDocument,
   getThemePresetMeta,
   normalizeThemeMode,
   normalizeThemePreset,
+  persistThemeMode,
+  persistThemePreset,
   resolveEffectiveMode,
+  resolveInitialThemeMode,
+  resolveInitialThemePreset,
 } from "../src/lib/theme";
 import { buildVirtualThemeCss } from "../src/lib/themeCss";
 import { buildSmoothAreaPath, buildSmoothLinePath } from "../src/lib/chartPath";
@@ -65,6 +72,53 @@ describe("theme system & virtual CSS tokens", () => {
     expect(resolveEffectiveMode("dark", false)).toBe("dark");
     expect(resolveEffectiveMode("system", true)).toBe("dark");
     expect(resolveEffectiveMode("system", false)).toBe("light");
+  });
+
+  it("persists theme mode and preset in localStorage and restores on reload", () => {
+    const store = new Map<string, string>();
+    const classes = new Set<string>();
+    const root = {
+      dataset: {} as Record<string, string>,
+      style: { colorScheme: "" },
+      classList: {
+        toggle(name: string, force?: boolean) {
+          if (force) classes.add(name);
+          else classes.delete(name);
+        },
+      },
+    };
+    vi.stubGlobal("window", {
+      localStorage: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => { store.set(k, v); },
+      },
+    });
+    vi.stubGlobal("document", { documentElement: root });
+
+    try {
+      expect(resolveInitialThemeMode()).toBe(DEFAULT_THEME_MODE);
+      expect(resolveInitialThemePreset()).toBe(DEFAULT_THEME_PRESET);
+
+      persistThemeMode("dark");
+      persistThemePreset("linear");
+      expect(store.get(THEME_MODE_STORAGE_KEY)).toBe("dark");
+      expect(store.get(THEME_PRESET_STORAGE_KEY)).toBe("linear");
+      expect(resolveInitialThemeMode()).toBe("dark");
+      expect(resolveInitialThemePreset()).toBe("linear");
+
+      expect(applyThemeToDocument("dark", "linear")).toBe("dark");
+      expect(classes.has("dark")).toBe(true);
+      expect(root.dataset.theme).toBe("linear");
+      expect(root.style.colorScheme).toBe("dark");
+
+      // 旧预设与异常值安全回退
+      store.set(THEME_PRESET_STORAGE_KEY, "indigo");
+      store.set(THEME_MODE_STORAGE_KEY, "broken");
+      expect(resolveInitialThemePreset()).toBe("linear");
+      expect(resolveInitialThemeMode()).toBe("light");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("generates virtual Tailwind v4 CSS covering all 6 light & dark theme presets", () => {

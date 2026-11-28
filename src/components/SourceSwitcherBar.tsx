@@ -1,6 +1,6 @@
 /**
  * Input: DataSourceInfo 与 SourcePoolQuotaBadge 类型、@/lib/format 格式化工具、@/components/ui/tooltip 与 lucide-react 图标。
- * Output: 导出 SourceSwitcherBar 紧凑单行分段式多账号/多数据源切换指令条组件（支持悬浮查看各账号明细与 7d 周剩余配额）。
+ * Output: 导出 SourceSwitcherBar 紧凑单行分段式多账号/多数据源切换指令条组件（以 Google / Claude 品牌图标直览 7d 周剩余配额，悬浮查看明细）。
  * Pos: 看板顶部紧凑账号切换层，仅在发现 >=2 个本地数据源（如 T3 Code 多账号 + 原生目录）时渲染，释放首屏核心图表空间（src/components/SourceSwitcherBar.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -38,17 +38,57 @@ function formatQuotaTooltipLine(poolLabel: string, badge: SourcePoolQuotaBadge):
   return `${poolLabel} ${formatQuotaPct(badge.remainingPct)}（${srcText}${resetText}）`;
 }
 
-/** 紧凑内联周剩余百分比标记 */
+/** Google 四色 G 品牌标识（替代抽象字母 G，移动端与桌面端一眼可辨） */
+function GoogleMark() {
+  return (
+    <svg viewBox="0 0 24 24" className="size-3 shrink-0" aria-hidden="true">
+      <path
+        fill="#EA4335"
+        d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"
+      />
+      <path
+        fill="#4285F4"
+        d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
+      />
+      <path
+        fill="#34A853"
+        d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"
+      />
+      <path
+        fill="#FBBC05"
+        d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"
+      />
+    </svg>
+  );
+}
+
+/** Claude 星芒品牌标识（替代抽象字母 C，移动端与桌面端一眼可辨） */
+function ClaudeMark() {
+  return (
+    <svg viewBox="0 0 24 24" className="size-3 shrink-0" aria-hidden="true">
+      <path
+        fill="#D97757"
+        d="M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z"
+      />
+    </svg>
+  );
+}
+
+/** 紧凑内联周剩余百分比标记（以 Google / Claude 品牌 Logo 直览配额） */
 function InlineQuotaBadge({
-  shortLabel,
+  provider,
   badge,
 }: {
-  shortLabel: string;
+  provider: "google" | "claude";
   badge: SourcePoolQuotaBadge;
 }) {
+  const providerName = provider === "google" ? "Google Gemini" : "Claude";
   return (
-    <span className="inline-flex items-center gap-0.5 font-mono text-[10px] tabular-nums">
-      <span className="text-[var(--theme-text-muted)]">{shortLabel}</span>
+    <span
+      className="inline-flex items-center gap-1 font-mono text-[10.5px] tabular-nums"
+      aria-label={`${providerName} 周剩余 ${formatQuotaPct(badge.remainingPct)}`}
+    >
+      {provider === "google" ? <GoogleMark /> : <ClaudeMark />}
       <span className={`font-medium ${quotaToneText(badge.remainingPct)}`}>
         {badge.source === "calibrated" ? "~" : ""}
         {formatQuotaPct(badge.remainingPct)}
@@ -135,7 +175,7 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
 
         <span className="mx-0.5 hidden h-4 w-px bg-[var(--theme-border)] sm:inline-block" />
 
-        {/* 各独立账号切换项（桌面单行紧凑，手机端同样直览费用与 G/C 周剩余配额） */}
+        {/* 各独立账号切换项（桌面单行紧凑，手机端同样直览费用与 Google / Claude 周剩余配额） */}
         {sources.map((src) => {
           const active = activeSource === src.id;
           const isMergedT3Native = Boolean(
@@ -184,9 +224,15 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
                     </span>
                   </span>
                   {(gQuota || cQuota) && (
-                    <span className="inline-flex min-w-[118px] shrink-0 items-center justify-between gap-1.5 border-l border-[var(--theme-border)] pl-2 sm:min-w-0 sm:justify-start">
-                      {gQuota && <InlineQuotaBadge shortLabel="G" badge={gQuota} />}
-                      {cQuota && <InlineQuotaBadge shortLabel="C" badge={cQuota} />}
+                    <span
+                      className={`shrink-0 items-center border-l border-[var(--theme-border)] pl-2 sm:inline-flex sm:min-w-0 sm:gap-2 ${
+                        gQuota && cQuota
+                          ? "grid min-w-[124px] grid-cols-2 gap-1.5"
+                          : "inline-flex gap-2"
+                      }`}
+                    >
+                      {gQuota && <InlineQuotaBadge provider="google" badge={gQuota} />}
+                      {cQuota && <InlineQuotaBadge provider="claude" badge={cQuota} />}
                     </span>
                   )}
                 </button>
