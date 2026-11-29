@@ -1,0 +1,342 @@
+/**
+ * Input: Node 22 内置 fs/os/path/crypto/zlib 模块、本地 127.0.0.1:4318 只读 API 与 ~/.config/mitok/remote-pusher.env 配置。
+ * Output: 将本机脱敏后的统计汇总、重置记录与周校准按 gzip 增量补丁单向推送至个人 GCP Cloud Run 或自有 VPS 远程看板。
+ * Pos: 通用零密钥的远程看板本机增量推送守护脚本（scripts/remote-push.mjs，支持 --once 单次验证与常驻轮询）。
+ * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
+ */
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import crypto from "node:crypto";
+import zlib from "node:zlib";
+
+function parseArgValue(flag) {
+  const idx = process.argv.indexOf(flag);
+  return idx >= 0 && idx + 1 < process.argv.length ? process.argv[idx + 1] : "";
+}
+
+const DEFAULT_ENV_PATH = path.join(os.homedir(), ".config", "mitok", "remote-pusher.env");
+const ENV_PATH = path.resolve(
+  parseArgValue("--env") || process.env.MITOK_REMOTE_ENV || DEFAULT_ENV_PATH
+);
+const ONCE = process.argv.includes("--once");
+
+/** 读取 KEY=VALUE 格式的本机私钥配置文件（忽略注释与空行） */
+function loadEnvFile(filePath) {
+  if (!fs.existsSync(filePath)) return {};
+  const out = {};
+  for (const line of fs.readFileSync(filePath, "utf8").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    const key = trimmed.slice(0, eq).trim();
+    let val = trimmed.slice(eq + 1).trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1);
+    }
+    out[key] = val;
+  }
+  return out;
+}
+
+const fileEnv = loadEnvFile(ENV_PATH);
+const LOCAL_BASE = (process.env.LOCAL_BASE || fileEnv.LOCAL_BASE || "http://127.0.0.1:4318").replace(/\/+$/, "");
+const REMOTE_URL = (process.env.REMOTE_URL || process.env.CLOUD_URL || fileEnv.REMOTE_URL || fileEnv.CLOUD_URL || "").replace(/\/+$/, "");
+const PUSH_TOKEN = process.env.PUSH_TOKEN || fileEnv.PUSH_TOKEN || "";
+const POLL_MS = Math.max(15_000, Number(process.env.POLL_MS || fileEnv.POLL_MS || 60_000));
+const HISTORY_REFRESH_MS = 30 * 60_000;
+
+if (!REMOTE_URL || !PUSH_TOKEN) {
+  console.error(`[mitok-remote-push] 缺少 REMOTE_URL 或 PUSH_TOKEN（配置路径：${ENV_PATH}）`);
+  console.error("请先运行 npm run remote:setup 生成本机推送配置，或通过 --env 指定配置文件。");
+  process.exit(1);
+}
+
+function sha1(obj) {
+  return crypto.createHash("sha1").update(JSON.stringify(obj) ?? "__undefined__").digest("hex");
+}
+
+async function fetchLocalJson(relPath) {
+  const res = await fetch(`${LOCAL_BASE}${relPath}`, { signal: AbortSignal.timeout(12_000) });
+  if (!res.ok) throw new Error(`${relPath} HTTP ${res.status}`);
+  return res.json();
+}
+
+/** 剥离本机路径与首句提示词预览，确保上传快照零敏感原文 */
+function sanitizeSummary(raw) {
+  const { sources: _s, health: _h, ...clone } = raw;
+  if (Array.isArray(clone.byWorkspace)) {
+    clone.byWorkspace = clone.byWorkspace.map((w) => ({ ...w, workspacePath: "" }));
+  }
+  if (Array.isArray(clone.conversations)) {
+    clone.conversations = clone.conversations.map((c) => ({
+      ...c,
+      firstPromptPreview: "",
+      workspacePath: "",
+      workspaceUri: "",
+    }));
+  }
+  return clone;
+}
+
+/** 计算单视图最小增量补丁（时间线尾部 splice + 变更会话 upsert） */
+function buildViewDelta(prevView, nextView) {
+  if (!prevView) return { mode: "full", data: nextView };
+  const { callTimeline: prevTl = [], conversations: prevConvs = [], ...prevRest } = prevView;
+  const { callTimeline: nextTl = [], conversations: nextConvs = [], ...nextRest } = nextView;
+
+  const fields = {};
+  let hasFieldChange = false;
+  for (const key of new Set([...Object.keys(prevRest), ...Object.keys(nextRest)])) {
+    if (sha1(prevRest[key]) !== sha1(nextRest[key])) {
+      fields[key] = nextRest[key];
+      hasFieldChange = true;
+    }
+  }
+
+  let callTimelineDelta = null;
+  if (sha1(prevTl) !== sha1(nextTl)) {
+    if (prevTl.length > 0 && nextTl.length > 0) {
+      const startIdx = prevTl.findIndex((n) => n.seq === nextTl[0].seq);
+      if (startIdx >= 0) {
+        const maxLen = Math.min(prevTl.length - startIdx, nextTl.length);
+        let keepCount = 0;
+        while (keepCount < maxLen && JSON.stringify(prevTl[startIdx + keepCount]) === JSON.stringify(nextTl[keepCount])) {
+          keepCount += 1;
+        }
+        callTimelineDelta = keepCount > 0
+          ? { mode: "splice", startIdx, keepCount, tailNodes: nextTl.slice(keepCount) }
+          : { mode: "replace", nodes: nextTl };
+      } else {
+        callTimelineDelta = { mode: "replace", nodes: nextTl };
+      }
+    } else {
+      callTimelineDelta = { mode: "replace", nodes: nextTl };
+    }
+  }
+
+  let conversationsDelta = null;
+  if (sha1(prevConvs) !== sha1(nextConvs)) {
+    const prevMap = new Map(prevConvs.map((c) => [c.conversationId, sha1(c)]));
+    const upsert = nextConvs.filter((c) => prevMap.get(c.conversationId) !== sha1(c));
+    conversationsDelta = { mode: "patch", upsert, orderIds: nextConvs.map((c) => c.conversationId) };
+  }
+
+  if (!hasFieldChange && !callTimelineDelta && !conversationsDelta) return null;
+  return {
+    ...(hasFieldChange ? { fields } : {}),
+    ...(callTimelineDelta ? { callTimelineDelta } : {}),
+    ...(conversationsDelta ? { conversationsDelta } : {}),
+  };
+}
+
+let syncedState = null;
+let lastHistoryScanAt = 0;
+
+async function fetchCurrentLocalState(includeHistorical) {
+  const srcResp = await fetchLocalJson("/api/sources");
+  const rawSources = Array.isArray(srcResp.sources) ? srcResp.sources : [];
+  const sources = rawSources.map((s) => ({ ...s, dataDir: "" }));
+  const sourceIds = ["all", ...rawSources.map((s) => s.id)];
+
+  const resets = {};
+  const calibrations = {};
+  const health = {};
+  const summaries = {};
+  const sourcesByFilter = {};
+  const models = ["", "pool:claude", "pool:gemini"];
+
+  const recordFilterSources = (sid, cyc, mod, raw) => {
+    if (sid !== "all" || !Array.isArray(raw?.sources)) return;
+    sourcesByFilter[`${cyc}|${mod}`] = raw.sources.map((s) => ({ ...s, dataDir: "" }));
+  };
+
+  for (const sid of sourceIds) {
+    const sParam = sid === "all" ? "" : `&source=${encodeURIComponent(sid)}`;
+    const cParam = sid === "all" ? "" : `?source=${encodeURIComponent(sid)}`;
+    const [rObj, calObj, hObj, base7d] = await Promise.all([
+      fetchLocalJson(`/api/resets${cParam}`).catch(() => ({ resets: [] })),
+      fetchLocalJson(`/api/calibrations${cParam}`).catch(() => ({ calibrations: {}, initialized: true })),
+      fetchLocalJson(`/api/health${cParam}`).catch(() => ({ dataDir: "", exists: true })),
+      fetchLocalJson(`/api/summary?cycle=7d&nodeLimit=300${sParam}`),
+    ]);
+    resets[sid] = rObj;
+    calibrations[sid] = calObj;
+    health[sid] = { ...hObj, dataDir: "" };
+    recordFilterSources(sid, "7d", "", base7d);
+    summaries[`${sid}|7d|`] = sanitizeSummary(base7d);
+
+    const extraWindows = (base7d?.quotaWindow?.available7dCycles || [])
+      .filter((c) => c && !c.isCurrent && typeof c.key === "string" && c.key.startsWith("window:"))
+      .slice(0, 2)
+      .map((c) => c.key);
+    const tasks = [];
+
+    for (const cyc of ["7d", "all"]) {
+      for (const mod of models) {
+        if (cyc === "7d" && mod === "") continue;
+        const mParam = mod ? `&model=${encodeURIComponent(mod)}` : "";
+        tasks.push(
+          fetchLocalJson(`/api/summary?cycle=${encodeURIComponent(cyc)}&nodeLimit=300${sParam}${mParam}`).then((data) => {
+            recordFilterSources(sid, cyc, mod, data);
+            summaries[`${sid}|${cyc}|${mod}`] = sanitizeSummary(data);
+          })
+        );
+      }
+    }
+
+    for (const cyc of ["prev-7d", ...extraWindows]) {
+      for (const mod of models) {
+        if (cyc.startsWith("window:") && mod !== "") continue;
+        const key = `${sid}|${cyc}|${mod}`;
+        if (!includeHistorical && syncedState?.summaries?.[key]) {
+          summaries[key] = syncedState.summaries[key];
+          if (sid === "all" && syncedState?.sourcesByFilter?.[`${cyc}|${mod}`]) {
+            sourcesByFilter[`${cyc}|${mod}`] = syncedState.sourcesByFilter[`${cyc}|${mod}`];
+          }
+          continue;
+        }
+        const mParam = mod ? `&model=${encodeURIComponent(mod)}` : "";
+        tasks.push(
+          fetchLocalJson(`/api/summary?cycle=${encodeURIComponent(cyc)}&nodeLimit=300${sParam}${mParam}`).then((data) => {
+            recordFilterSources(sid, cyc, mod, data);
+            summaries[key] = sanitizeSummary(data);
+          })
+        );
+      }
+    }
+    await Promise.all(tasks);
+  }
+  return { sources, sourcesByFilter, resets, calibrations, health, summaries };
+}
+
+async function postPush(payload) {
+  const gz = zlib.gzipSync(JSON.stringify(payload), { level: 6 });
+  const res = await fetch(`${REMOTE_URL}/api/push`, {
+    method: "POST",
+    headers: {
+      "X-Push-Token": PUSH_TOKEN,
+      "Content-Type": "application/json; charset=utf-8",
+      "Content-Encoding": "gzip",
+    },
+    body: gz,
+    signal: AbortSignal.timeout(20_000),
+  });
+  return { status: res.status, ok: res.ok, text: await res.text(), gzLen: gz.length };
+}
+
+function commitSyncedState(revision, localState) {
+  const viewHashes = Object.fromEntries(Object.entries(localState.summaries).map(([k, v]) => [k, sha1(v)]));
+  const sourcesByFilterHashes = Object.fromEntries(
+    Object.entries(localState.sourcesByFilter || {}).map(([k, v]) => [k, sha1(v)])
+  );
+  syncedState = {
+    revision,
+    sources: localState.sources,
+    sourcesHash: sha1(localState.sources),
+    sourcesByFilter: localState.sourcesByFilter || {},
+    sourcesByFilterHashes,
+    resets: localState.resets,
+    resetsHash: sha1(localState.resets),
+    calibrations: localState.calibrations,
+    calibrationsHash: sha1(localState.calibrations),
+    health: localState.health,
+    healthHash: sha1(localState.health),
+    summaries: localState.summaries,
+    viewHashes,
+  };
+}
+
+async function sendFull(localState) {
+  const revision = crypto.randomBytes(8).toString("hex");
+  const r = await postPush({
+    mode: "full",
+    schemaVersion: 2,
+    revision,
+    syncedAt: new Date().toISOString(),
+    ...localState,
+  });
+  if (!r.ok) throw new Error(`Full push HTTP ${r.status}: ${r.text.slice(0, 200)}`);
+  commitSyncedState(revision, localState);
+  console.log(`[mitok-remote-push] ${new Date().toISOString()} FULL ${r.gzLen}B gz (${Object.keys(localState.summaries).length} views, rev=${revision})`);
+}
+
+async function tick(forceFull = false) {
+  try {
+    const now = Date.now();
+    const needHist = forceFull || !syncedState || now - lastHistoryScanAt >= HISTORY_REFRESH_MS;
+    const localState = await fetchCurrentLocalState(needHist);
+    if (needHist) lastHistoryScanAt = now;
+
+    if (forceFull || !syncedState) {
+      await sendFull(localState);
+      return;
+    }
+
+    const viewPatches = {};
+    let changedViews = 0;
+    for (const [k, nextView] of Object.entries(localState.summaries)) {
+      if (syncedState.viewHashes[k] === sha1(nextView)) continue;
+      const delta = buildViewDelta(syncedState.summaries[k], nextView);
+      if (delta) {
+        viewPatches[k] = delta;
+        changedViews += 1;
+      }
+    }
+
+    const removedViewKeys = Object.keys(syncedState.summaries).filter((k) => !(k in localState.summaries));
+    const sourcesChanged = sha1(localState.sources) !== syncedState.sourcesHash;
+    const sourcesByFilterPatch = {};
+    let sbfChanged = false;
+    for (const [fk, fv] of Object.entries(localState.sourcesByFilter || {})) {
+      if (syncedState.sourcesByFilterHashes?.[fk] !== sha1(fv)) {
+        sourcesByFilterPatch[fk] = fv;
+        sbfChanged = true;
+      }
+    }
+    const resetsChanged = sha1(localState.resets) !== syncedState.resetsHash;
+    const calsChanged = sha1(localState.calibrations) !== syncedState.calibrationsHash;
+    const healthChanged = sha1(localState.health) !== syncedState.healthHash;
+
+    if (!changedViews && !removedViewKeys.length && !sourcesChanged && !sbfChanged && !resetsChanged && !calsChanged && !healthChanged) {
+      return;
+    }
+
+    const nextRevision = crypto.randomBytes(8).toString("hex");
+    const r = await postPush({
+      mode: "delta",
+      baseRevision: syncedState.revision,
+      nextRevision,
+      syncedAt: new Date().toISOString(),
+      ...(sourcesChanged ? { sources: localState.sources } : {}),
+      ...(sbfChanged ? { sourcesByFilter: sourcesByFilterPatch } : {}),
+      ...(resetsChanged ? { resets: localState.resets } : {}),
+      ...(calsChanged ? { calibrations: localState.calibrations } : {}),
+      ...(healthChanged ? { health: localState.health } : {}),
+      ...(removedViewKeys.length ? { removedViewKeys } : {}),
+      viewPatches,
+    });
+
+    if (r.status === 409) {
+      const fullState = await fetchCurrentLocalState(true);
+      lastHistoryScanAt = Date.now();
+      await sendFull(fullState);
+      return;
+    }
+    if (!r.ok) throw new Error(`Delta push HTTP ${r.status}: ${r.text.slice(0, 200)}`);
+    commitSyncedState(nextRevision, localState);
+    console.log(`[mitok-remote-push] ${new Date().toISOString()} DELTA ${r.gzLen}B gz (changed=${changedViews}, rev=${nextRevision})`);
+  } catch (err) {
+    console.error(`[mitok-remote-push] ${new Date().toISOString()} error:`, err.message);
+    if (ONCE) process.exitCode = 1;
+  }
+}
+
+if (ONCE) {
+  await tick(true);
+} else {
+  console.log(`[mitok-remote-push] started -> ${REMOTE_URL} (poll=${POLL_MS}ms)`);
+  await tick(true);
+  setInterval(() => { void tick(false); }, POLL_MS);
+}

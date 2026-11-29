@@ -23,7 +23,13 @@
     "statusline:install": "node scripts/statusline-bridge.mjs --install",
     "statusline:login": "node scripts/statusline-bridge.mjs --login",
     "hook:compact:install": "node scripts/compact-reminder-hook.mjs --install",
-    "hook:compact:uninstall": "node scripts/compact-reminder-hook.mjs --uninstall"
+    "hook:compact:uninstall": "node scripts/compact-reminder-hook.mjs --uninstall",
+    "remote:setup": "node scripts/remote-setup.mjs setup",
+    "remote:deploy:gcp": "node scripts/remote-setup.mjs deploy-gcp",
+    "remote:pack:vps": "node scripts/remote-setup.mjs pack-vps",
+    "remote:push:once": "node scripts/remote-setup.mjs push-once",
+    "remote:push:install": "node scripts/remote-setup.mjs push-install",
+    "remote:push:uninstall": "node scripts/remote-setup.mjs push-uninstall"
   },
   "dependencies": {
     "class-variance-authority": "^0.7.1",
