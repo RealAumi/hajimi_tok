@@ -1,10 +1,10 @@
 /**
  * Input: node:child_process、node:fs、node:http、node:os、node:path、./multiSource、./app 与 ./sources。
- * Output: 启动本地只读 HTTP API 与生产态静态页面常驻托管服务（监听 IPv4/IPv6 loopback 4318，自动兼容 T3 Code 多账号与多账号 agy 官方周剩定时刷新）。
+ * Output: 启动本地只读 HTTP API 与生产态静态页面常驻托管服务（监听 IPv4/IPv6 loopback 4318，自动兼容 T3 Code 多账号、每 10 分钟静默自更新与多账号 agy 官方周剩定时刷新）。
  * Pos: 服务端主进程启动入口（launchd 常驻服务 / npm start / npm run dev 后端子进程）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import type { Server } from "node:http";
 import os from "node:os";
@@ -17,9 +17,17 @@ const PORT = Number(process.env.PORT || 4318); // 主 HTTP 监听端口
 const HOST = process.env.HOST || "127.0.0.1"; // 默认绑定本地回环保障隐私安全
 const REPO_ROOT = path.resolve(import.meta.dirname, ".."); // 仓库根目录
 const STATIC_DIR = path.resolve(REPO_ROOT, "dist"); // 生产构建前端产物目录
+const UPDATE_SCRIPT = path.join(REPO_ROOT, "scripts", "update.mjs"); // 后台静默自更新脚本路径
+const SERVICE_SCRIPT = path.join(REPO_ROOT, "scripts", "service.mjs"); // 常驻重启脚本路径
 const AGY_SETTINGS_PATH = path.join(os.homedir(), ".gemini", "antigravity-cli", "settings.json");
 const LIVE_QUOTA_SYNC_INTERVAL_MS = 10 * 60_000; // 每 10 分钟零 Token 刷新已启用桥接账号的官方周剩配额
+const rawAutoUpdateMs = Number(process.env.AGY_AUTO_UPDATE_INTERVAL_MS);
+const AUTO_UPDATE_INTERVAL_MS =
+  Number.isFinite(rawAutoUpdateMs) && rawAutoUpdateMs >= 60_000 && rawAutoUpdateMs <= 86_400_000
+    ? Math.floor(rawAutoUpdateMs)
+    : 10 * 60_000; // 每 10 分钟静默检查远端更新（支持环境变量自定义）
 const IS_CANONICAL_PROD_INSTANCE = HOST === "127.0.0.1" && PORT === 4318;
+const AUTO_UPDATE_ENABLED = IS_CANONICAL_PROD_INSTANCE && process.env.AGY_DISABLE_AUTO_UPDATE !== "1";
 
 /** 查找本机可用的官方 agy CLI 路径（优先 ~/.local/bin/agy，再扫 PATH）。 */
 function findAgyBinary(): string | null {
@@ -114,6 +122,58 @@ function startAgyQuotaSyncLoop(): () => void {
   return () => { clearTimeout(initTimer); clearInterval(pollTimer); };
 }
 
+/** 每 10 分钟静默检查远端更新：仅在工作区干净时 --ff-only 拉取构建，并独立进程重启常驻服务（设 AGY_DISABLE_AUTO_UPDATE=1 可关闭）。 */
+function startSilentAutoUpdateLoop(): () => void {
+  if (!AUTO_UPDATE_ENABLED || !fs.existsSync(UPDATE_SCRIPT) || !fs.existsSync(path.join(REPO_ROOT, ".git"))) {
+    return () => undefined;
+  }
+  let running = false;
+  const runOnce = () => {
+    if (running) return;
+    running = true;
+    execFile(
+      process.execPath,
+      [UPDATE_SCRIPT, "--silent", "--no-restart", "--json"],
+      { cwd: REPO_ROOT, timeout: 300_000, maxBuffer: 2 * 1024 * 1024 },
+      (_err, stdout) => {
+        running = false;
+        const text = (stdout || "").trim();
+        if (!text) return;
+        try {
+          const res = JSON.parse(text) as {
+            ok?: boolean;
+            updated?: boolean;
+            before?: string;
+            after?: string;
+            needsRestart?: boolean;
+          };
+          if (res.ok && res.updated) {
+            console.log(`[MiTok] Auto-update applied: ${res.before ?? ""} -> ${res.after ?? ""}`);
+            if (res.needsRestart && fs.existsSync(SERVICE_SCRIPT)) {
+              const child = spawn(process.execPath, [SERVICE_SCRIPT, "restart"], {
+                cwd: REPO_ROOT,
+                detached: true,
+                stdio: "ignore",
+              });
+              child.unref();
+            }
+          }
+        } catch {
+          /* 静默忽略非 JSON 输出 */
+        }
+      }
+    );
+  };
+  const initTimer = setTimeout(runOnce, 15_000);
+  const pollTimer = setInterval(runOnce, AUTO_UPDATE_INTERVAL_MS);
+  initTimer.unref();
+  pollTimer.unref();
+  return () => {
+    clearTimeout(initTimer);
+    clearInterval(pollTimer);
+  };
+}
+
 /** 生产常驻启动时幂等补装 400K 压缩提醒 Hook（尊重用户卸载退订与 AGY_SKIP_COMPACT_HOOK=1） */
 function ensureCompactReminderHookOnBoot(): void {
   if (!IS_CANONICAL_PROD_INSTANCE || process.env.AGY_SKIP_COMPACT_HOOK === "1") return;
@@ -152,9 +212,11 @@ function bootstrapServer(): void {
 
   ensureCompactReminderHookOnBoot();
   const stopQuotaSync = startAgyQuotaSyncLoop();
+  const stopAutoUpdate = startSilentAutoUpdateLoop();
   for (const sig of ["SIGINT", "SIGTERM"] as const) {
     process.on(sig, () => {
       stopQuotaSync();
+      stopAutoUpdate();
       for (const s of servers) { try { s.close(); } catch { /* ignore */ } }
       process.exit(0);
     });

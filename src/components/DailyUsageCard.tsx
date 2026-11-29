@@ -4,7 +4,7 @@
  * Pos: 看板中部核心双图之一（图 1），呈现按日分模型堆叠消耗柱状图与今日单次节点调用增量折线（src/components/DailyUsageCard.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
-import { memo, useEffect, useId, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useId, useMemo, useState } from "react";
 import type {
   CallNodePoint,
   ModelUsageBreakdown,
@@ -26,6 +26,7 @@ import {
   resolveModelStyle,
   type NodeWindowKey,
 } from "@/components/ModelCallChart";
+import { useContainerWidth } from "@/components/SvgChartPrimitives";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
@@ -141,8 +142,7 @@ export const DailyUsageCard = memo(function DailyUsageCard({
     () => new Set(readStoredJson<string[]>("agy_chart_hidden_daily_usage_v1", []))
   );
   const [hoveredDayIdx, setHoveredDayIdx] = useState<number | null>(null);
-  const wrapRef = useRef<HTMLDivElement | null>(null);
-  const [svgWidth, setSvgWidth] = useState<number>(640);
+  const { wrapRef, measureRef, svgWidth } = useContainerWidth(granularity === "7d", 560);
 
   useEffect(() => {
     writeStoredJson("agy_chart_daily_granularity_v1", granularity);
@@ -174,21 +174,7 @@ export const DailyUsageCard = memo(function DailyUsageCard({
     };
     document.addEventListener("pointerdown", onOutside);
     return () => document.removeEventListener("pointerdown", onOutside);
-  }, [hoveredDayIdx]);
-
-  useEffect(() => {
-    if (granularity !== "7d") return;
-    const el = wrapRef.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
-    const updateWidth = () => {
-      const w = Math.round(el.getBoundingClientRect().width);
-      if (w > 120) setSvgWidth(w);
-    };
-    updateWidth();
-    const ro = new ResizeObserver(updateWidth);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [granularity]);
+  }, [hoveredDayIdx, wrapRef]);
 
   // 1.1. 「今日」模式筛选自然今日节点
   const { todayNodes, todayByModel, todayTotalCalls } = useMemo(
@@ -436,13 +422,14 @@ export const DailyUsageCard = memo(function DailyUsageCard({
             当前周期暂无按日消耗记录
           </div>
         ) : (
-          <div ref={wrapRef} className="relative w-full select-none">
+          <div ref={measureRef} className="relative w-full select-none">
             <svg
               width={svgWidth}
               height={CHART_HEIGHT}
+              viewBox={`0 0 ${svgWidth} ${CHART_HEIGHT}`}
               role="img"
               aria-label="所选周期按日分模型堆叠消耗柱状图"
-              className="block w-full overflow-visible"
+              className="block w-full max-w-full overflow-hidden"
               onMouseLeave={() => setHoveredDayIdx(null)}
             >
               <defs>

@@ -44,7 +44,7 @@ export function CacheTtlPanel({
 }: CacheTtlPanelProps) {
   const [selectedWs, setSelectedWs] = useState<string>("");
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
-  const { wrapRef, svgWidth } = useContainerWidth(true, 640);
+  const { wrapRef, measureRef, svgWidth } = useContainerWidth(true, 560);
 
   useEffect(() => {
     if (hoveredIdx === null) return;
@@ -164,7 +164,7 @@ export function CacheTtlPanel({
           <ChartEmptyBox message="暂无有效间隔样本" />
         ) : (
           <div
-            ref={wrapRef}
+            ref={measureRef}
             className="relative w-full touch-pan-y select-none"
             onPointerMove={(e) => {
               if (e.pointerType === "touch" && e.buttons === 0) return;
@@ -189,9 +189,10 @@ export function CacheTtlPanel({
             <svg
               width={svgWidth}
               height={CHART_HEIGHT}
+              viewBox={`0 0 ${svgWidth} ${CHART_HEIGHT}`}
               role="img"
               aria-label="Prompt 缓存命中率随空闲间隔衰减折线图"
-              className="block w-full max-w-full cursor-crosshair overflow-visible"
+              className="block w-full max-w-full cursor-crosshair overflow-hidden"
             >
               <SvgAreaGradients
                 items={[

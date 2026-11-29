@@ -497,9 +497,6 @@ export const KpiCards = memo(function KpiCards({
                   ) : (
                     <span>主会话 {mainConversationCount}</span>
                   )}
-                  <span className="hidden shrink-0 text-[10px] 2xl:inline">
-                    {mainConversationCount}会话·{formatExactNumber(totals.callCount)}轮
-                  </span>
                 </div>
               </TooltipTrigger>
               <TooltipContent className="max-w-none space-y-1 p-2.5 whitespace-nowrap">

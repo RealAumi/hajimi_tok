@@ -4,36 +4,40 @@
  * Pos: 前端 5 张 SVG 折线图的公共底座（src/components/SvgChartPrimitives.tsx），消除跨组件重复手写绘图样板。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
-import { type MouseEvent, type ReactNode, useEffect, useRef, useState } from "react";
+import { type MouseEvent, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { readStoredJson, writeStoredJson } from "@/lib/format";
 
 /** 看板中部折线图卡片统一样式 */
 export const CHART_CARD_CLASS = "min-w-0 gap-2 py-2.5";
 
 /**
- * 职责：监听图表外层容器像素宽度并在窗口缩放时平滑重算 SVG 坐标系。
- * 参数：active — 当前视图是否挂载容器；defaultWidth — 初始兜底宽度（像素）。
- * 返回值：{ wrapRef, svgWidth }。
+ * 职责：通过回调 Ref 监听图表外层容器像素宽度，支持空态与图表态条件切换重挂并在缩放时平滑重算 SVG 坐标系。
+ * 参数：active — 当前视图是否启用监听；defaultWidth — 首帧兜底宽度（像素）。
+ * 返回值：{ wrapRef, measureRef, svgWidth }。
  */
-export function useContainerWidth(active = true, defaultWidth = 640) {
+export function useContainerWidth(active = true, defaultWidth = 560) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
+  const [node, setNode] = useState<HTMLDivElement | null>(null);
   const [svgWidth, setSvgWidth] = useState<number>(defaultWidth);
 
+  const measureRef = useCallback((el: HTMLDivElement | null) => {
+    wrapRef.current = el;
+    setNode(el);
+  }, []);
+
   useEffect(() => {
-    if (!active) return;
-    const el = wrapRef.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
+    if (!active || !node || typeof ResizeObserver === "undefined") return;
     const updateWidth = () => {
-      const w = Math.round(el.getBoundingClientRect().width);
+      const w = Math.round(node.getBoundingClientRect().width);
       if (w > 120) setSvgWidth(w);
     };
     updateWidth();
     const ro = new ResizeObserver(updateWidth);
-    ro.observe(el);
+    ro.observe(node);
     return () => ro.disconnect();
-  }, [active]);
+  }, [active, node]);
 
-  return { wrapRef, svgWidth };
+  return { wrapRef, measureRef, svgWidth };
 }
 
 /**

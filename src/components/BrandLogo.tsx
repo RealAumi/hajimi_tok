@@ -1,11 +1,10 @@
 /**
- * Input: React 状态/引用/副作用钩子、lucide-react 线性图标、@/lib/brandBlessings 30 句吉祥话洗牌抽签与 public/mitok-logo.png。
- * Output: 导出 BrandLogo 可互动品牌徽标组件，支持 1/2/3 连击渐进反馈与三连击隐藏吉祥话彩蛋气泡。
+ * Input: React 状态/引用/副作用钩子、@/lib/brandBlessings 30 句吉祥话洗牌抽签与 public/mitok-logo.png。
+ * Output: 导出 BrandLogo 可互动品牌徽标组件，支持 1/2/3 连击渐进反馈与三连击极简纯文案吉祥话浮层（3 秒自动关闭）。
  * Pos: 全局品牌视觉与轻互动彩蛋入口，复用于主看板与重置日历顶栏（src/components/BrandLogo.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
-import { RefreshCw, X } from "lucide-react";
 import { drawNextBlessing, type BlessingDeckState } from "@/lib/brandBlessings";
 import { cn } from "@/lib/utils";
 
@@ -19,13 +18,12 @@ interface SparkParticle {
 
 interface ActiveFortune {
   text: string; // 当前展示的吉祥话正文
-  index: number; // 1..30 序号
-  total: number; // 总句数（30）
   nonce: number; // 切换动画键
 }
 
 const COMBO_RESET_MS = 1800; // 1 击 / 2 击等待连点的窗口时长
 const SPARK_TTL_MS = 680; // 星花粒子存活时长
+const FORTUNE_AUTO_HIDE_MS = 3000; // 彩蛋祝福语 3 秒自动消失
 
 const SPARK_SETS: Record<1 | 2 | 3, ReadonlyArray<Omit<SparkParticle, "id">>> = {
   1: [{ sx: 14, sy: -14, color: "#38bdf8", size: 10 }],
@@ -43,7 +41,7 @@ const SPARK_SETS: Record<1 | 2 | 3, ReadonlyArray<Omit<SparkParticle, "id">>> = 
   ],
 };
 
-/** 极简内联 2D 像素四芒星图标（零 emoji） */
+/** 极简内联 2D 像素四芒星粒子（零 emoji） */
 function PixelStarSvg({ color, size }: { color: string; size: number }) {
   return (
     <svg width={size} height={size} viewBox="0 0 8 8" aria-hidden="true" shapeRendering="crispEdges">
@@ -56,15 +54,16 @@ function PixelStarSvg({ color, size }: { color: string; size: number }) {
 }
 
 /**
- * 职责：渲染 MiTok 2D 像素蓝发少女徽标；点击 1/2/3 下呈现渐进弹跳与像素星花，第 3 下触发 30 句随机不重复吉祥话彩蛋。
+ * 职责：渲染 MiTok 2D 像素蓝发少女徽标；点击 1/2/3 下呈现渐进弹跳与像素星花，第 3 下弹出纯单句随机吉祥话并在 3 秒后自动关闭。
  * 参数：className — 可选图标尺寸覆写类名。
- * 返回值：带互动气泡的品牌徽标节点。
+ * 返回值：带极简隐藏彩蛋的品牌徽标节点。
  */
 export function BrandLogo({ className }: { className?: string }) {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const comboRef = useRef<number>(0);
   const comboTimerRef = useRef<number | null>(null);
   const sparkTimerRef = useRef<number | null>(null);
+  const fortuneTimerRef = useRef<number | null>(null);
   const seqRef = useRef<number>(0);
   const deckRef = useRef<BlessingDeckState | null>(null);
 
@@ -72,24 +71,33 @@ export function BrandLogo({ className }: { className?: string }) {
   const [sparks, setSparks] = useState<SparkParticle[]>([]);
   const [fortune, setFortune] = useState<ActiveFortune | null>(null);
 
-  // 0. 组件卸载时清理计时器
+  const clearFortune = useCallback(() => {
+    if (fortuneTimerRef.current !== null) {
+      window.clearTimeout(fortuneTimerRef.current);
+      fortuneTimerRef.current = null;
+    }
+    setFortune(null);
+  }, []);
+
+  // 0. 组件卸载时清理全部计时器
   useEffect(() => {
     return () => {
       if (comboTimerRef.current !== null) window.clearTimeout(comboTimerRef.current);
       if (sparkTimerRef.current !== null) window.clearTimeout(sparkTimerRef.current);
+      if (fortuneTimerRef.current !== null) window.clearTimeout(fortuneTimerRef.current);
     };
   }, []);
 
-  // 0.1. 气泡打开时支持点击外部或按 Esc 优雅关闭
+  // 0.1. 气泡展示期间点击外部或按 Esc 可提前静默关闭
   useEffect(() => {
     if (!fortune) return;
     const onPointerDown = (event: PointerEvent) => {
       if (rootRef.current && !rootRef.current.contains(event.target as Node)) {
-        setFortune(null);
+        clearFortune();
       }
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setFortune(null);
+      if (event.key === "Escape") clearFortune();
     };
     document.addEventListener("pointerdown", onPointerDown);
     window.addEventListener("keydown", onKeyDown);
@@ -97,7 +105,7 @@ export function BrandLogo({ className }: { className?: string }) {
       document.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [fortune]);
+  }, [fortune, clearFortune]);
 
   const emitSparks = useCallback((stage: 1 | 2 | 3) => {
     const baseId = ++seqRef.current * 10;
@@ -113,12 +121,12 @@ export function BrandLogo({ className }: { className?: string }) {
   const revealNextFortune = useCallback(() => {
     const drawn = drawNextBlessing(deckRef.current);
     deckRef.current = drawn.nextState;
-    setFortune({
-      text: drawn.text,
-      index: drawn.index,
-      total: drawn.total,
-      nonce: ++seqRef.current,
-    });
+    setFortune({ text: drawn.text, nonce: ++seqRef.current });
+    if (fortuneTimerRef.current !== null) window.clearTimeout(fortuneTimerRef.current);
+    fortuneTimerRef.current = window.setTimeout(() => {
+      setFortune(null);
+      fortuneTimerRef.current = null;
+    }, FORTUNE_AUTO_HIDE_MS);
   }, []);
 
   const handleLogoClick = useCallback(() => {
@@ -141,7 +149,6 @@ export function BrandLogo({ className }: { className?: string }) {
       return;
     }
 
-    // 第 3 击：重置连击计数并抽取一条新吉祥话
     comboRef.current = 0;
     revealNextFortune();
   }, [emitSparks, revealNextFortune]);
@@ -160,9 +167,7 @@ export function BrandLogo({ className }: { className?: string }) {
       <button
         type="button"
         onClick={handleLogoClick}
-        aria-label="MiTok 徽标，连点三下触发祝福彩蛋"
-        aria-expanded={fortune !== null}
-        title="MiTok"
+        aria-label="MiTok"
         className="group relative flex shrink-0 cursor-pointer items-center justify-center rounded-lg p-0 outline-none focus-visible:ring-2 focus-visible:ring-[var(--theme-accent)]"
       >
         <img
@@ -196,49 +201,13 @@ export function BrandLogo({ className }: { className?: string }) {
 
       {fortune && (
         <div
+          key={fortune.nonce}
           role="status"
           aria-live="polite"
           data-slot="mitok-blessing-popover"
-          className="theme-popover-surface mitok-fortune-in absolute top-full left-0 z-50 mt-2 w-[268px] max-w-[calc(100vw-24px)] rounded-xl border p-3"
+          className="theme-popover-surface mitok-fortune-in pointer-events-none absolute top-full left-0 z-50 mt-2 w-max max-w-[min(280px,calc(100vw-24px))] rounded-xl border px-3 py-2"
         >
-          <div className="mb-1.5 flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5">
-              <PixelStarSvg color="#38bdf8" size={12} />
-              <span className="text-[11px] font-semibold tracking-tight text-[var(--theme-text)]">
-                MiTok 彩蛋
-              </span>
-              <span className="font-mono text-[10px] tabular-nums text-[var(--theme-text-muted)]">
-                {String(fortune.index).padStart(2, "0")}/{fortune.total}
-              </span>
-            </div>
-            <div className="flex items-center gap-0.5">
-              <button
-                type="button"
-                onClick={() => {
-                  emitSparks(3);
-                  revealNextFortune();
-                }}
-                aria-label="换一句吉祥话"
-                title="换一句"
-                className="flex size-6 cursor-pointer items-center justify-center rounded-md text-[var(--theme-text-muted)] transition-colors hover:bg-[var(--theme-surface-elevated)] hover:text-[var(--theme-text)]"
-              >
-                <RefreshCw className="size-3.5" strokeWidth={1.9} />
-              </button>
-              <button
-                type="button"
-                onClick={() => setFortune(null)}
-                aria-label="关闭彩蛋提示"
-                title="关闭"
-                className="flex size-6 cursor-pointer items-center justify-center rounded-md text-[var(--theme-text-muted)] transition-colors hover:bg-[var(--theme-surface-elevated)] hover:text-[var(--theme-text)]"
-              >
-                <X className="size-3.5" strokeWidth={1.9} />
-              </button>
-            </div>
-          </div>
-          <p
-            key={fortune.nonce}
-            className="text-[13px] leading-relaxed font-medium text-[var(--theme-text)]"
-          >
+          <p className="text-[13px] leading-snug font-medium text-[var(--theme-text)]">
             {fortune.text}
           </p>
         </div>
