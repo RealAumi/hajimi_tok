@@ -122,8 +122,17 @@ function startAgyQuotaSyncLoop(): () => void {
   return () => { clearTimeout(initTimer); clearInterval(pollTimer); };
 }
 
-/** 每 10 分钟静默检查远端更新：仅在工作区干净时 --ff-only 拉取构建，并独立进程重启常驻服务（设 AGY_DISABLE_AUTO_UPDATE=1 可关闭）。 */
-function startSilentAutoUpdateLoop(): () => void {
+/** 判断当前进程是否由 systemd / pm2 / 显式守护环境变量托管（非 macOS 场景更新后退出以触发自动拉起）。 */
+function isSupervisedNonMacProcess(): boolean {
+  return Boolean(
+    process.env.INVOCATION_ID ||
+    process.env.pm_id !== undefined ||
+    process.env.MITOK_EXIT_ON_UPDATE === "1"
+  );
+}
+
+/** 每 10 分钟静默检查远端更新：仅在工作区干净时 --ff-only 拉取构建，macOS 重启 launchd，Linux/Windows 托管进程自动退出由守护拉起。 */
+function startSilentAutoUpdateLoop(onSupervisorRestart: () => void): () => void {
   if (!AUTO_UPDATE_ENABLED || !fs.existsSync(UPDATE_SCRIPT) || !fs.existsSync(path.join(REPO_ROOT, ".git"))) {
     return () => undefined;
   }
@@ -156,6 +165,9 @@ function startSilentAutoUpdateLoop(): () => void {
                 stdio: "ignore",
               });
               child.unref();
+            } else if (!res.needsRestart && isSupervisedNonMacProcess()) {
+              console.log("[MiTok] Supervised process exiting for automatic restart with updated backend...");
+              onSupervisorRestart();
             }
           }
         } catch {
@@ -223,10 +235,10 @@ function bootstrapServer(): void {
   primary.listen(PORT, HOST, () => {
     const health = provider.getHealth();
     const sources = provider.getSources?.() ?? [];
-    console.log(`[AntiGravity Token Radar] Local server listening at http://${HOST}:${PORT} (and http://localhost:${PORT})`);
-    console.log(`[AntiGravity Token Radar] Data source: ${health.dataDir} (convs=${health.conversationDbCount}, transcripts=${health.transcriptCount})`);
+    console.log(`[MiTok] Local server listening at http://${HOST}:${PORT} (and http://localhost:${PORT})`);
+    console.log(`[MiTok] Data source: ${health.dataDir} (convs=${health.conversationDbCount}, transcripts=${health.transcriptCount})`);
     if (sources.length > 1) {
-      console.log(`[AntiGravity Token Radar] Sources: ${sources.map((s) => `${s.label}(${s.id})`).join(", ")}`);
+      console.log(`[MiTok] Sources: ${sources.map((s) => `${s.label}(${s.id})`).join(", ")}`);
     }
   });
 
@@ -234,18 +246,20 @@ function bootstrapServer(): void {
     servers.push(listenOptionalMirror(makeServer, PORT, "::1"));
   }
 
+  const shutdown = () => {
+    stopQuotaSync();
+    stopAutoUpdate();
+    stopBootHook();
+    for (const s of servers) { try { s.close(); } catch { /* ignore */ } }
+    process.exit(0);
+  };
+
   ensureCompactReminderHookOnBoot();
   const stopQuotaSync = startAgyQuotaSyncLoop();
-  const stopAutoUpdate = startSilentAutoUpdateLoop();
+  const stopAutoUpdate = startSilentAutoUpdateLoop(shutdown);
   const stopBootHook = scheduleBootPostUpdateHook();
   for (const sig of ["SIGINT", "SIGTERM"] as const) {
-    process.on(sig, () => {
-      stopQuotaSync();
-      stopAutoUpdate();
-      stopBootHook();
-      for (const s of servers) { try { s.close(); } catch { /* ignore */ } }
-      process.exit(0);
-    });
+    process.on(sig, shutdown);
   }
 }
 

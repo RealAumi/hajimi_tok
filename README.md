@@ -4,22 +4,36 @@
 
 # MiTok
 
-纯本地只读的 AntiGravity Token 消耗看板，零代理、零上传；自动兼容原生 `~/.gemini/antigravity` 与 **T3 Code** 多账号。
+纯本地只读的 AntiGravity Token 消耗与配额监控看板，零代理、零上传；自动兼容原生 `~/.gemini/antigravity` 与 **T3 Code** 多账号。
 
 ## 快速开始（Node.js >= 22.12.0）
 
+### 方式一：一行标准安装（推荐，开箱自动更新）
+
 ```bash
-git clone <repo-url>
-cd hajimi_tok && npm install
-npm run build && npm run service:install   # 注册 macOS 常驻服务（http://127.0.0.1:4318）
+curl -fsSL https://raw.githubusercontent.com/ledondev520/hajimi_tok/main/scripts/install.sh | bash
 ```
 
-常用命令：
+> 请通过上方一行脚本或下方 `git clone` 安装，勿直接下载 GitHub ZIP 解压（缺少 `.git` 目录无法接收后台自动更新）。
+
+### 方式二：手动克隆安装
+
+```bash
+git clone https://github.com/ledondev520/hajimi_tok.git
+cd hajimi_tok && npm install
+npm run build && npm run service:install   # macOS 注册常驻服务（http://127.0.0.1:4318）
+```
+
+Linux / Windows 用户构建后执行 `npm start` 启动；若使用 `systemd` 或 `pm2` 守护运行，后台拉取构建完成后会自动退出交由守护进程无缝拉起新版（也可显式设置 `MITOK_EXIT_ON_UPDATE=1`）。
+
+## 自动更新与常用命令
+
+按上述标准方式安装并运行在默认 `:4318` 常驻服务后，**无需额外配置即可自动更新**：后台每 10 分钟静默检查远端新提交，工作区干净时自动 `git pull --ff-only`、按需 `npm ci` + `npm run build` 并重启服务，已打开的网页自动无感刷新；若构建或依赖安装异常，会自动回滚至更新前的稳定版本，不中断本地看板。
 
 ```bash
 npm run dev              # 本地开发热更新（前端 :5173 + 后端 :4318）
-npm run update           # 手动更新（常驻服务每 10 分钟静默检查 --ff-only 拉取构建并重启；设 AGY_DISABLE_AUTO_UPDATE=1 可关闭）
-npm run service:status   # 常驻状态（另有 service:restart / service:stop）
+npm run update           # 立即手动检查更新（旧版本升级或自定义时机用；设 AGY_DISABLE_AUTO_UPDATE=1 可关闭后台自动更新）
+npm run service:status   # 查看常驻状态（另有 service:restart / service:stop）
 npm run statusline:login -- "账号名"   # 为额外 T3 账号开启官方 agy 周剩自动同步
 npm run hook:compact:install           # 手动安装 400K 压缩提醒 Hook（卸载用 hook:compact:uninstall）
 ```
@@ -36,9 +50,9 @@ npm run hook:compact:install           # 手动安装 400K 压缩提醒 Hook（�
 默认运行完全离线、零数据上传。如果你希望在手机上随时远程查看自己的消耗看板，仓库已内置通用脱敏服务端模板（`deploy/remote-board/`）与交互引导脚本，支持 **GCP Cloud Run（`min-instances=0` 按需唤醒）** 和 **自有 VPS（Docker Compose + 本地磁盘持久化）** 两种路径：
 
 ```bash
-npm run remote:setup        # 交互引导：选择 GCP Cloud Run 或自有 VPS，自动生成密钥并部署
-npm run remote:deploy:gcp   # 后续一键更新前端并重新部署个人 Cloud Run
-npm run remote:pack:vps     # 后续一键刷新 VPS 部署包（配置 SSH 后自动同步重启）
+npm run remote:setup              # 交互引导：选择 GCP Cloud Run 或自有 VPS，自动生成密钥并部署
+npm run remote:deploy:gcp         # 手动更新前端并重新部署个人 Cloud Run
+npm run remote:pack:vps           # 手动刷新 VPS 部署包（配置 SSH 后自动同步重启）
 npm run remote:push:install       # 安装本机增量定时推送（卸载用 remote:push:uninstall）
 npm run remote:autodeploy:install # 开启本机更新后自动同步发版远程看板（仅 dist 变化时触发）
 ```

@@ -151,14 +151,39 @@ export function main(argv = process.argv.slice(2)) {
       return emit({ ok: true, updated: false, skipped: "up-to-date", head: afterHead.slice(0, 7), message: `已是最新（${afterHead.slice(0, 7)}），无需更新。` }, 0);
     }
 
-    const changed = run("git", ["diff", "--name-only", beforeHead, afterHead], { capture: true })
-      .split(/\r?\n/)
-      .filter(Boolean);
-    const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
-    if (changed.includes("package-lock.json") || changed.includes("package.json")) {
-      run(npmCmd, ["ci"], { capture: quietRun, timeout: 240_000 });
+    try {
+      const changed = run("git", ["diff", "--name-only", beforeHead, afterHead], { capture: true })
+        .split(/\r?\n/)
+        .filter(Boolean);
+      const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
+      if (changed.includes("package-lock.json") || changed.includes("package.json")) {
+        run(npmCmd, ["ci"], { capture: quietRun, timeout: 240_000 });
+      }
+      run(npmCmd, ["run", "build"], { capture: quietRun, timeout: 180_000 });
+    } catch (buildErr) {
+      let rolledBack = false;
+      try {
+        run("git", ["reset", "--hard", beforeHead], { capture: true, timeout: 30_000 });
+        rolledBack = true;
+      } catch {
+        /* 回滚失败时保留原始构建错误 */
+      }
+      const buildMsg = buildErr instanceof Error ? buildErr.message : String(buildErr);
+      return emit(
+        {
+          ok: false,
+          updated: false,
+          rolledBack,
+          before: beforeHead.slice(0, 7),
+          after: afterHead.slice(0, 7),
+          error: buildMsg,
+          message: rolledBack
+            ? `构建失败已自动回滚至 ${beforeHead.slice(0, 7)}：${buildMsg}`
+            : `更新构建失败：${buildMsg}`,
+        },
+        1
+      );
     }
-    run(npmCmd, ["run", "build"], { capture: quietRun, timeout: 180_000 });
 
     const owned = isOwnedPlist() && fs.existsSync(SERVICE_SCRIPT);
     if (!noRestart && owned) {

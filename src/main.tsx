@@ -1,6 +1,6 @@
 /**
  * Input: React StrictMode、react-dom/client、virtual:tailwind.css 虚拟样式入口、TooltipProvider 与 App 根组件。
- * Output: 将 AntiGravity Token Radar 前端视图树挂载至 DOM #root 节点。
+ * Output: 将 MiTok 前端视图树挂载至 DOM #root 节点。
  * Pos: 前端浏览器端唯一运行时启动入口（src/main.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */

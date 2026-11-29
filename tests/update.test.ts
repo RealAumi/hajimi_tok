@@ -124,6 +124,10 @@ process.exit(0);
     `#!${nodeBin}
 const fs = require("node:fs");
 fs.appendFileSync(${JSON.stringify(callLogPath)}, JSON.stringify({ cmd: "npm", args: process.argv.slice(2) }) + "\\n");
+if (process.env.TEST_NPM_BUILD_FAIL === "1" && process.argv[2] === "run" && process.argv[3] === "build") {
+  console.error("simulated build failure");
+  process.exit(1);
+}
 process.exit(0);
 `
   );
@@ -267,6 +271,30 @@ describe("lean scripts/update.mjs & scripts/service.mjs", () => {
       await new Promise((r) => setTimeout(r, 50));
     }
     expect(fs.readFileSync(hookMarker, "utf8")).toBe(`${sb.workDir}|git-pull`);
+  }, 20_000);
+
+  it("rolls back HEAD to beforeHead automatically when build fails during update", async () => {
+    const sb = createSandbox();
+    const beforeHead = gitIn(sb.workDir, ["rev-parse", "HEAD"]);
+
+    fs.writeFileSync(path.join(sb.seedDir, "app.txt"), "broken-v5\n", "utf8");
+    gitIn(sb.seedDir, ["add", "."]);
+    gitIn(sb.seedDir, ["commit", "-m", "broken v5"]);
+    gitIn(sb.seedDir, ["push", "origin", "master"]);
+
+    const failRes = await runScript(UPDATE_SCRIPT, sb, ["--silent", "--no-restart", "--json"], {
+      TEST_NPM_BUILD_FAIL: "1",
+    });
+    expect(failRes.status).toBe(1);
+    expect(JSON.parse(failRes.stdout.trim())).toMatchObject({ ok: false, updated: false, rolledBack: true });
+    expect(gitIn(sb.workDir, ["rev-parse", "HEAD"])).toBe(beforeHead);
+    expect(fs.readFileSync(path.join(sb.workDir, "app.txt"), "utf8")).toBe("v1\n");
+
+    // 构建恢复正常后下一轮可正常拉取更新
+    const recoverRes = await runScript(UPDATE_SCRIPT, sb, ["--silent", "--no-restart", "--json"]);
+    expect(recoverRes.status).toBe(0);
+    expect(JSON.parse(recoverRes.stdout.trim())).toMatchObject({ ok: true, updated: true });
+    expect(fs.readFileSync(path.join(sb.workDir, "app.txt"), "utf8")).toBe("broken-v5\n");
   }, 20_000);
 
   it.skipIf(process.platform !== "darwin")(
