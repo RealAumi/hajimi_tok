@@ -39,19 +39,13 @@ const BUILD_ID = crypto.createHash("sha1").update(RAW_DIST_HTML).digest("hex").s
 
 const PWA_HEAD_INJECT = `    <meta name="robots" content="noindex, nofollow" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
-    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta id="mitok-status-bar" name="apple-mobile-web-app-status-bar-style" content="default" />
     <meta name="apple-mobile-web-app-title" content="MiTok" />
     <link rel="manifest" href="/manifest.json" />
   </head>`;
 
 const APP_HTML = RAW_DIST_HTML.replace("</head>", PWA_HEAD_INJECT);
-const PUBLIC_ROOT_FILES = new Set([
-  "/mitok-logo.png",
-  "/mitok-logo-dark.png",
-  "/favicon.png",
-  "/favicon-dark.png",
-  "/apple-touch-icon.png",
-]);
+const PUBLIC_ROOT_PNG_RE = /^\/(?:mitok-logo(?:-[a-z0-9_]+)*|favicon(?:-dark)?|apple-touch-icon)\.png$/;
 
 const MANIFEST_JSON = JSON.stringify({
   name: "MiTok",
@@ -506,7 +500,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    if (PUBLIC_ROOT_FILES.has(pathname) && req.method === "GET") {
+    if (PUBLIC_ROOT_PNG_RE.test(pathname) && req.method === "GET") {
       serveDistFile(pathname.slice(1), "public, max-age=86400", res);
       return;
     }

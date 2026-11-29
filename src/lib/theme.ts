@@ -276,10 +276,25 @@ export function applyThemeToDocument(
   const resolved = resolveEffectiveMode(mode);
   if (typeof document !== "undefined") {
     const root = document.documentElement;
+    const presetMeta = getThemePresetMeta(preset);
+    const chromeBg = resolved === "dark" ? presetMeta.swatches.darkBg : presetMeta.swatches.lightBg;
     root.classList.toggle("dark", resolved === "dark");
     root.dataset.theme = preset;
     root.style.colorScheme = resolved;
+    root.style.backgroundColor = chromeBg;
+    if (document.body?.style) {
+      document.body.style.backgroundColor = chromeBg;
+    }
     if (typeof document.getElementById === "function") {
+      // 同步更新移动端 Safari / PWA 顶栏安全区 theme-color，消除暗色切换后的顶部白条
+      const themeColorMeta = document.getElementById("mitok-theme-color");
+      if (themeColorMeta) {
+        themeColorMeta.setAttribute("content", chromeBg);
+      }
+      const statusBarMeta = document.getElementById("mitok-status-bar");
+      if (statusBarMeta) {
+        statusBarMeta.setAttribute("content", resolved === "dark" ? "black-translucent" : "default");
+      }
       const fav = document.getElementById("mitok-favicon");
       if (fav) {
         fav.setAttribute("href", resolved === "dark" ? "/favicon-dark.png" : "/favicon.png");

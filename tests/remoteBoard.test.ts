@@ -69,6 +69,7 @@ describe("deploy/remote-board/server.mjs (VPS disk persistence mode)", () => {
     fs.writeFileSync(path.join(distDir, "index.html"), "<!doctype html><html><head><title>MiTok</title></head><body>ok</body></html>");
     fs.writeFileSync(path.join(distDir, "mitok-logo.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
     fs.writeFileSync(path.join(distDir, "mitok-logo-dark.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    fs.writeFileSync(path.join(distDir, "mitok-logo-2b-dark.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
     fs.writeFileSync(path.join(distDir, "favicon.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
     fs.writeFileSync(path.join(distDir, "favicon-dark.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
     const snapshotFile = path.join(tmp, "data", "snapshot.json.gz");
@@ -108,6 +109,10 @@ describe("deploy/remote-board/server.mjs (VPS disk persistence mode)", () => {
     const darkLogoRes = await fetch(`${base1}/mitok-logo-dark.png`);
     expect(darkLogoRes.status).toBe(200);
     expect(darkLogoRes.headers.get("content-type")).toBe("image/png");
+
+    const milestoneLogoRes = await fetch(`${base1}/mitok-logo-2b-dark.png`);
+    expect(milestoneLogoRes.status).toBe(200);
+    expect(milestoneLogoRes.headers.get("content-type")).toBe("image/png");
 
     const darkFavRes = await fetch(`${base1}/favicon-dark.png`);
     expect(darkFavRes.status).toBe(200);

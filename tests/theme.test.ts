@@ -21,6 +21,12 @@ import {
   resolveInitialThemeMode,
   resolveInitialThemePreset,
 } from "../src/lib/theme";
+import {
+  AVATAR_MILESTONES,
+  isAvatarMilestoneUnlocked,
+  resolveActiveAvatarMilestone,
+  resolveHighestUnlockedAvatar,
+} from "../src/lib/avatarMilestones";
 import { buildVirtualThemeCss } from "../src/lib/themeCss";
 import { buildSmoothAreaPath, buildSmoothLinePath } from "../src/lib/chartPath";
 import { ensureDistinctColors, resolveModelStyle } from "../src/lib/modelStyle";
@@ -79,7 +85,7 @@ describe("theme system & virtual CSS tokens", () => {
     const classes = new Set<string>();
     const root = {
       dataset: {} as Record<string, string>,
-      style: { colorScheme: "" },
+      style: { colorScheme: "", backgroundColor: "" },
       classList: {
         toggle(name: string, force?: boolean) {
           if (force) classes.add(name);
@@ -87,18 +93,26 @@ describe("theme system & virtual CSS tokens", () => {
         },
       },
     };
+    const body = { style: { backgroundColor: "" } };
     vi.stubGlobal("window", {
       localStorage: {
         getItem: (k: string) => store.get(k) ?? null,
         setItem: (k: string, v: string) => { store.set(k, v); },
       },
     });
-    const faviconAttrs = new Map<string, string>();
+    const elAttrs = new Map<string, Map<string, string>>();
+    const makeEl = (id: string) => ({
+      setAttribute: (k: string, v: string) => {
+        if (!elAttrs.has(id)) elAttrs.set(id, new Map());
+        elAttrs.get(id)!.set(k, v);
+      },
+    });
     vi.stubGlobal("document", {
       documentElement: root,
+      body,
       getElementById: (id: string) =>
-        id === "mitok-favicon"
-          ? { setAttribute: (k: string, v: string) => faviconAttrs.set(k, v) }
+        id === "mitok-favicon" || id === "mitok-theme-color" || id === "mitok-status-bar"
+          ? makeEl(id)
           : null,
     });
 
@@ -117,10 +131,17 @@ describe("theme system & virtual CSS tokens", () => {
       expect(classes.has("dark")).toBe(true);
       expect(root.dataset.theme).toBe("linear");
       expect(root.style.colorScheme).toBe("dark");
-      expect(faviconAttrs.get("href")).toBe("/favicon-dark.png");
+      expect(root.style.backgroundColor).toBe("#131020");
+      expect(body.style.backgroundColor).toBe("#131020");
+      expect(elAttrs.get("mitok-theme-color")?.get("content")).toBe("#131020");
+      expect(elAttrs.get("mitok-status-bar")?.get("content")).toBe("black-translucent");
+      expect(elAttrs.get("mitok-favicon")?.get("href")).toBe("/favicon-dark.png");
 
       expect(applyThemeToDocument("light", "classic")).toBe("light");
-      expect(faviconAttrs.get("href")).toBe("/favicon.png");
+      expect(root.style.backgroundColor).toBe("#f8fafc");
+      expect(elAttrs.get("mitok-theme-color")?.get("content")).toBe("#f8fafc");
+      expect(elAttrs.get("mitok-status-bar")?.get("content")).toBe("default");
+      expect(elAttrs.get("mitok-favicon")?.get("href")).toBe("/favicon.png");
 
       // 旧预设与异常值安全回退
       store.set(THEME_PRESET_STORAGE_KEY, "indigo");
@@ -207,5 +228,26 @@ describe("model style & distinct chart palette resolution", () => {
       { id: "c", color: "#10b981" },
     ]);
     expect(new Set(items.map((x) => x.color.toLowerCase())).size).toBe(3);
+  });
+});
+
+describe("cycle token avatar milestones", () => {
+  it("unlocks 500M / 1B / 1.5B / 2B / 3B tiers progressively with day & night assets", () => {
+    expect(AVATAR_MILESTONES.map((m) => m.id)).toEqual(["base", "500m", "1b", "1_5b", "2b", "3b"]);
+    expect(resolveHighestUnlockedAvatar(0).id).toBe("base");
+    expect(resolveHighestUnlockedAvatar(499_999_999).id).toBe("base");
+    expect(resolveHighestUnlockedAvatar(500_000_000).id).toBe("500m");
+    expect(resolveHighestUnlockedAvatar(1_000_000_000).id).toBe("1b");
+    expect(resolveHighestUnlockedAvatar(1_500_000_000).id).toBe("1_5b");
+    expect(resolveHighestUnlockedAvatar(2_360_000_000).id).toBe("2b");
+    expect(resolveHighestUnlockedAvatar(3_000_000_000).id).toBe("3b");
+
+    // 已解锁档位可手动指定；未解锁档位安全回落至当前最高已解锁档位
+    expect(isAvatarMilestoneUnlocked("2b", 2_360_000_000)).toBe(true);
+    expect(isAvatarMilestoneUnlocked("3b", 2_360_000_000)).toBe(false);
+    expect(resolveActiveAvatarMilestone(2_360_000_000, "auto").id).toBe("2b");
+    expect(resolveActiveAvatarMilestone(2_360_000_000, "1b").id).toBe("1b");
+    expect(resolveActiveAvatarMilestone(2_360_000_000, "3b").id).toBe("2b");
+    expect(resolveActiveAvatarMilestone(120_000_000, "2b").id).toBe("base");
   });
 });

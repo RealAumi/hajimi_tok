@@ -1,11 +1,17 @@
 /**
- * Input: React 钩子、lucide-react 图标、@/lib/theme 主题预设与控制器类型、@/components/ui Button 与 Tooltip。
- * Output: 导出 ThemeSwitcher 顶栏主题配色弹窗与一键明暗切换组合控件（实时展示每套主题真实画布、圆角、卡片色与四色图表色盘预览）。
+ * Input: React 钩子、lucide-react 图标、@/lib/theme 主题预设与控制器类型、@/lib/avatarMilestones 6 档周期用量头像里程碑、@/lib/format Token 格式化、@/components/ui Button 与 Tooltip。
+ * Output: 导出 ThemeSwitcher 顶栏主题配色弹窗与一键明暗切换组合控件（实时展示每套主题预览与周期用量头像装扮解锁栏）。
  * Pos: 全局顶栏外观定制入口组件，供主看板（App.tsx）与重置日历页（ResetCalendarPage.tsx）共同复用（src/components/ThemeSwitcher.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { type CSSProperties, useEffect, useId, useRef, useState } from "react";
-import { Check, Monitor, Moon, Palette, Sun } from "lucide-react";
+import { Check, Lock, Monitor, Moon, Palette, Sun } from "lucide-react";
+import {
+  AVATAR_MILESTONES,
+  isAvatarMilestoneUnlocked,
+  type AvatarMilestoneController,
+} from "@/lib/avatarMilestones";
+import { formatTokens } from "@/lib/format";
 import {
   THEME_PRESETS,
   type ThemeController,
@@ -17,6 +23,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 /** ThemeSwitcher 组件入参 */
 export interface ThemeSwitcherProps {
   theme: ThemeController; // 由 useThemeState() 返回的主题状态与操作集合
+  avatar?: AvatarMilestoneController; // 可选周期用量成就头像控制器
 }
 
 const MODE_OPTIONS: ReadonlyArray<{
@@ -35,7 +42,7 @@ const MODE_OPTIONS: ReadonlyArray<{
  * 参数：props — theme 主题控制器实例。
  * 返回值：顶栏右侧主题操作按钮组节点。
  */
-export function ThemeSwitcher({ theme }: ThemeSwitcherProps) {
+export function ThemeSwitcher({ theme, avatar }: ThemeSwitcherProps) {
   const [open, setOpen] = useState(false);
   const [panelTop, setPanelTop] = useState(64);
   const wrapRef = useRef<HTMLDivElement | null>(null);
@@ -175,6 +182,89 @@ export function ThemeSwitcher({ theme }: ThemeSwitcherProps) {
               })}
             </div>
           </div>
+
+          {/* 1.2.1. 周期用量头像装扮解锁栏（白天 / 黑夜双套实时预览） */}
+          {avatar && (
+            <div className="mb-3.5 space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-medium text-[var(--theme-text-muted)]">
+                  头像装扮
+                </span>
+                <div className="flex items-center gap-1.5">
+                  {avatar.preference !== "auto" && (
+                    <button
+                      type="button"
+                      onClick={avatar.resetAuto}
+                      className="cursor-pointer rounded border border-[var(--theme-border)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--theme-text-muted)] transition-colors hover:border-[var(--theme-accent)] hover:text-[var(--theme-accent-ink)]"
+                    >
+                      跟随最高
+                    </button>
+                  )}
+                  <span className="font-mono text-[10px] tabular-nums text-[var(--theme-text-muted)]">
+                    {AVATAR_MILESTONES.filter((m) => isAvatarMilestoneUnlocked(m.id, avatar.cycleTokens)).length}/
+                    {AVATAR_MILESTONES.length}
+                  </span>
+                </div>
+              </div>
+              <div
+                role="radiogroup"
+                aria-label="周期用量头像装扮"
+                className="grid grid-cols-6 gap-1.5"
+              >
+                {AVATAR_MILESTONES.map((item) => {
+                  const unlocked = isAvatarMilestoneUnlocked(item.id, avatar.cycleTokens);
+                  const selected = avatar.active.id === item.id;
+                  const tip = unlocked
+                    ? `${item.name} · ${item.badge}`
+                    : `本周期满 ${item.badge} 解锁（当前 ${formatTokens(avatar.cycleTokens)}）`;
+                  return (
+                    <Tooltip key={item.id}>
+                      <TooltipTrigger asChild>
+                        <button
+                          type="button"
+                          role="radio"
+                          aria-checked={selected}
+                          aria-label={tip}
+                          data-avatar-option={item.id}
+                          data-unlocked={unlocked ? "true" : "false"}
+                          disabled={!unlocked}
+                          onClick={() => unlocked && avatar.selectTier(item.id)}
+                          className={`relative flex flex-col items-center gap-0.5 rounded-xl border px-1 py-1.5 transition-all ${
+                            selected
+                              ? "cursor-pointer border-[var(--theme-accent)] bg-[var(--theme-accent-soft)] ring-1 ring-[var(--theme-accent)]"
+                              : unlocked
+                                ? "cursor-pointer border-[var(--theme-border)] bg-[var(--theme-surface)] hover:border-[var(--theme-border-strong)]"
+                                : "cursor-not-allowed border-[var(--theme-border)] bg-[var(--theme-surface-muted)] opacity-50"
+                          }`}
+                        >
+                          <img
+                            src={isDark ? item.darkSrc : item.lightSrc}
+                            alt={item.name}
+                            width={28}
+                            height={28}
+                            decoding="async"
+                            draggable={false}
+                            className={`size-7 object-contain transition-transform ${
+                              unlocked ? "group-hover:scale-105" : "grayscale"
+                            }`}
+                          />
+                          <span className="font-mono text-[9px] leading-none font-medium tabular-nums text-[var(--theme-text-secondary)]">
+                            {item.badge}
+                          </span>
+                          {!unlocked && (
+                            <span className="absolute top-1 right-1 flex size-3 items-center justify-center rounded-full bg-[var(--theme-surface-solid)]/90 text-[var(--theme-text-muted)]">
+                              <Lock className="size-2" strokeWidth={2.3} />
+                            </span>
+                          )}
+                        </button>
+                      </TooltipTrigger>
+                      <TooltipContent>{tip}</TooltipContent>
+                    </Tooltip>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {/* 1.3. 经典原版（默认通栏）+ 6 套鲜明风格主题 2x3 缩略图卡片 */}
           <div className="space-y-2">

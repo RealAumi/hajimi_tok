@@ -21,6 +21,7 @@ import {
   toLocalDayKey,
   type ResetCalendarItem,
 } from "@/lib/format";
+import { useAvatarMilestoneState } from "@/lib/avatarMilestones";
 import { useThemeState } from "@/lib/theme";
 import { BrandLogo } from "@/components/BrandLogo";
 import { ThemeSwitcher } from "@/components/ThemeSwitcher";
@@ -58,6 +59,7 @@ function toDatetimeLocalValue(d: Date): string {
 export function ResetCalendarPage({ onNavigateHome }: { onNavigateHome?: () => void } = {}) {
   // 0. 主题、重置记录列表、当前查看月份、选中日期与登记表单状态
   const theme = useThemeState();
+  const avatar = useAvatarMilestoneState(0, theme.resolvedMode, true);
   const [sources, setSources] = useState<DataSourceInfo[]>([]);
   const [selectedDayKey, setSelectedDayKey] = useState<string | null>(null);
   const [activeSource, setActiveSource] = useState<string>(() => {
@@ -231,10 +233,10 @@ export function ResetCalendarPage({ onNavigateHome }: { onNavigateHome?: () => v
   return (
     <TooltipProvider delayDuration={120}>
       <div className="theme-canvas min-h-screen">
-        <header className="theme-header sticky top-0 z-30 border-b">
+        <header className="theme-header sticky top-0 z-30 border-b pt-[env(safe-area-inset-top)]">
           <div className="mx-auto flex max-w-[1320px] flex-wrap items-center justify-between gap-2 px-3 py-2 sm:px-6 sm:py-2.5">
             <div className="flex min-w-0 items-center gap-2">
-              <BrandLogo />
+              <BrandLogo avatar={avatar.active} />
               <h1 className="shrink-0 text-[13px] font-semibold tracking-tight text-[var(--theme-text)]">
                 重置日历
               </h1>
@@ -282,7 +284,7 @@ export function ResetCalendarPage({ onNavigateHome }: { onNavigateHome?: () => v
               </Button>
             </div>
 
-            <ThemeSwitcher theme={theme} />
+            <ThemeSwitcher theme={theme} avatar={avatar} />
           </div>
         </header>
 

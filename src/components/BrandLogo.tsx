@@ -1,10 +1,11 @@
 /**
- * Input: React 状态/引用/副作用钩子、@/lib/brandBlessings 30 句吉祥话洗牌抽签与 public/mitok-logo.png / public/mitok-logo-dark.png 双模式像素少女素材。
- * Output: 导出 BrandLogo 可互动品牌徽标组件，按亮/暗模式自动切换日夜两套像素少女形象，支持 1/2/3 连击渐进反馈与三连击单行胶囊吉祥话浮层（2 秒自动关闭）。
+ * Input: React 状态/引用/副作用钩子、@/lib/brandBlessings 30 句吉祥话洗牌抽签与 @/lib/avatarMilestones 6 档周期用量明暗双态像素头像资源。
+ * Output: 导出 BrandLogo 可互动品牌徽标组件，按亮/暗模式与周期用量解锁档位无缝展示日夜像素少女形象，支持 1/2/3 连击渐进反馈与三连击单行胶囊吉祥话浮层（2 秒自动关闭）。
  * Pos: 全局品牌视觉与轻互动彩蛋入口，复用于主看板与重置日历顶栏（src/components/BrandLogo.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
+import { AVATAR_MILESTONES, type AvatarMilestoneMeta } from "@/lib/avatarMilestones";
 import { drawNextBlessing, type BlessingDeckState } from "@/lib/brandBlessings";
 import { cn } from "@/lib/utils";
 
@@ -54,11 +55,17 @@ function PixelStarSvg({ color, size }: { color: string; size: number }) {
 }
 
 /**
- * 职责：渲染 MiTok 2D 像素少女徽标（白天冰蓝笑颜版 / 黑夜星紫眨眼月光版）；点击 1/2/3 下呈现渐进弹跳与像素星花，第 3 下弹出纯单句随机吉祥话并在 2 秒后自动关闭。
- * 参数：className — 可选图标尺寸覆写类名。
+ * 职责：渲染 MiTok 2D 像素少女徽标（随亮/暗模式与当前周期用量里程碑自动切换专属装扮）；点击 1/2/3 下呈现渐进弹跳与像素星花，第 3 下弹出纯单句随机吉祥话并在 2 秒后自动关闭。
+ * 参数：className — 可选图标尺寸覆写类名；avatar — 当前生效的里程碑头像配置（默认初心版）。
  * 返回值：带极简隐藏彩蛋的明暗双态品牌徽标节点。
  */
-export function BrandLogo({ className }: { className?: string }) {
+export function BrandLogo({
+  className,
+  avatar = AVATAR_MILESTONES[0],
+}: {
+  className?: string;
+  avatar?: AvatarMilestoneMeta;
+}) {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const comboRef = useRef<number>(0);
   const comboTimerRef = useRef<number | null>(null);
@@ -178,9 +185,10 @@ export function BrandLogo({ className }: { className?: string }) {
           )}
         >
           <img
-            src="/mitok-logo.png"
+            src={avatar.lightSrc}
             alt="MiTok"
             data-logo-variant="light"
+            data-avatar-tier={avatar.id}
             width={32}
             height={32}
             decoding="async"
@@ -188,9 +196,10 @@ export function BrandLogo({ className }: { className?: string }) {
             className={cn("block size-7 shrink-0 select-none object-contain dark:hidden sm:size-8", className)}
           />
           <img
-            src="/mitok-logo-dark.png"
+            src={avatar.darkSrc}
             alt="MiTok"
             data-logo-variant="dark"
+            data-avatar-tier={avatar.id}
             width={32}
             height={32}
             decoding="async"

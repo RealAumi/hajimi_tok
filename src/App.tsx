@@ -20,6 +20,7 @@ import {
 } from "@/lib/format";
 import { resolveModelPool, stripModelReasoningSuffix } from "@/lib/models";
 import { bindPageResumeLifecycle, fetchWithRetry, isSilentFetchAbort } from "@/lib/resilientFetch";
+import { resolveMilestoneCycleTokens, useAvatarMilestoneState } from "@/lib/avatarMilestones";
 import { useThemeState } from "@/lib/theme";
 import { BrandLogo } from "@/components/BrandLogo";
 import { CacheHitRateCard } from "@/components/CacheHitRateCard";
@@ -214,6 +215,8 @@ export function App() {
       : "60"
   );
   const [hoveredNodeSeq, setHoveredNodeSeq] = useState<number | null>(null);
+  const cyclePeakRef = useRef<{ key: string; tokens: number }>({ key: "", tokens: 0 });
+  const avatar = useAvatarMilestoneState(resolveMilestoneCycleTokens(summary, cycle, cyclePeakRef.current), theme.resolvedMode);
   const summaryCacheRef = useRef<Map<string, DashboardSummaryPayload>>(new Map()); // 前端切池瞬显缓存（SWR）
   const etagCacheRef = useRef<Map<string, string>>(new Map()); // 前端 ETag 缓存，数据未变时 304 零重绘
   const abortRef = useRef<AbortController | null>(null); // 取消过期在途请求，防止慢响应反覆盖新切池
@@ -466,11 +469,11 @@ export function App() {
     <TooltipProvider delayDuration={150}>
       <div className="theme-canvas min-h-screen overflow-x-hidden">
         {/* 现代极简粘性顶栏（移动端严格 2 行紧凑排布，桌面端单行对齐） */}
-        <header className="theme-header sticky top-0 z-30 border-b">
+        <header className="theme-header sticky top-0 z-30 border-b pt-[env(safe-area-inset-top)]">
           <div className="mx-auto flex max-w-[1320px] flex-wrap items-center justify-between gap-2 px-3 py-2 sm:gap-3 sm:px-6 sm:py-2.5">
             <div className="flex min-w-0 flex-wrap items-center gap-2 sm:gap-3">
               <div className="flex shrink-0 items-center gap-2">
-                <BrandLogo />
+                <BrandLogo avatar={avatar.active} />
                 <h1 className="text-[14px] font-semibold tracking-tight whitespace-nowrap text-[var(--theme-text)]">
                   MiTok
                 </h1>
@@ -638,7 +641,7 @@ export function App() {
                 <TooltipContent>重置日历 / 登记</TooltipContent>
               </Tooltip>
 
-              <ThemeSwitcher theme={theme} />
+              <ThemeSwitcher theme={theme} avatar={avatar} />
             </div>
           </div>
         </header>
