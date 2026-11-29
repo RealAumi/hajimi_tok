@@ -88,7 +88,7 @@ export const ModelCallChart = memo(function ModelCallChart({
     onWindowKeyChange?.(k);
   };
   const storageKey = `agy_chart_hidden_nodes_${variant}_v1`;
-  const { containerRef, svgWidth } = useContainerWidth(true, 640); // SVG 实测像素宽度（支持空态切有数据自动重绑）
+  const { containerRef, wrapRef, svgWidth } = useContainerWidth(true, 560); // 回调 Ref 实测像素宽度（支持空态切有数据自动重绑）
   const [innerHoveredIdx, setInnerHoveredIdx] = useState<number | null>(null); // 非受控悬停下标
   const [touchPinned, setTouchPinned] = useState(false); // 移动端触摸定格浮窗态
   const [hiddenFamilies, setHiddenFamilies] = useState<Set<string>>(
@@ -98,6 +98,19 @@ export const ModelCallChart = memo(function ModelCallChart({
   useEffect(() => {
     writeStoredJson(storageKey, [...hiddenFamilies]);
   }, [storageKey, hiddenFamilies]);
+
+  useEffect(() => {
+    if (!touchPinned) return;
+    const onOutside = (e: PointerEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
+        setTouchPinned(false);
+        setInnerHoveredIdx(null);
+        onHoverSeq?.(null);
+      }
+    };
+    document.addEventListener("pointerdown", onOutside);
+    return () => document.removeEventListener("pointerdown", onOutside);
+  }, [touchPinned, wrapRef, onHoverSeq]);
 
   const toggleFamily = (familyKey: string) => {
     setHiddenFamilies((prev) => {
@@ -458,7 +471,7 @@ export const ModelCallChart = memo(function ModelCallChart({
                     ? "单次调用节点 TPS 曲线图"
                     : "模型调用节点 Token 曲线图"
               }
-              className="block w-full max-w-full cursor-crosshair overflow-visible"
+              className="block w-full max-w-full cursor-crosshair overflow-hidden"
             >
               <defs>
                 {chartData.seriesPaths.map(({ style }) => (

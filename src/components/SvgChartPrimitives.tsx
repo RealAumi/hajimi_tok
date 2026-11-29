@@ -57,7 +57,7 @@ export function observeElementWidth(
  * 参数：active — 当前视图是否激活宽度监听；defaultWidth — 初始兜底宽度（像素）。
  * 返回值：{ containerRef, wrapRef, svgWidth }。
  */
-export function useContainerWidth(active = true, defaultWidth = 640) {
+export function useContainerWidth(active = true, defaultWidth = 560) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const [wrapEl, setWrapEl] = useState<HTMLDivElement | null>(null);
   const [svgWidth, setSvgWidth] = useState<number>(defaultWidth);

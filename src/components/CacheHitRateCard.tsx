@@ -123,7 +123,7 @@ export const CacheHitRateCard = memo(function CacheHitRateCard({
     () => new Set(readStoredJson<string[]>("agy_chart_hidden_cache_rate_v1", []))
   );
   const [hoveredDayIdx, setHoveredDayIdx] = useState<number | null>(null);
-  const { containerRef, wrapRef, svgWidth } = useContainerWidth(granularity === "7d", 640);
+  const { containerRef, wrapRef, svgWidth } = useContainerWidth(granularity === "7d", 560);
 
   useEffect(() => {
     writeStoredJson("agy_chart_hidden_cache_rate_v1", [...hiddenSeries]);
@@ -423,7 +423,7 @@ export const CacheHitRateCard = memo(function CacheHitRateCard({
               viewBox={`0 0 ${svgWidth} ${CHART_HEIGHT}`}
               role="img"
               aria-label="所选周期按日缓存命中率变化折线图"
-              className="block w-full max-w-full overflow-visible"
+              className="block w-full max-w-full overflow-hidden"
               onMouseLeave={() => setHoveredDayIdx(null)}
             >
               <defs>

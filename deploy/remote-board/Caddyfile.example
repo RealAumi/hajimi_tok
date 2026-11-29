@@ -1,0 +1,4 @@
+# 将下方域名替换为解析到你自有 VPS 的域名；Caddy 会自动申请并续期 HTTPS 证书
+your-mitok-domain.example.com {
+  reverse_proxy 127.0.0.1:8080
+}

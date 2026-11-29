@@ -68,7 +68,7 @@ function ConversationCacheRateChart({
   overallCacheHitRate: number;
   onSelectCallIndex: (callIndex: number) => void;
 }) {
-  const { containerRef, svgWidth } = useContainerWidth(true, 640);
+  const { containerRef, svgWidth } = useContainerWidth(true, 560);
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
 
   const chart = useMemo(() => {
@@ -200,7 +200,7 @@ function ConversationCacheRateChart({
           viewBox={`0 0 ${svgWidth} ${STEP_CHART_HEIGHT}`}
           role="img"
           aria-label="当前会话逐轮缓存命中率变化折线图"
-          className="block w-full max-w-full cursor-crosshair overflow-visible"
+          className="block w-full max-w-full cursor-crosshair overflow-hidden"
         >
           <SvgAreaGradients
             items={[{ id: "conv-detail-cache-grad", color: "#10b981", topOpacity: 0.2 }]}

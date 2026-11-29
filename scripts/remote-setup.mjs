@@ -1,0 +1,345 @@
+/**
+ * Input: Node 22 内置 child_process/crypto/fs/os/path/readline 模块、deploy/remote-board 模板目录与用户交互输入。
+ * Output: 提供 GCP Cloud Run 与自有 VPS（Docker Compose）双路径自托管引导、打包部署及本机定时推送安装 CLI。
+ * Pos: 项目内置远程手机看板一键引导与部署入口脚本（scripts/remote-setup.mjs，挂载为 npm run remote:*）。
+ * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
+ */
+import { execFileSync, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import readline from "node:readline/promises";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "..");
+const TEMPLATE_DIR = path.join(REPO_ROOT, "deploy", "remote-board");
+const CONFIG_DIR = path.join(os.homedir(), ".config", "mitok");
+const DEPLOY_ENV_PATH = path.join(CONFIG_DIR, "remote-deploy.env");
+const PUSHER_ENV_PATH = path.join(CONFIG_DIR, "remote-pusher.env");
+const BUNDLE_ROOT = path.join(os.homedir(), ".mitok-remote-bundle");
+const LAUNCHD_LABEL = process.env.MITOK_PUSHER_LABEL || "com.mitok.remote-pusher";
+const PLIST_PATH = path.join(os.homedir(), "Library", "LaunchAgents", `${LAUNCHD_LABEL}.plist`);
+
+function loadEnv(filePath) {
+  if (!fs.existsSync(filePath)) return {};
+  const out = {};
+  for (const line of fs.readFileSync(filePath, "utf8").split(/\r?\n/)) {
+    const t = line.trim();
+    if (!t || t.startsWith("#")) continue;
+    const eq = t.indexOf("=");
+    if (eq <= 0) continue;
+    out[t.slice(0, eq).trim()] = t.slice(eq + 1).trim();
+  }
+  return out;
+}
+
+function writeSecretEnv(filePath, entries) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  const lines = Object.entries(entries)
+    .filter(([, v]) => v !== undefined && v !== null && String(v).trim() !== "")
+    .map(([k, v]) => `${k}=${String(v).trim()}`);
+  fs.writeFileSync(filePath, `${lines.join("\n")}\n`, { mode: 0o600 });
+  fs.chmodSync(filePath, 0o600);
+}
+
+function runInherited(cmd, args, cwd = REPO_ROOT) {
+  const res = spawnSync(cmd, args, { cwd, stdio: "inherit" });
+  if (res.status !== 0) {
+    throw new Error(`命令执行失败：${cmd} ${args.join(" ")} (exit=${res.status ?? "null"})`);
+  }
+}
+
+function hasBin(bin) {
+  const res = spawnSync("which", [bin], { stdio: "ignore" });
+  return res.status === 0;
+}
+
+function copyDirClean(srcDir, dstDir) {
+  fs.rmSync(dstDir, { recursive: true, force: true });
+  fs.mkdirSync(dstDir, { recursive: true });
+  fs.cpSync(srcDir, dstDir, { recursive: true });
+}
+
+function buildAndStageBundle(mode, extraServerEnv = null) {
+  console.log("\n[1/3] 构建最新 MiTok 前端静态产物 (dist/)...");
+  runInherited("npm", ["run", "build"], REPO_ROOT);
+
+  const stageDir = path.join(BUNDLE_ROOT, mode);
+  fs.mkdirSync(stageDir, { recursive: true });
+  for (const name of ["server.mjs", "login.html", "Dockerfile", "docker-compose.yml", "Caddyfile.example"]) {
+    const src = path.join(TEMPLATE_DIR, name);
+    if (fs.existsSync(src)) fs.copyFileSync(src, path.join(stageDir, name));
+  }
+  copyDirClean(path.join(REPO_ROOT, "dist"), path.join(stageDir, "dist"));
+
+  if (extraServerEnv) {
+    writeSecretEnv(path.join(stageDir, ".env.remote"), extraServerEnv);
+  }
+  console.log(`[2/3] 已生成仓库外脱敏部署包：${stageDir}`);
+  return stageDir;
+}
+
+function deployGcpFromConfig(cfg) {
+  if (!hasBin("gcloud")) {
+    throw new Error("未检测到 gcloud CLI，请先安装 Google Cloud SDK 并执行 gcloud auth login。");
+  }
+  const project = cfg.GCP_PROJECT;
+  const region = cfg.GCP_REGION || "us-central1";
+  const service = cfg.GCP_SERVICE || "mitok-board";
+  const bucket = cfg.GCS_BUCKET;
+  if (!project || !bucket || !cfg.VIEW_PASSWORD || !cfg.PUSH_TOKEN || !cfg.COOKIE_SECRET) {
+    throw new Error(`缺少 GCP 部署配置，请先运行 npm run remote:setup（配置路径：${DEPLOY_ENV_PATH}）`);
+  }
+
+  const stageDir = buildAndStageBundle("cloudrun");
+  console.log(`\n[3/3] 正在部署至 GCP Cloud Run (${project} / ${region} / ${service})...`);
+  const envVars = [
+    `VIEW_PASSWORD=${cfg.VIEW_PASSWORD}`,
+    `PUSH_TOKEN=${cfg.PUSH_TOKEN}`,
+    `COOKIE_SECRET=${cfg.COOKIE_SECRET}`,
+    `GCS_BUCKET=${bucket}`,
+    `GCS_OBJECT=${cfg.GCS_OBJECT || "snapshot-full.json.gz"}`,
+  ].join(",");
+
+  runInherited("gcloud", [
+    "run", "deploy", service,
+    "--source", stageDir,
+    "--region", region,
+    "--project", project,
+    "--allow-unauthenticated",
+    "--min-instances=0",
+    "--max-instances=2",
+    "--memory=512Mi",
+    `--set-env-vars=${envVars}`,
+  ]);
+
+  const url = execFileSync(
+    "gcloud",
+    ["run", "services", "describe", service, `--region=${region}`, `--project=${project}`, "--format=value(status.url)"],
+    { encoding: "utf8" }
+  ).trim();
+
+  if (url) {
+    writeSecretEnv(PUSHER_ENV_PATH, {
+      REMOTE_URL: url,
+      PUSH_TOKEN: cfg.PUSH_TOKEN,
+      LOCAL_BASE: cfg.LOCAL_BASE || "http://127.0.0.1:4318",
+      POLL_MS: cfg.POLL_MS || "60000",
+    });
+    console.log(`\n部署完成，远程看板地址：${url}`);
+    console.log(`已自动写入本机推送配置（chmod 600）：${PUSHER_ENV_PATH}`);
+  }
+  return url;
+}
+
+function packOrPushVps(cfg) {
+  if (!cfg.VIEW_PASSWORD || !cfg.PUSH_TOKEN || !cfg.COOKIE_SECRET) {
+    throw new Error(`缺少 VPS 部署密钥配置，请先运行 npm run remote:setup（配置路径：${DEPLOY_ENV_PATH}）`);
+  }
+  const stageDir = buildAndStageBundle("vps", {
+    VIEW_PASSWORD: cfg.VIEW_PASSWORD,
+    PUSH_TOKEN: cfg.PUSH_TOKEN,
+    COOKIE_SECRET: cfg.COOKIE_SECRET,
+    BIND_HOST: cfg.VPS_BIND_HOST || "127.0.0.1",
+    BIND_PORT: cfg.VPS_BIND_PORT || "8080",
+  });
+
+  const sshTarget = (cfg.VPS_SSH_TARGET || "").trim();
+  if (sshTarget) {
+    const colon = sshTarget.indexOf(":");
+    if (colon <= 0) {
+      throw new Error(`VPS_SSH_TARGET 格式应为 user@host:/opt/mitok-board，当前值：${sshTarget}`);
+    }
+    const hostSpec = sshTarget.slice(0, colon);
+    const remoteDir = sshTarget.slice(colon + 1);
+    console.log(`\n[3/3] 正在通过 rsync 推送至 VPS (${sshTarget}) 并拉起容器...`);
+    runInherited("ssh", [hostSpec, `mkdir -p ${JSON.stringify(remoteDir)}`]);
+    runInherited("rsync", ["-az", "--delete", "--exclude=data/", `${stageDir}/`, `${sshTarget.replace(/\/+$/, "")}/`]);
+    runInherited("ssh", [hostSpec, `cd ${JSON.stringify(remoteDir)} && docker compose up -d --build`]);
+    console.log("\nVPS 远程看板容器已更新并启动。");
+  } else {
+    console.log("\n[3/3] 未配置 VPS_SSH_TARGET，请手动同步并启动：");
+    console.log(`  rsync -az --exclude=data/ "${stageDir}/" user@your-vps:/opt/mitok-board/`);
+    console.log("  ssh user@your-vps 'cd /opt/mitok-board && docker compose up -d --build'");
+    console.log("  HTTPS 反代参考包内 Caddyfile.example（推荐配合 Caddy 自动签发证书）。");
+  }
+  return stageDir;
+}
+
+function installPusherService() {
+  if (!fs.existsSync(PUSHER_ENV_PATH)) {
+    throw new Error(`未找到推送配置：${PUSHER_ENV_PATH}，请先运行 npm run remote:setup`);
+  }
+  const pushScript = path.join(REPO_ROOT, "scripts", "remote-push.mjs");
+  const logDir = path.join(CONFIG_DIR, "logs");
+  fs.mkdirSync(logDir, { recursive: true, mode: 0o700 });
+
+  if (process.platform !== "darwin") {
+    console.log("\n当前非 macOS 环境，可使用 systemd 或 cron 运行本机推送：");
+    console.log(`  ${process.execPath} ${pushScript}`);
+    console.log(`  # 或单次 cron: * * * * * ${process.execPath} ${pushScript} --once`);
+    return;
+  }
+
+  const plist = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${LAUNCHD_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${process.execPath}</string>
+    <string>${pushScript}</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>${os.homedir()}</string>
+    <key>MITOK_REMOTE_ENV</key>
+    <string>${PUSHER_ENV_PATH}</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>${path.join(logDir, "remote-pusher.out.log")}</string>
+  <key>StandardErrorPath</key>
+  <string>${path.join(logDir, "remote-pusher.err.log")}</string>
+</dict>
+</plist>
+`;
+  fs.mkdirSync(path.dirname(PLIST_PATH), { recursive: true });
+  fs.writeFileSync(PLIST_PATH, plist, "utf8");
+  const uid = process.getuid();
+  spawnSync("launchctl", ["bootout", `gui/${uid}/${LAUNCHD_LABEL}`], { stdio: "ignore" });
+  runInherited("launchctl", ["bootstrap", `gui/${uid}`, PLIST_PATH]);
+  console.log(`\n已安装并启动 macOS 定时推送守护进程：${LAUNCHD_LABEL}`);
+  console.log(`日志路径：${path.join(logDir, "remote-pusher.out.log")}`);
+}
+
+function uninstallPusherService() {
+  if (process.platform === "darwin") {
+    const uid = process.getuid();
+    spawnSync("launchctl", ["bootout", `gui/${uid}/${LAUNCHD_LABEL}`], { stdio: "ignore" });
+    if (fs.existsSync(PLIST_PATH)) fs.unlinkSync(PLIST_PATH);
+    console.log(`已停止并卸载推送守护进程：${LAUNCHD_LABEL}`);
+  } else {
+    console.log("请从你的 systemd / cron 中移除 scripts/remote-push.mjs 条目。");
+  }
+}
+
+async function interactiveSetup() {
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  const prev = loadEnv(DEPLOY_ENV_PATH);
+  const ask = async (label, fallback = "") => {
+    const suffix = fallback ? ` [默认: ${fallback}]` : "";
+    const ans = (await rl.question(`${label}${suffix}: `)).trim();
+    return ans || fallback;
+  };
+
+  try {
+    console.log("=== MiTok 自托管手机远程看板引导（纯个人环境，密钥仅存仓库外 chmod 600）===\n");
+    console.log("  1) GCP Cloud Run（min-instances=0 按需唤醒，GCS 持久化）");
+    console.log("  2) 自有 VPS（Docker Compose + 本地磁盘持久化 + Caddy HTTPS）\n");
+    const choice = await ask("请选择部署方式 (1 或 2)", prev.REMOTE_MODE === "vps" ? "2" : "1");
+    const mode = choice === "2" ? "vps" : "gcp";
+
+    const viewPassword = await ask("设置远程访问口令 VIEW_PASSWORD（留空自动生成强口令）", prev.VIEW_PASSWORD || "");
+    const finalPassword = viewPassword || crypto.randomBytes(12).toString("base64url");
+    const pushToken = prev.PUSH_TOKEN || crypto.randomBytes(24).toString("hex");
+    const cookieSecret = prev.COOKIE_SECRET || crypto.randomBytes(32).toString("hex");
+
+    if (mode === "gcp") {
+      const gcpProject = await ask("GCP 项目 ID", prev.GCP_PROJECT || "");
+      const gcpRegion = await ask("GCP 区域", prev.GCP_REGION || "us-central1");
+      const gcpService = await ask("Cloud Run 服务名", prev.GCP_SERVICE || "mitok-board");
+      const gcsBucket = await ask("GCS 存储桶名（不含 gs://）", prev.GCS_BUCKET || "");
+
+      const cfg = {
+        ...prev,
+        REMOTE_MODE: "gcp",
+        GCP_PROJECT: gcpProject,
+        GCP_REGION: gcpRegion,
+        GCP_SERVICE: gcpService,
+        GCS_BUCKET: gcsBucket,
+        GCS_OBJECT: prev.GCS_OBJECT || "snapshot-full.json.gz",
+        VIEW_PASSWORD: finalPassword,
+        PUSH_TOKEN: pushToken,
+        COOKIE_SECRET: cookieSecret,
+      };
+      writeSecretEnv(DEPLOY_ENV_PATH, cfg);
+      console.log(`\n配置已安全保存至：${DEPLOY_ENV_PATH}`);
+      console.log(`你的访问口令（请妥善保管）：${finalPassword}`);
+
+      const deployNow = (await ask("是否立即执行构建并部署到 Cloud Run？(y/N)", "y")).toLowerCase();
+      if (deployNow === "y" || deployNow === "yes") {
+        deployGcpFromConfig(cfg);
+      }
+    } else {
+      const remoteUrl = (await ask("VPS 公网访问域名（如 https://mitok.example.com）", prev.REMOTE_URL || "")).replace(/\/+$/, "");
+      const sshTarget = await ask("可选：自动推送的 SSH 目标（如 root@1.2.3.4:/opt/mitok-board，留空仅本地打包）", prev.VPS_SSH_TARGET || "");
+      const bindPort = await ask("VPS 容器映射本地端口", prev.VPS_BIND_PORT || "8080");
+
+      const cfg = {
+        ...prev,
+        REMOTE_MODE: "vps",
+        REMOTE_URL: remoteUrl,
+        VPS_SSH_TARGET: sshTarget,
+        VPS_BIND_HOST: prev.VPS_BIND_HOST || "127.0.0.1",
+        VPS_BIND_PORT: bindPort,
+        VIEW_PASSWORD: finalPassword,
+        PUSH_TOKEN: pushToken,
+        COOKIE_SECRET: cookieSecret,
+      };
+      writeSecretEnv(DEPLOY_ENV_PATH, cfg);
+      if (remoteUrl) {
+        writeSecretEnv(PUSHER_ENV_PATH, {
+          REMOTE_URL: remoteUrl,
+          PUSH_TOKEN: pushToken,
+          LOCAL_BASE: prev.LOCAL_BASE || "http://127.0.0.1:4318",
+          POLL_MS: prev.POLL_MS || "60000",
+        });
+      }
+      console.log(`\n配置已安全保存至：${DEPLOY_ENV_PATH}`);
+      console.log(`你的访问口令（请妥善保管）：${finalPassword}`);
+      packOrPushVps(cfg);
+    }
+
+    if (fs.existsSync(PUSHER_ENV_PATH)) {
+      const installNow = (await ask("\n是否立即执行一次同步验证并安装本机定时推送服务？(y/N)", "y")).toLowerCase();
+      if (installNow === "y" || installNow === "yes") {
+        runInherited(process.execPath, [path.join(REPO_ROOT, "scripts", "remote-push.mjs"), "--once"]);
+        installPusherService();
+      }
+    }
+  } finally {
+    rl.close();
+  }
+}
+
+const subcmd = (process.argv[2] || "setup").trim().toLowerCase();
+try {
+  if (subcmd === "setup") {
+    await interactiveSetup();
+  } else if (subcmd === "deploy-gcp") {
+    deployGcpFromConfig(loadEnv(DEPLOY_ENV_PATH));
+  } else if (subcmd === "pack-vps") {
+    packOrPushVps(loadEnv(DEPLOY_ENV_PATH));
+  } else if (subcmd === "push-install") {
+    installPusherService();
+  } else if (subcmd === "push-uninstall") {
+    uninstallPusherService();
+  } else if (subcmd === "push-once") {
+    runInherited(process.execPath, [path.join(REPO_ROOT, "scripts", "remote-push.mjs"), "--once"]);
+  } else {
+    console.log("用法: node scripts/remote-setup.mjs [setup | deploy-gcp | pack-vps | push-once | push-install | push-uninstall]");
+    process.exitCode = 1;
+  }
+} catch (err) {
+  console.error("[mitok-remote-setup]", err instanceof Error ? err.message : String(err));
+  process.exit(1);
+}

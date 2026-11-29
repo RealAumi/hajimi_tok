@@ -267,7 +267,7 @@ describe("SVG chart overflow safeguards", () => {
         onSelectConversationId: () => {},
       })
     );
-    expect(cacheRateHtml).toContain('viewBox="0 0 640 188"');
+    expect(cacheRateHtml).toContain('viewBox="0 0 560 188"');
     expect(cacheRateHtml).toContain("max-w-full");
 
     const dailyHtml = renderToStaticMarkup(
@@ -282,7 +282,7 @@ describe("SVG chart overflow safeguards", () => {
         onSelectConversationId: () => {},
       })
     );
-    expect(dailyHtml).toContain('viewBox="0 0 640 196"');
+    expect(dailyHtml).toContain('viewBox="0 0 560 196"');
     expect(dailyHtml).toContain("max-w-full");
 
     const ttlHtml = renderToStaticMarkup(
@@ -292,7 +292,7 @@ describe("SVG chart overflow safeguards", () => {
         leadingTabsSlot: null,
       })
     );
-    expect(ttlHtml).toContain('viewBox="0 0 640 152"');
+    expect(ttlHtml).toContain('viewBox="0 0 560 152"');
     expect(ttlHtml).toContain("max-w-full");
   });
 
@@ -317,7 +317,7 @@ describe("SVG chart overflow safeguards", () => {
         onSelectConversationId: () => {},
       })
     );
-    expect(dailyCacheHtml).toContain('viewBox="0 0 640 196"');
+    expect(dailyCacheHtml).toContain('viewBox="0 0 560 196"');
     expect(dailyCacheHtml).toContain("max-w-full");
   });
 });

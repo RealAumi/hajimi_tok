@@ -1,119 +1,125 @@
-# 用自己的 GCP Cloud Run 自托管手机远程看板（可选最佳实践）
+# 自托管手机远程看板指南（GCP Cloud Run & 自有 VPS）
 
-MiTok 默认是**纯本地只读**服务（`http://127.0.0.1:4318`，零外传）。如果你希望在手机上随时查看自己的配额与消耗，并且手头有 Google Cloud 免费额度或开发者额度，可以按下面的无公网暴露架构，在自己的 GCP 项目里搭一个带密码门禁的私有远程看板。
+MiTok 默认是**纯本地只读**服务（`http://127.0.0.1:4318`，零外传）。如果你希望在手机上随时查看自己的消耗与配额，仓库已内置**零外部依赖、零硬编码密钥**的通用远程镜像模板（`deploy/remote-board/`）和一键引导脚本（`scripts/remote-setup.mjs`、`scripts/remote-push.mjs`），同一套服务端代码自动适配以下两种自托管方式：
+
+- **方案一：GCP Cloud Run**（`min-instances=0` 按需唤醒 + GCS 持久化，适合有 Google Cloud 免费额度或开发者额度的用户）
+- **方案二：自有 VPS**（Docker Compose + 本地磁盘文件持久化 + Caddy/Nginx 自动 HTTPS，零云厂商绑定）
 
 ## 架构思路
 
 ```text
 本机 127.0.0.1:4318 (本地只读汇总)
         |
-        | 定时单向推送（Bearer PUSH_TOKEN，仅出站 HTTPS，不开本机端口）
+        | scripts/remote-push.mjs 定时单向 gzip 增量推送（仅出站 HTTPS，不开本机端口）
         v
-Google Cloud Run (min-instances=0, max-instances=2)
-  |-- 静态托管 npm run build 产物 (dist/)
-  |-- 持久化快照到自有 GCS Bucket (单个 JSON 文件)
-  |-- 登录密码门禁 (VIEW_PASSWORD + HttpOnly 签名 Cookie)
+远程只读镜像 (deploy/remote-board/server.mjs)
+  |-- 托管 npm run build 产物 (dist/) 与 PWA 图标
+  |-- 持久化快照：配了 GCS_BUCKET 走 GCS，否则自动落盘本地 SNAPSHOT_FILE (/data)
+  |-- 口令门禁 (VIEW_PASSWORD + HttpOnly 签名 Cookie，免登录 90 天)
         |
         v
-手机 / 任意浏览器 HTTPS 访问自己的专属网址
+手机 / 任意浏览器 HTTPS 访问你自己的专属地址
 ```
 
 核心优点：
-- **本机零暴露**：无需内网穿透或开放本机端口，只由本机主动单向推送脱敏后的统计快照。
-- **接近零成本**：Cloud Run 配置 `min-instances=0` 按请求唤醒，无访问时不计费；GCS 仅存单份统计快照文件，日常使用可落在免费层或少量开发者额度内。
-- **独立私密**：前后端与快照完全落在你自己的 GCP 项目与存储桶，且外层有访问密码保护。
+- **本机零暴露**：无需内网穿透或开放本机端口，推送端还会自动清空本机工作区路径与首句提示词预览，只传统计数字与脱敏标题。
+- **密钥与仓库完全隔离**：所有口令、Push Token、Cookie 密钥和个人地址统一落在仓库外 `~/.config/mitok/`（权限 `600`），部署打包目录落在 `~/.mitok-remote-bundle/`，不会污染 Git 工作区。
 
-## 部署步骤
+---
 
-### 1. 准备本地构建产物
+## 快速开始：一键交互引导（推荐）
+
+在仓库根目录直接运行：
 
 ```bash
-npm install
-npm run build
+npm run remote:setup
 ```
 
-构建完成后，`dist/` 即为纯静态前端资源，与本地看板完全一致。
+引导脚本会依次完成：
+1. 让你选择部署到 **GCP Cloud Run** 或 **自有 VPS**；
+2. 自动生成随机高强度 `VIEW_PASSWORD`、`PUSH_TOKEN`、`COOKIE_SECRET`（也可自定义访问口令）并写入 `~/.config/mitok/remote-deploy.env`（`chmod 600`）；
+3. 自动执行 `npm run build` 并在 `~/.mitok-remote-bundle/` 生成干净的部署包；
+4. 按你选择的方式执行云端部署或 VPS 打包/SSH 推送，并引导完成首次同步验证与本机定时推送安装。
 
-### 2. 准备 GCP 项目与 GCS 存储桶
+---
 
-将下面命令中的 `<YOUR_GCP_PROJECT_ID>`、`<YOUR_REGION>`（如 `us-central1`）、`<YOUR_BUCKET_NAME>` 替换为你自己的值：
+## 方案一：GCP Cloud Run（按需缩容到 0）
+
+### 前置准备（只需做一次）
+
+确保本机已安装并登录 `gcloud`，启用服务并创建私有 GCS 存储桶：
 
 ```bash
 gcloud config set project <YOUR_GCP_PROJECT_ID>
 gcloud services enable run.googleapis.com cloudbuild.googleapis.com storage.googleapis.com
 
-# 创建用于存放统计快照的私有存储桶（统一桶级权限）
 gcloud storage buckets create gs://<YOUR_BUCKET_NAME> \
   --location=<YOUR_REGION> \
   --uniform-bucket-level-access
 ```
 
-### 3. 准备轻量云端容器目录
+### 部署与日常更新
 
-在仓库外的独立工作目录（例如 `~/hajimi-cloud-board/cloudrun/`，避免误把密钥提交进 Git）放置：
-- `dist/`：从本仓库同步 `rsync -a --delete ./dist/ ~/hajimi-cloud-board/cloudrun/dist/`
-- `server.mjs`：极简 Node 22 HTTP 服务，负责：
-  - 托管 `dist/` 与 `/api/healthz` 健康检查；
-  - 校验登录密码（`VIEW_PASSWORD`）并签发 HttpOnly Cookie（`COOKIE_SECRET`）；
-  - 接收带 `Authorization: Bearer <PUSH_TOKEN>` 的 `POST /api/push` 快照写入 GCS（`GCS_BUCKET` / `GCS_OBJECT`）；
-  - 向已登录页面提供 `/api/summary`、`/api/conversations/:id`、`/api/resets` 与 `/api/calibrations`（返回 `readOnly: true`，前端自动跟随实时官方周剩余）等只读快照响应。
-- `Dockerfile`：
+1. 首次运行 `npm run remote:setup` 选择 `1) GCP Cloud Run`，按提示填入你的项目 ID、区域（如 `us-central1`）、服务名与存储桶名即可完成首次部署。
+2. 确保该 Cloud Run 服务账号对 `gs://<YOUR_BUCKET_NAME>` 拥有 `roles/storage.objectAdmin` 权限，验证健康检查：
+   ```bash
+   curl -fsS https://<YOUR_CLOUD_RUN_URL>/api/healthz
+   ```
+3. 后续本地更新 MiTok 前端后，一条命令即可重新构建并发布到你自己的 Cloud Run：
+   ```bash
+   npm run remote:deploy:gcp
+   ```
 
-```dockerfile
-FROM node:22-alpine
-WORKDIR /app
-COPY server.mjs ./
-COPY dist ./dist
-ENV NODE_ENV=production
-EXPOSE 8080
-CMD ["node", "server.mjs"]
+---
+
+## 方案二：自有 VPS（Docker Compose + 本地持久化）
+
+适合手头已有任意 Linux VPS（且有 Docker / Docker Compose）的用户，无需任何 GCP 账号或对象存储，快照自动原子落盘到容器挂载卷 `./data/snapshot-full.json.gz`。
+
+### 1. 打包或一键推送到 VPS
+
+运行 `npm run remote:setup` 选择 `2) 自有 VPS`：
+- 如果填写了 `VPS_SSH_TARGET`（例如 `root@your-vps:/opt/mitok-board`），脚本会自动通过 `rsync` 同步部署包并在 VPS 上执行 `docker compose up -d --build`；
+- 如果留空，脚本会在本机生成 `~/.mitok-remote-bundle/vps/`，你可自行拷贝到 VPS 后启动：
+  ```bash
+  rsync -az --exclude=data/ ~/.mitok-remote-bundle/vps/ user@your-vps:/opt/mitok-board/
+  ssh user@your-vps 'cd /opt/mitok-board && docker compose up -d --build'
+  ```
+
+### 2. 配置 HTTPS 反向代理（强烈建议）
+
+`docker-compose.yml` 默认仅绑定 `127.0.0.1:8080`，不直接暴露明文 HTTP 端口。推荐用 Caddy 自动签发 HTTPS 证书（参考 `deploy/remote-board/Caddyfile.example`）：
+
+```caddy
+your-mitok-domain.example.com {
+  reverse_proxy 127.0.0.1:8080
+}
 ```
 
-### 4. 部署到 Cloud Run（按需缩容到 0）
+也可以改用 Nginx 反代至 `http://127.0.0.1:8080` 并透传 `X-Forwarded-Proto: https`。
 
-先本地生成随机高强度密钥（切勿写入仓库）：
+### 3. 后续更新前端
 
 ```bash
-PUSH_TOKEN="$(openssl rand -hex 24)"
-COOKIE_SECRET="$(openssl rand -hex 32)"
-VIEW_PASSWORD="<YOUR_STRONG_PASSWORD>"
-
-gcloud run deploy hajimi-board \
-  --source ~/hajimi-cloud-board/cloudrun \
-  --region <YOUR_REGION> \
-  --project <YOUR_GCP_PROJECT_ID> \
-  --allow-unauthenticated \
-  --min-instances=0 \
-  --max-instances=2 \
-  --memory=256Mi \
-  --set-env-vars="VIEW_PASSWORD=${VIEW_PASSWORD},PUSH_TOKEN=${PUSH_TOKEN},COOKIE_SECRET=${COOKIE_SECRET},GCS_BUCKET=<YOUR_BUCKET_NAME>,GCS_OBJECT=snapshot.json"
+npm run remote:pack:vps
 ```
 
-部署完成后，确保该 Cloud Run 服务账号对 `gs://<YOUR_BUCKET_NAME>` 具备 `roles/storage.objectAdmin` 读写权限，并验证：
+---
+
+## 本机定时增量推送管理
+
+推送脚本 `scripts/remote-push.mjs` 每 60 秒轮询本机 `http://127.0.0.1:4318`，无变化时发送 0 字节，有变化时仅上传 gzip 增量补丁（服务端重启或版本不匹配返回 `409` 时自动触发一次全量自愈）：
 
 ```bash
-curl -fsS https://<YOUR_CLOUD_RUN_URL>/api/healthz
+npm run remote:push:once       # 手动单次全量推送并验证连通性
+npm run remote:push:install    # macOS 安装 launchd 常驻推送（Linux 打印 systemd/cron 命令）
+npm run remote:push:uninstall  # 停止并卸载推送守护进程
 ```
 
-### 5. 本机定时同步快照
+---
 
-在本地维护一份仅自己可读的环境变量文件（如 `chmod 600 ~/.config/hajimi-cloud-pusher.env`，存放 `CLOUD_URL` 与 `PUSH_TOKEN`），再通过 macOS `launchd` 或 Linux `cron` 每 1~2 分钟从 `http://127.0.0.1:4318/api/summary` 抓取最新汇总与近期会话明细，推送至 `https://<YOUR_CLOUD_RUN_URL>/api/push`。
+## 安全与隐私红线
 
-### 6. 后续更新前端页面
-
-本地拉取最新代码并构建后，只需同步 `dist/` 并重新部署一次即可（`--set-env-vars` 省略时会保留原有环境变量）：
-
-```bash
-npm run build
-rsync -a --delete ./dist/ ~/hajimi-cloud-board/cloudrun/dist/
-gcloud run deploy hajimi-board \
-  --source ~/hajimi-cloud-board/cloudrun \
-  --region <YOUR_REGION> \
-  --project <YOUR_GCP_PROJECT_ID>
-```
-
-## 安全与费用注意
-
-- **严禁提交密钥**：`VIEW_PASSWORD`、`PUSH_TOKEN`、`COOKIE_SECRET` 与个人项目 URL 只放本机 `chmod 600` 文件或 Cloud Run Secret/环境变量，切勿写进任何代码或文档。
-- **开启预算提醒**：建议在 GCP 结算台为项目设置低额预算提醒（例如 $5 / $10），并保持 `--min-instances=0` 与 `--max-instances=2`，避免异常刷量。
-- **仅传汇总不传原始敏感库**：推送脚本只同步面板展示所需的统计汇总与脱敏步骤数值，切勿直接上传本地 SQLite 原始数据库文件。
+- **严禁提交密钥**：`VIEW_PASSWORD`、`PUSH_TOKEN`、`COOKIE_SECRET`、个人域名与 GCP 项目 ID 均只保存在本机 `~/.config/mitok/`（`chmod 600`）或远程运行环境变量中，切勿提交到任何代码仓库。
+- **开启预算提醒（GCP）**：建议在个人 GCP 结算台设置低额预算告警（如 $5 / $10），并保持 `--min-instances=0` 与 `--max-instances=2`。
+- **仅同步脱敏摘要**：`scripts/remote-push.mjs` 默认剥离本地目录路径与提示词原文片段，切勿直接暴露或上传本地原始 SQLite 库文件。

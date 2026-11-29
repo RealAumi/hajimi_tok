@@ -142,7 +142,7 @@ export const DailyUsageCard = memo(function DailyUsageCard({
     () => new Set(readStoredJson<string[]>("agy_chart_hidden_daily_usage_v1", []))
   );
   const [hoveredDayIdx, setHoveredDayIdx] = useState<number | null>(null);
-  const { containerRef, wrapRef, svgWidth } = useContainerWidth(granularity === "7d", 640);
+  const { containerRef, wrapRef, svgWidth } = useContainerWidth(granularity === "7d", 560);
 
   useEffect(() => {
     writeStoredJson("agy_chart_daily_granularity_v1", granularity);
@@ -429,7 +429,7 @@ export const DailyUsageCard = memo(function DailyUsageCard({
               viewBox={`0 0 ${svgWidth} ${CHART_HEIGHT}`}
               role="img"
               aria-label="所选周期按日分模型堆叠消耗柱状图"
-              className="block w-full max-w-full overflow-visible"
+              className="block w-full max-w-full overflow-hidden"
               onMouseLeave={() => setHoveredDayIdx(null)}
             >
               <defs>

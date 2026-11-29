@@ -198,6 +198,44 @@ describe("lean scripts/update.mjs & scripts/service.mjs", () => {
     expect(noopRes.stdout).toContain("已是最新");
   }, 20_000);
 
+  it("supports background --silent --no-restart --json mode: skips dirty/up-to-date and signals needsRestart without self-restarting", async () => {
+    const sb = createSandbox();
+    const plistPath = path.join(sb.launchAgentsDir, "com.hamiji.sta.test.plist");
+    fs.writeFileSync(plistPath, `<plist><dict><key>WorkingDirectory</key><string>${sb.workDir}</string></dict></plist>`, "utf8");
+
+    // 脏工作区在后台静默模式温和跳过（exit 0，不污染开发改动）
+    fs.writeFileSync(path.join(sb.workDir, "app.txt"), "local-wip\n", "utf8");
+    const dirtySilent = await runScript(UPDATE_SCRIPT, sb, ["--silent", "--no-restart", "--json"]);
+    expect(dirtySilent.status).toBe(0);
+    expect(JSON.parse(dirtySilent.stdout.trim())).toMatchObject({ ok: true, updated: false, skipped: "dirty" });
+    gitIn(sb.workDir, ["checkout", "--", "app.txt"]);
+
+    // 已最新时不触发 npm ci / build / service.mjs
+    const upToDate = await runScript(UPDATE_SCRIPT, sb, ["--silent", "--no-restart", "--json"]);
+    expect(upToDate.status).toBe(0);
+    expect(JSON.parse(upToDate.stdout.trim())).toMatchObject({ ok: true, updated: false, skipped: "up-to-date" });
+    expect(readCalls(sb.callLogPath)).toHaveLength(0);
+
+    // 远端推送新提交后静默拉取并构建，返回 needsRestart 但不直接自杀重启
+    fs.writeFileSync(path.join(sb.seedDir, "app.txt"), "v3\n", "utf8");
+    gitIn(sb.seedDir, ["add", "."]);
+    gitIn(sb.seedDir, ["commit", "-m", "v3"]);
+    gitIn(sb.seedDir, ["push", "origin", "master"]);
+
+    const autoRes = await runScript(UPDATE_SCRIPT, sb, ["--silent", "--no-restart", "--json"]);
+    expect(autoRes.status).toBe(0);
+    const parsed = JSON.parse(autoRes.stdout.trim()) as { ok: boolean; updated: boolean; needsRestart: boolean };
+    expect(parsed.ok).toBe(true);
+    expect(parsed.updated).toBe(true);
+    expect(parsed.needsRestart).toBe(process.platform === "darwin");
+    expect(fs.readFileSync(path.join(sb.workDir, "app.txt"), "utf8")).toBe("v3\n");
+
+    const calls = readCalls(sb.callLogPath);
+    expect(calls.some((c) => c.cmd === "npm" && c.args[0] === "ci")).toBe(false);
+    expect(calls.some((c) => c.cmd === "npm" && c.args[0] === "run" && c.args[1] === "build")).toBe(true);
+    expect(calls.some((c) => c.cmd === "service.mjs")).toBe(false);
+  }, 20_000);
+
   it.skipIf(process.platform !== "darwin")(
     "manages com.hamiji.sta plist: injects PATH/HOME, migrates legacy plist, recovers on bootstrap failure, and guards stop",
     async () => {

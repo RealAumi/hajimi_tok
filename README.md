@@ -18,7 +18,7 @@ npm run build && npm run service:install   # 注册 macOS 常驻服务（http://
 
 ```bash
 npm run dev              # 本地开发热更新（前端 :5173 + 后端 :4318）
-npm run update           # 手动拉取更新、构建并重启常驻服务
+npm run update           # 手动更新（常驻服务每 10 分钟静默检查 --ff-only 拉取构建并重启；设 AGY_DISABLE_AUTO_UPDATE=1 可关闭）
 npm run service:status   # 常驻状态（另有 service:restart / service:stop）
 npm run statusline:login -- "账号名"   # 为额外 T3 账号开启官方 agy 周剩自动同步
 npm run hook:compact:install           # 手动安装 400K 压缩提醒 Hook（卸载用 hook:compact:uninstall）
@@ -31,6 +31,15 @@ npm run hook:compact:install           # 手动安装 400K 压缩提醒 Hook（�
 - **趋势与缓存诊断**：每日/今日消耗、缓存命中率（区分冷启动与真失效）、TTL 衰减与端到端 TPS；主会话自动折叠同 T3 线程运行与 Subagent。
 - **400K 压缩软提醒**：`service:install`、`service:restart`、`npm run update` 与常驻启动均自动无侵入注册 `~/.gemini/config/hooks.json`；也支持手动 `npm run hook:compact:install` / `uninstall`（卸载后自动记住退订不再重装）。
 
-## 进阶：自托管手机远程看板（GCP Cloud Run）
+## 进阶：自托管手机远程看板（GCP Cloud Run / 自有 VPS）
 
-默认运行完全离线、零数据上传；如果你希望在手机上随时远程查看自己的消耗看板，并有自己的 Google Cloud 免费额度或开发者额度，可参考 [docs/cloud-board.md](docs/cloud-board.md) 在个人 GCP 项目中零暴露部署带密码门禁的 Cloud Run 私有看板（`min-instances=0` 按需唤醒）。
+默认运行完全离线、零数据上传。如果你希望在手机上随时远程查看自己的消耗看板，仓库已内置通用脱敏服务端模板（`deploy/remote-board/`）与交互引导脚本，支持 **GCP Cloud Run（`min-instances=0` 按需唤醒）** 和 **自有 VPS（Docker Compose + 本地磁盘持久化）** 两种路径：
+
+```bash
+npm run remote:setup        # 交互引导：选择 GCP Cloud Run 或自有 VPS，自动生成密钥并部署
+npm run remote:deploy:gcp   # 后续一键更新前端并重新部署个人 Cloud Run
+npm run remote:pack:vps     # 后续一键刷新 VPS 部署包（配置 SSH 后自动同步重启）
+npm run remote:push:install # 安装本机增量定时推送（卸载用 remote:push:uninstall）
+```
+
+详细架构、权限配置与安全说明见 [docs/cloud-board.md](docs/cloud-board.md)。所有访问口令、Token 与域名均仅保存在仓库外 `~/.config/mitok/`（`chmod 600`），绝不进入 Git。

@@ -44,7 +44,7 @@ export function CacheTtlPanel({
 }: CacheTtlPanelProps) {
   const [selectedWs, setSelectedWs] = useState<string>("");
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
-  const { containerRef, wrapRef, svgWidth } = useContainerWidth(true, 640);
+  const { containerRef, wrapRef, svgWidth } = useContainerWidth(true, 560);
 
   useEffect(() => {
     if (hoveredIdx === null) return;
@@ -192,7 +192,7 @@ export function CacheTtlPanel({
               viewBox={`0 0 ${svgWidth} ${CHART_HEIGHT}`}
               role="img"
               aria-label="Prompt 缓存命中率随空闲间隔衰减折线图"
-              className="block w-full max-w-full cursor-crosshair overflow-visible"
+              className="block w-full max-w-full cursor-crosshair overflow-hidden"
             >
               <SvgAreaGradients
                 items={[

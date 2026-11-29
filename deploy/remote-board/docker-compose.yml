@@ -1,0 +1,11 @@
+services:
+  mitok-board:
+    build: .
+    container_name: mitok-board
+    restart: unless-stopped
+    env_file:
+      - .env.remote
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${BIND_PORT:-8080}:8080"
+    volumes:
+      - ./data:/data

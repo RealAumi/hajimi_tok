@@ -725,6 +725,69 @@ export function buildVirtualThemeCss(): string {
     background-color: var(--theme-surface-elevated);
     color: var(--theme-text-secondary);
   }
+
+  .mitok-logo-hit-1 {
+    animation: mitok-hit-1 360ms cubic-bezier(0.22, 1.4, 0.36, 1);
+  }
+
+  .mitok-logo-hit-2 {
+    animation: mitok-hit-2 420ms cubic-bezier(0.22, 1.45, 0.36, 1);
+  }
+
+  .mitok-logo-hit-3 {
+    animation: mitok-hit-3 620ms cubic-bezier(0.22, 1.35, 0.36, 1);
+  }
+
+  .mitok-spark {
+    animation: mitok-spark-burst 640ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  }
+
+  .mitok-fortune-in {
+    animation: mitok-fortune-pop 220ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+}
+
+@keyframes mitok-hit-1 {
+  0% { transform: scale(1) rotate(0deg); }
+  35% { transform: scale(1.13) rotate(-10deg); }
+  72% { transform: scale(0.96) rotate(4deg); }
+  100% { transform: scale(1) rotate(0deg); }
+}
+
+@keyframes mitok-hit-2 {
+  0% { transform: translateY(0) scale(1) rotate(0deg); }
+  32% { transform: translateY(-4px) scale(1.18) rotate(12deg); }
+  68% { transform: translateY(1px) scale(0.95) rotate(-5deg); }
+  100% { transform: translateY(0) scale(1) rotate(0deg); }
+}
+
+@keyframes mitok-hit-3 {
+  0% { transform: translateY(0) scale(1) rotate(0deg); }
+  30% { transform: translateY(-6px) scale(1.24) rotate(-14deg); }
+  62% { transform: translateY(-3px) scale(1.12) rotate(360deg); }
+  84% { transform: translateY(1px) scale(0.97) rotate(360deg); }
+  100% { transform: translateY(0) scale(1) rotate(360deg); }
+}
+
+@keyframes mitok-spark-burst {
+  0% { opacity: 1; transform: translate(-50%, -50%) scale(0.45); }
+  45% { opacity: 1; transform: translate(calc(-50% + var(--sx)), calc(-50% + var(--sy))) scale(1.08); }
+  100% { opacity: 0; transform: translate(calc(-50% + var(--sx) * 1.25), calc(-50% + var(--sy) * 1.25 - 4px)) scale(0.35); }
+}
+
+@keyframes mitok-fortune-pop {
+  0% { opacity: 0; transform: translateY(-4px) scale(0.96); }
+  100% { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mitok-logo-hit-1,
+  .mitok-logo-hit-2,
+  .mitok-logo-hit-3,
+  .mitok-spark,
+  .mitok-fortune-in {
+    animation: none;
+  }
 }
 `;
 }
