@@ -573,7 +573,7 @@ export function buildVirtualThemeCss(): string {
     background-size: var(--theme-canvas-overlay-size);
     background-attachment: fixed;
     color: var(--theme-text);
-    transition: background-color 220ms ease, color 180ms ease;
+    transition: color 180ms ease;
   }
 
   .theme-header {
@@ -581,6 +581,10 @@ export function buildVirtualThemeCss(): string {
     border-color: var(--theme-border);
     backdrop-filter: blur(14px) saturate(150%);
     -webkit-backdrop-filter: blur(14px) saturate(150%);
+  }
+
+  @media (max-width: 639px), (hover: none) {
+    .theme-header { background-color: var(--theme-canvas); backdrop-filter: none; -webkit-backdrop-filter: none; }
   }
 
   .theme-brand-badge {

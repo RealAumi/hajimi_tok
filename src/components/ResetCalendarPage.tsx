@@ -24,6 +24,7 @@ import {
 import { useAvatarMilestoneState } from "@/lib/avatarMilestones";
 import { useThemeState } from "@/lib/theme";
 import { BrandLogo } from "@/components/BrandLogo";
+import { GithubRepoButton } from "@/components/GithubRepoButton";
 import { ThemeSwitcher } from "@/components/ThemeSwitcher";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -284,7 +285,10 @@ export function ResetCalendarPage({ onNavigateHome }: { onNavigateHome?: () => v
               </Button>
             </div>
 
-            <ThemeSwitcher theme={theme} avatar={avatar} />
+            <div className="flex shrink-0 items-center gap-1.5">
+              <ThemeSwitcher theme={theme} avatar={avatar} />
+              <GithubRepoButton />
+            </div>
           </div>
         </header>
 

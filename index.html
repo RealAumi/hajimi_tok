@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta name="color-scheme" content="light dark" />
+    <meta id="mitok-color-scheme" name="color-scheme" content="light dark" />
     <meta id="mitok-theme-color" name="theme-color" content="#f8fafc" />
     <link id="mitok-favicon" rel="icon" type="image/png" href="/favicon.png" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
@@ -36,13 +36,18 @@
           (mode === "system" &&
             window.matchMedia &&
             window.matchMedia("(prefers-color-scheme: dark)").matches);
+        var scheme = isDark ? "dark" : "light";
         var chromeBg = (bgMap[preset] || bgMap.classic)[isDark ? 1 : 0];
         document.documentElement.classList.toggle("dark", Boolean(isDark));
         document.documentElement.dataset.theme = preset;
-        document.documentElement.style.colorScheme = isDark ? "dark" : "light";
+        document.documentElement.style.colorScheme = scheme;
         document.documentElement.style.backgroundColor = chromeBg;
+        var cs = document.getElementById("mitok-color-scheme");
+        if (cs) cs.setAttribute("content", scheme);
         var tc = document.getElementById("mitok-theme-color");
         if (tc) tc.setAttribute("content", chromeBg);
+        var sb = document.getElementById("mitok-status-bar");
+        if (sb) sb.setAttribute("content", isDark ? "black-translucent" : "default");
         var fav = document.getElementById("mitok-favicon");
         if (fav) fav.setAttribute("href", isDark ? "/favicon-dark.png" : "/favicon.png");
       } catch (_) {}

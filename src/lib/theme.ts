@@ -286,10 +286,32 @@ export function applyThemeToDocument(
       document.body.style.backgroundColor = chromeBg;
     }
     if (typeof document.getElementById === "function") {
-      // 同步更新移动端 Safari / PWA 顶栏安全区 theme-color，消除暗色切换后的顶部白条
+      // 同步明暗 color-scheme 元标签，避免系统浅色下 Safari 顶栏仍按浅色采样
+      const colorSchemeMeta = document.getElementById("mitok-color-scheme");
+      if (colorSchemeMeta) {
+        colorSchemeMeta.setAttribute("content", resolved);
+      }
+      // 同步并重建 theme-color meta 节点，避免 iOS Safari 仅改 content 属性时不刷新状态栏
       const themeColorMeta = document.getElementById("mitok-theme-color");
       if (themeColorMeta) {
+        const prevContent =
+          typeof themeColorMeta.getAttribute === "function"
+            ? themeColorMeta.getAttribute("content")
+            : null;
         themeColorMeta.setAttribute("content", chromeBg);
+        if (
+          prevContent !== chromeBg &&
+          typeof document.createElement === "function" &&
+          document.head &&
+          themeColorMeta.parentNode === document.head &&
+          typeof document.head.replaceChild === "function"
+        ) {
+          const fresh = document.createElement("meta");
+          fresh.id = "mitok-theme-color";
+          fresh.name = "theme-color";
+          fresh.content = chromeBg;
+          document.head.replaceChild(fresh, themeColorMeta);
+        }
       }
       const statusBarMeta = document.getElementById("mitok-status-bar");
       if (statusBarMeta) {

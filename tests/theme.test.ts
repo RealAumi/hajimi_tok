@@ -115,7 +115,10 @@ describe("theme system & virtual CSS tokens", () => {
       documentElement: root,
       body,
       getElementById: (id: string) =>
-        id === "mitok-favicon" || id === "mitok-theme-color" || id === "mitok-status-bar"
+        id === "mitok-favicon" ||
+        id === "mitok-theme-color" ||
+        id === "mitok-color-scheme" ||
+        id === "mitok-status-bar"
           ? makeEl(id)
           : null,
     });
@@ -137,12 +140,14 @@ describe("theme system & virtual CSS tokens", () => {
       expect(root.style.colorScheme).toBe("dark");
       expect(root.style.backgroundColor).toBe("#131020");
       expect(body.style.backgroundColor).toBe("#131020");
+      expect(elAttrs.get("mitok-color-scheme")?.get("content")).toBe("dark");
       expect(elAttrs.get("mitok-theme-color")?.get("content")).toBe("#131020");
       expect(elAttrs.get("mitok-status-bar")?.get("content")).toBe("black-translucent");
       expect(elAttrs.get("mitok-favicon")?.get("href")).toBe("/favicon-dark.png");
 
       expect(applyThemeToDocument("light", "classic")).toBe("light");
       expect(root.style.backgroundColor).toBe("#f8fafc");
+      expect(elAttrs.get("mitok-color-scheme")?.get("content")).toBe("light");
       expect(elAttrs.get("mitok-theme-color")?.get("content")).toBe("#f8fafc");
       expect(elAttrs.get("mitok-status-bar")?.get("content")).toBe("default");
       expect(elAttrs.get("mitok-favicon")?.get("href")).toBe("/favicon.png");
@@ -177,6 +182,53 @@ describe("theme system & virtual CSS tokens", () => {
     for (const preset of THEME_PRESETS) {
       expect(css).toContain(`:root[data-theme="${preset.id}"]`);
       expect(css).toContain(`.dark[data-theme="${preset.id}"]`);
+    }
+    // 移动端 / 触屏顶栏改为不透明实体色且移除 backdrop-filter，确保 iOS Safari 26 顶部状态栏采样与主题一致
+    expect(css).toContain("@media (max-width: 639px), (hover: none)");
+    expect(css).toContain("backdrop-filter: none");
+  });
+
+  it("replaces theme-color meta node in head only when chrome color changes", () => {
+    const root = {
+      dataset: {} as Record<string, string>,
+      style: { colorScheme: "", backgroundColor: "" },
+      classList: { toggle() {} },
+    };
+    const body = { style: { backgroundColor: "" } };
+    const head = {
+      replaced: [] as Array<{ fresh: { id: string; name: string; content: string }; old: unknown }>,
+      replaceChild(fresh: { id: string; name: string; content: string }, old: unknown) {
+        this.replaced.push({ fresh, old });
+        activeMeta = makeMeta(fresh.content);
+        return old;
+      },
+    };
+    const makeMeta = (initial: string) => {
+      let content = initial;
+      return {
+        parentNode: head,
+        getAttribute: (k: string) => (k === "content" ? content : null),
+        setAttribute: (k: string, v: string) => { if (k === "content") content = v; },
+      };
+    };
+    let activeMeta = makeMeta("#f8fafc");
+    vi.stubGlobal("document", {
+      documentElement: root,
+      body,
+      head,
+      createElement: () => ({ id: "", name: "", content: "" }),
+      getElementById: (id: string) => (id === "mitok-theme-color" ? activeMeta : null),
+    });
+    try {
+      applyThemeToDocument("light", "classic");
+      expect(head.replaced).toHaveLength(0);
+      applyThemeToDocument("dark", "classic");
+      expect(head.replaced).toHaveLength(1);
+      expect(head.replaced[0].fresh).toEqual({ id: "mitok-theme-color", name: "theme-color", content: "#020617" });
+      applyThemeToDocument("dark", "classic");
+      expect(head.replaced).toHaveLength(1);
+    } finally {
+      vi.unstubAllGlobals();
     }
   });
 });

@@ -468,7 +468,7 @@ export function App() {
 
   return (
     <TooltipProvider delayDuration={150}>
-      <div className="theme-canvas min-h-screen overflow-x-hidden">
+      <div className="theme-canvas min-h-screen overflow-x-clip">
         {/* 现代极简粘性顶栏（移动端严格 2 行紧凑排布，桌面端单行对齐） */}
         <header className="theme-header sticky top-0 z-30 border-b pt-[env(safe-area-inset-top)]">
           <div className="mx-auto flex max-w-[1320px] flex-wrap items-center justify-between gap-2 px-3 py-2 sm:gap-3 sm:px-6 sm:py-2.5">
