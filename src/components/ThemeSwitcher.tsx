@@ -216,7 +216,7 @@ export function ThemeSwitcher({ theme, avatar }: ThemeSwitcherProps) {
                   const selected = avatar.active.id === item.id;
                   const tip = unlocked
                     ? `${item.name} · ${item.badge}`
-                    : `本周期满 ${item.badge} 解锁（当前 ${formatTokens(avatar.cycleTokens)}）`;
+                    : `全账号本周期满 ${item.badge} 解锁（当前 ${formatTokens(avatar.cycleTokens)}）`;
                   return (
                     <Tooltip key={item.id}>
                       <TooltipTrigger asChild>

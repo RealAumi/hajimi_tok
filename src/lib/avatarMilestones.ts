@@ -203,32 +203,69 @@ export interface AvatarMilestoneController {
   resetAuto: () => void; // 恢复自动跟随本周期最高已解锁档位
 }
 
+/** 周期解锁峰值缓存（跨单池/项目筛选保留全部账号合并口径，不按单个账号拆散） */
+export interface MilestoneCyclePeakCache {
+  key: string; // 当前周期键（仅按周期区分，不按单账号区分）
+  tokens: number; // 该周期全部账号合并峰值 Token
+  current7dTokens: number; // 最近观测到的当前 7d 周期全部账号合并 Token
+}
+
+/** 汇总所有账号实例在当前快照中的合并 Token（不区分单个账号，单账号场景自然退化为 totals） */
+export function sumAllAccountsTokens(summary: DashboardSummaryPayload | null): number {
+  if (!summary) return 0;
+  const fallback = Number(summary.totals?.totalTokens);
+  const safeFallback = Number.isFinite(fallback) && fallback > 0 ? fallback : 0;
+  const list = Array.isArray(summary.sources)
+    ? summary.sources.filter((s) => s && s.id !== "all")
+    : [];
+  if (list.length === 0) return safeFallback;
+  const summed = list.reduce((acc, s) => {
+    const val = Number(s.totalTokens);
+    return acc + (Number.isFinite(val) && val > 0 ? val : 0);
+  }, 0);
+  return Math.max(summed, safeFallback);
+}
+
 /**
- * 职责：根据主看板快照与筛选条件推导当前周期的解锁 Token 口径；
- * 切到「全部」历史视图时仍取当前 7d 周期用量；在同一 7d 周期内切单池或项目筛选时保留该周期峰值，避免已解锁头像倒退。
+ * 职责：始终按「全部账号合并」计算当前周期的解锁 Token 口径（例如账号 A 1B + 账号 B 500M 合并计为 1.5B）；
+ * 切到单个账号、单配额池或单项目筛选时不会降级，切到「全部」历史视图时仍沿用当前 7d 周期的全部账号合并用量。
  */
 export function resolveMilestoneCycleTokens(
   summary: DashboardSummaryPayload | null,
   cycle: QuotaCycleMode,
-  cyclePeakCache?: { key: string; tokens: number }
+  cyclePeakCache?: MilestoneCyclePeakCache,
+  options?: { isFiltered?: boolean; prewarmedAllPoolsTokens?: number }
 ): number {
   if (!summary) return readStoredCycleTokens();
-  const cycles = summary.quotaWindow?.available7dCycles ?? [];
-  const rawTokens =
-    cycle === "all"
-      ? (cycles.find((c) => c.isCurrent)?.totalTokens ?? 0)
-      : (summary.totals?.totalTokens ?? 0);
-  const safeRaw = Number.isFinite(rawTokens) && rawTokens > 0 ? rawTokens : 0;
-  if (!cyclePeakCache || cycle === "all") return safeRaw;
+  const isFiltered = Boolean(options?.isFiltered);
+  const prewarmed = Number(options?.prewarmedAllPoolsTokens) || 0;
 
-  const winKey = `${summary.activeSource || "all"}|${cycle}|${summary.quotaWindow?.windowStart || ""}`;
-  if (cyclePeakCache.key !== winKey) {
-    cyclePeakCache.key = winKey;
-    cyclePeakCache.tokens = safeRaw;
-    return safeRaw;
+  if (cycle === "all") {
+    const cur7dFromWindow =
+      (summary.quotaWindow?.available7dCycles ?? []).find((c) => c.isCurrent)?.totalTokens ?? 0;
+    const safeCur7d = Number.isFinite(cur7dFromWindow) && cur7dFromWindow > 0 ? cur7dFromWindow : 0;
+    return Math.max(cyclePeakCache?.current7dTokens ?? 0, readStoredCycleTokens(), safeCur7d);
   }
-  if (safeRaw > cyclePeakCache.tokens) {
-    cyclePeakCache.tokens = safeRaw;
+
+  const combined = Math.max(sumAllAccountsTokens(summary), prewarmed);
+  if (!cyclePeakCache) return combined;
+
+  if (!isFiltered) {
+    // 处于全池全工作区视图时，全部账号汇总值即为本周期真实口径（新周期重置回零时可正常回落）
+    cyclePeakCache.key = cycle;
+    cyclePeakCache.tokens = combined;
+    if (cycle === "7d") cyclePeakCache.current7dTokens = combined;
+    return combined;
+  }
+
+  if (cyclePeakCache.key !== cycle) {
+    cyclePeakCache.key = cycle;
+    cyclePeakCache.tokens = combined;
+  } else if (combined > cyclePeakCache.tokens) {
+    cyclePeakCache.tokens = combined;
+  }
+  if (cycle === "7d" && cyclePeakCache.tokens > cyclePeakCache.current7dTokens) {
+    cyclePeakCache.current7dTokens = cyclePeakCache.tokens;
   }
   return cyclePeakCache.tokens;
 }
@@ -300,4 +337,30 @@ export function useAvatarMilestoneState(
     selectTier,
     resetAuto,
   };
+}
+
+/** 主看板专用头像里程碑控制器（自动按全部账号合并计算当前周期解锁，并支持预热回填） */
+export function useDashboardAvatarMilestone(
+  summary: DashboardSummaryPayload | null,
+  cycle: QuotaCycleMode,
+  isFiltered: boolean,
+  resolvedMode: ResolvedThemeMode
+): AvatarMilestoneController & {
+  ingestAllPoolsSummary: (targetCycle: QuotaCycleMode, data: DashboardSummaryPayload) => void;
+} {
+  const cyclePeakRef = useRef<MilestoneCyclePeakCache>({ key: "", tokens: 0, current7dTokens: 0 });
+  const [prewarmed, setPrewarmed] = useState<{ cycle: string; tokens: number }>({ cycle: "", tokens: 0 });
+  const tokens = resolveMilestoneCycleTokens(summary, cycle, cyclePeakRef.current, {
+    isFiltered,
+    prewarmedAllPoolsTokens: prewarmed.cycle === cycle ? prewarmed.tokens : 0,
+  });
+  const controller = useAvatarMilestoneState(tokens, resolvedMode);
+  const ingestAllPoolsSummary = useCallback(
+    (targetCycle: QuotaCycleMode, data: DashboardSummaryPayload) => {
+      if (targetCycle === "all") return;
+      setPrewarmed({ cycle: targetCycle, tokens: sumAllAccountsTokens(data) });
+    },
+    []
+  );
+  return { ...controller, ingestAllPoolsSummary };
 }

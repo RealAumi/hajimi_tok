@@ -26,7 +26,11 @@ import {
   isAvatarMilestoneUnlocked,
   resolveActiveAvatarMilestone,
   resolveHighestUnlockedAvatar,
+  resolveMilestoneCycleTokens,
+  sumAllAccountsTokens,
+  type MilestoneCyclePeakCache,
 } from "../src/lib/avatarMilestones";
+import type { DashboardSummaryPayload } from "../src/types/telemetry";
 import { buildVirtualThemeCss } from "../src/lib/themeCss";
 import { buildSmoothAreaPath, buildSmoothLinePath } from "../src/lib/chartPath";
 import { ensureDistinctColors, resolveModelStyle } from "../src/lib/modelStyle";
@@ -249,5 +253,42 @@ describe("cycle token avatar milestones", () => {
     expect(resolveActiveAvatarMilestone(2_360_000_000, "1b").id).toBe("1b");
     expect(resolveActiveAvatarMilestone(2_360_000_000, "3b").id).toBe("2b");
     expect(resolveActiveAvatarMilestone(120_000_000, "2b").id).toBe("base");
+  });
+
+  it("aggregates cycle tokens across all accounts regardless of single-account selection", () => {
+    const peak: MilestoneCyclePeakCache = { key: "", tokens: 0, current7dTokens: 0 };
+    const makeSummary = (activeSource: string, totals: number, sources: Array<{ id: string; totalTokens: number }>) =>
+      ({
+        activeSource,
+        totals: { totalTokens: totals },
+        sources,
+        quotaWindow: { mode: "7d", windowStart: "2026-11-26T07:04:48.000Z" },
+      }) as unknown as DashboardSummaryPayload;
+
+    // 账号 1 用量 1B + 账号 2 用量 500M：即使当前仅查看账号 2，仍按全部账号合并 1.5B 解锁花冠档位
+    const viewAccount2 = makeSummary("acc-2", 500_000_000, [
+      { id: "acc-1", totalTokens: 1_000_000_000 },
+      { id: "acc-2", totalTokens: 500_000_000 },
+    ]);
+    expect(sumAllAccountsTokens(viewAccount2)).toBe(1_500_000_000);
+    const combinedTokens = resolveMilestoneCycleTokens(viewAccount2, "7d", peak, { isFiltered: false });
+    expect(combinedTokens).toBe(1_500_000_000);
+    expect(resolveHighestUnlockedAvatar(combinedTokens).id).toBe("1_5b");
+
+    // 同一周期内下钻单个模型池，保留全账号合并峰值 1.5B 不降级
+    const viewSinglePool = makeSummary("acc-2", 300_000_000, [
+      { id: "acc-1", totalTokens: 400_000_000 },
+      { id: "acc-2", totalTokens: 300_000_000 },
+    ]);
+    expect(resolveMilestoneCycleTokens(viewSinglePool, "7d", peak, { isFiltered: true })).toBe(1_500_000_000);
+
+    // 新周期重置后全池视图归落为 100M，头像同步回落至基础版
+    const freshCycle = makeSummary("all", 100_000_000, [
+      { id: "acc-1", totalTokens: 60_000_000 },
+      { id: "acc-2", totalTokens: 40_000_000 },
+    ]);
+    const resetTokens = resolveMilestoneCycleTokens(freshCycle, "7d", peak, { isFiltered: false });
+    expect(resetTokens).toBe(100_000_000);
+    expect(resolveHighestUnlockedAvatar(resetTokens).id).toBe("base");
   });
 });

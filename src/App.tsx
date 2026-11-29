@@ -20,7 +20,7 @@ import {
 } from "@/lib/format";
 import { resolveModelPool, stripModelReasoningSuffix } from "@/lib/models";
 import { bindPageResumeLifecycle, fetchWithRetry, isSilentFetchAbort } from "@/lib/resilientFetch";
-import { resolveMilestoneCycleTokens, useAvatarMilestoneState } from "@/lib/avatarMilestones";
+import { useDashboardAvatarMilestone } from "@/lib/avatarMilestones";
 import { useThemeState } from "@/lib/theme";
 import { BrandLogo } from "@/components/BrandLogo";
 import { CacheHitRateCard } from "@/components/CacheHitRateCard";
@@ -31,6 +31,7 @@ import {
   ConversationExplorer,
   groupByMainConversation,
 } from "@/components/ConversationExplorer";
+import { GithubRepoButton } from "@/components/GithubRepoButton";
 import { SourceSwitcherBar } from "@/components/SourceSwitcherBar";
 import { ThemeSwitcher } from "@/components/ThemeSwitcher";
 
@@ -215,8 +216,7 @@ export function App() {
       : "60"
   );
   const [hoveredNodeSeq, setHoveredNodeSeq] = useState<number | null>(null);
-  const cyclePeakRef = useRef<{ key: string; tokens: number }>({ key: "", tokens: 0 });
-  const avatar = useAvatarMilestoneState(resolveMilestoneCycleTokens(summary, cycle, cyclePeakRef.current), theme.resolvedMode);
+  const avatar = useDashboardAvatarMilestone(summary, cycle, Boolean(appliedModel || appliedWorkspace), theme.resolvedMode);
   const summaryCacheRef = useRef<Map<string, DashboardSummaryPayload>>(new Map()); // 前端切池瞬显缓存（SWR）
   const etagCacheRef = useRef<Map<string, string>>(new Map()); // 前端 ETag 缓存，数据未变时 304 零重绘
   const abortRef = useRef<AbortController | null>(null); // 取消过期在途请求，防止慢响应反覆盖新切池
@@ -388,6 +388,7 @@ export function App() {
           const data = (await res.json()) as DashboardSummaryPayload;
           if (etag) etagCacheRef.current.set(key, etag);
           summaryCacheRef.current.set(key, data);
+          if (m === "" && !selectedWorkspace) avatar.ingestAllPoolsSummary(cycle, data);
         } catch {
           /* 预热失败静默忽略 */
         }
@@ -642,6 +643,7 @@ export function App() {
               </Tooltip>
 
               <ThemeSwitcher theme={theme} avatar={avatar} />
+              <GithubRepoButton />
             </div>
           </div>
         </header>
