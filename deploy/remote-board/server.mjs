@@ -45,7 +45,13 @@ const PWA_HEAD_INJECT = `    <meta name="robots" content="noindex, nofollow" />
   </head>`;
 
 const APP_HTML = RAW_DIST_HTML.replace("</head>", PWA_HEAD_INJECT);
-const PUBLIC_ROOT_FILES = new Set(["/mitok-logo.png", "/favicon.png", "/apple-touch-icon.png"]);
+const PUBLIC_ROOT_FILES = new Set([
+  "/mitok-logo.png",
+  "/mitok-logo-dark.png",
+  "/favicon.png",
+  "/favicon-dark.png",
+  "/apple-touch-icon.png",
+]);
 
 const MANIFEST_JSON = JSON.stringify({
   name: "MiTok",

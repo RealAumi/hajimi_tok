@@ -93,7 +93,14 @@ describe("theme system & virtual CSS tokens", () => {
         setItem: (k: string, v: string) => { store.set(k, v); },
       },
     });
-    vi.stubGlobal("document", { documentElement: root });
+    const faviconAttrs = new Map<string, string>();
+    vi.stubGlobal("document", {
+      documentElement: root,
+      getElementById: (id: string) =>
+        id === "mitok-favicon"
+          ? { setAttribute: (k: string, v: string) => faviconAttrs.set(k, v) }
+          : null,
+    });
 
     try {
       expect(resolveInitialThemeMode()).toBe(DEFAULT_THEME_MODE);
@@ -110,6 +117,10 @@ describe("theme system & virtual CSS tokens", () => {
       expect(classes.has("dark")).toBe(true);
       expect(root.dataset.theme).toBe("linear");
       expect(root.style.colorScheme).toBe("dark");
+      expect(faviconAttrs.get("href")).toBe("/favicon-dark.png");
+
+      expect(applyThemeToDocument("light", "classic")).toBe("light");
+      expect(faviconAttrs.get("href")).toBe("/favicon.png");
 
       // 旧预设与异常值安全回退
       store.set(THEME_PRESET_STORAGE_KEY, "indigo");

@@ -1,6 +1,6 @@
 /**
- * Input: React 状态/引用/副作用钩子、@/lib/brandBlessings 30 句吉祥话洗牌抽签与 public/mitok-logo.png。
- * Output: 导出 BrandLogo 可互动品牌徽标组件，支持 1/2/3 连击渐进反馈与三连击单行胶囊吉祥话浮层（2 秒自动关闭）。
+ * Input: React 状态/引用/副作用钩子、@/lib/brandBlessings 30 句吉祥话洗牌抽签与 public/mitok-logo.png / public/mitok-logo-dark.png 双模式像素少女素材。
+ * Output: 导出 BrandLogo 可互动品牌徽标组件，按亮/暗模式自动切换日夜两套像素少女形象，支持 1/2/3 连击渐进反馈与三连击单行胶囊吉祥话浮层（2 秒自动关闭）。
  * Pos: 全局品牌视觉与轻互动彩蛋入口，复用于主看板与重置日历顶栏（src/components/BrandLogo.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -54,9 +54,9 @@ function PixelStarSvg({ color, size }: { color: string; size: number }) {
 }
 
 /**
- * 职责：渲染 MiTok 2D 像素蓝发少女徽标；点击 1/2/3 下呈现渐进弹跳与像素星花，第 3 下弹出纯单句随机吉祥话并在 3 秒后自动关闭。
+ * 职责：渲染 MiTok 2D 像素少女徽标（白天冰蓝笑颜版 / 黑夜星紫眨眼月光版）；点击 1/2/3 下呈现渐进弹跳与像素星花，第 3 下弹出纯单句随机吉祥话并在 2 秒后自动关闭。
  * 参数：className — 可选图标尺寸覆写类名。
- * 返回值：带极简隐藏彩蛋的品牌徽标节点。
+ * 返回值：带极简隐藏彩蛋的明暗双态品牌徽标节点。
  */
 export function BrandLogo({ className }: { className?: string }) {
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -170,20 +170,34 @@ export function BrandLogo({ className }: { className?: string }) {
         aria-label="MiTok"
         className="group relative flex shrink-0 cursor-pointer items-center justify-center rounded-lg p-0 outline-none focus-visible:ring-2 focus-visible:ring-[var(--theme-accent)]"
       >
-        <img
+        <span
           key={hitVisual.nonce}
-          src="/mitok-logo.png"
-          alt="MiTok"
-          width={32}
-          height={32}
-          decoding="async"
-          draggable={false}
           className={cn(
-            "size-7 shrink-0 select-none object-contain transition-transform duration-150 group-hover:scale-105 sm:size-8",
-            animClass,
-            className
+            "inline-flex shrink-0 items-center justify-center transition-transform duration-150 group-hover:scale-105",
+            animClass
           )}
-        />
+        >
+          <img
+            src="/mitok-logo.png"
+            alt="MiTok"
+            data-logo-variant="light"
+            width={32}
+            height={32}
+            decoding="async"
+            draggable={false}
+            className={cn("block size-7 shrink-0 select-none object-contain dark:hidden sm:size-8", className)}
+          />
+          <img
+            src="/mitok-logo-dark.png"
+            alt="MiTok"
+            data-logo-variant="dark"
+            width={32}
+            height={32}
+            decoding="async"
+            draggable={false}
+            className={cn("hidden size-7 shrink-0 select-none object-contain dark:block sm:size-8", className)}
+          />
+        </span>
         {sparks.length > 0 && (
           <span className="pointer-events-none absolute inset-0 overflow-visible" aria-hidden="true">
             {sparks.map((s) => (

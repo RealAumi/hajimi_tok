@@ -279,6 +279,12 @@ export function applyThemeToDocument(
     root.classList.toggle("dark", resolved === "dark");
     root.dataset.theme = preset;
     root.style.colorScheme = resolved;
+    if (typeof document.getElementById === "function") {
+      const fav = document.getElementById("mitok-favicon");
+      if (fav) {
+        fav.setAttribute("href", resolved === "dark" ? "/favicon-dark.png" : "/favicon.png");
+      }
+    }
   }
   return resolved;
 }

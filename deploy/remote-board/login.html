@@ -8,7 +8,8 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="MiTok" />
   <link rel="manifest" href="/manifest.json" />
-  <link rel="icon" type="image/png" href="/favicon.png" />
+  <link rel="icon" type="image/png" href="/favicon.png" media="(prefers-color-scheme: light)" />
+  <link rel="icon" type="image/png" href="/favicon-dark.png" media="(prefers-color-scheme: dark)" />
   <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
   <title>MiTok</title>
   <style>
@@ -113,7 +114,10 @@
 </head>
 <body>
   <form class="box" id="f" autocomplete="on">
-    <img class="mark" src="/mitok-logo.png" alt="MiTok" />
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="/mitok-logo-dark.png" />
+      <img class="mark" src="/mitok-logo.png" alt="MiTok" />
+    </picture>
     <h1>MiTok</h1>
     <p>请输入访问口令进入远程只读镜像，验证后自动记住登录态 90 天。</p>
     <input type="text" name="username" value="mitok" autocomplete="username" style="display:none" aria-hidden="true" />
