@@ -1,10 +1,10 @@
 /**
- * Input: React 钩子与引用、CallNodePoint 类型、@/lib/format 格式化工具、@/components/ui 卡片/徽章/选项卡组件与 lucide-react 图标。
+ * Input: React 钩子与引用、CallNodePoint 类型、@/lib/format 格式化工具、SvgChartPrimitives 容器宽度钩子、@/components/ui 卡片/徽章/选项卡组件与 lucide-react 图标。
  * Output: 导出 ModelCallChart 模型调用节点折线图组件与 resolveModelStyle 模型图例样式解析器。
  * Pos: 看板中部紧凑趋势可视化层，将每次增量读取的模型推理调用渲染为可交互 Token 或 TPS 折线节点（src/components/ModelCallChart.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
-import { memo, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { memo, type ReactNode, useEffect, useMemo, useState } from "react";
 import { Gauge, Percent, TrendingUp } from "lucide-react";
 import type { CallNodePoint, ModelUsageBreakdown } from "@/types/telemetry";
 import {
@@ -26,6 +26,7 @@ import {
   resolveModelStyle,
   type ModelSeriesStyle,
 } from "@/lib/modelStyle";
+import { useContainerWidth } from "@/components/SvgChartPrimitives";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -59,7 +60,7 @@ const PAD_BOTTOM = 22; // 底部 X 轴日期-时间留白
 
 /**
  * 职责：渲染高信息密度的模型调用增量节点曲线图。
- * 思路：1) 通过 ResizeObserver 获取容器真实像素宽度避免 SVG 拉伸变形；2) 同模型仅连接相邻连续片段（下标间距 <= 3），杜绝稀疏模型跨越大段空白画出误导性横贯直线；3) 支持悬停十字准星透视与点击节点打开会话详情。
+ * 思路：1) 通过 useContainerWidth（callback ref + ResizeObserver）实时获取容器像素宽度避免条件挂载漏绑与 SVG 溢出；2) 同模型仅连接相邻连续片段（下标间距 <= 3），杜绝稀疏模型跨越大段空白画出误导性横贯直线；3) 支持悬停十字准星透视与点击节点打开会话详情。
  * 参数：props — 调用节点序列、总调用次数与点击会话回调。
  * 返回值：shadcn Card 包裹的可交互曲线图组件。
  */
@@ -87,13 +88,12 @@ export const ModelCallChart = memo(function ModelCallChart({
     onWindowKeyChange?.(k);
   };
   const storageKey = `agy_chart_hidden_nodes_${variant}_v1`;
-  const [svgWidth, setSvgWidth] = useState<number>(960); // SVG 实测像素宽度
+  const { containerRef, svgWidth } = useContainerWidth(true, 640); // SVG 实测像素宽度（支持空态切有数据自动重绑）
   const [innerHoveredIdx, setInnerHoveredIdx] = useState<number | null>(null); // 非受控悬停下标
   const [touchPinned, setTouchPinned] = useState(false); // 移动端触摸定格浮窗态
   const [hiddenFamilies, setHiddenFamilies] = useState<Set<string>>(
     () => new Set(readStoredJson<string[]>(storageKey, []))
   ); // 持久化的图例隐藏模型家族键集合
-  const wrapRef = useRef<HTMLDivElement | null>(null); // 绘图容器 DOM 引用
 
   useEffect(() => {
     writeStoredJson(storageKey, [...hiddenFamilies]);
@@ -107,20 +107,6 @@ export const ModelCallChart = memo(function ModelCallChart({
       return next;
     });
   };
-
-  // 0.1. 监听容器宽度自适应重算像素坐标
-  useEffect(() => {
-    const el = wrapRef.current;
-    if (!el) return;
-    const updateWidth = () => {
-      const w = Math.round(el.getBoundingClientRect().width);
-      if (w > 120) setSvgWidth(w);
-    };
-    updateWidth();
-    const ro = new ResizeObserver(updateWidth);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
 
   // 1.1. 根据窗口档位截取尾部最近 N 个增量节点
   const visibleNodes = useMemo(() => {
@@ -421,7 +407,7 @@ export const ModelCallChart = memo(function ModelCallChart({
           </div>
         ) : (
           <div
-            ref={wrapRef}
+            ref={containerRef}
             className="relative w-full touch-pan-y select-none"
             onPointerMove={(e) => {
               if (e.pointerType === "touch" && e.buttons === 0) return;
@@ -463,6 +449,7 @@ export const ModelCallChart = memo(function ModelCallChart({
             <svg
               width={svgWidth}
               height={CHART_HEIGHT}
+              viewBox={`0 0 ${svgWidth} ${CHART_HEIGHT}`}
               role="img"
               aria-label={
                 isCacheRate
@@ -647,7 +634,7 @@ export const ModelCallChart = memo(function ModelCallChart({
                   left:
                     activePoint.x > svgWidth * 0.6
                       ? `${Math.max(8, activePoint.x - 262)}px`
-                      : `${Math.min(svgWidth - 262, activePoint.x + 12)}px`,
+                      : `${Math.min(Math.max(4, svgWidth - 262), activePoint.x + 12)}px`,
                   top: "4px",
                 }}
                 onPointerDown={(e) => e.stopPropagation()}

@@ -4,36 +4,77 @@
  * Pos: 前端 5 张 SVG 折线图的公共底座（src/components/SvgChartPrimitives.tsx），消除跨组件重复手写绘图样板。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
-import { type MouseEvent, type ReactNode, useEffect, useRef, useState } from "react";
+import {
+  type MouseEvent,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { readStoredJson, writeStoredJson } from "@/lib/format";
+
+const useIsomorphicLayoutEffect =
+  typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 /** 看板中部折线图卡片统一样式 */
 export const CHART_CARD_CLASS = "min-w-0 gap-2 py-2.5";
 
+/** 可测量宽度的最小元素接口（便于单测与真实 DOM 共享） */
+export interface WidthMeasurableElement {
+  getBoundingClientRect(): { width: number };
+}
+
 /**
- * 职责：监听图表外层容器像素宽度并在窗口缩放时平滑重算 SVG 坐标系。
- * 参数：active — 当前视图是否挂载容器；defaultWidth — 初始兜底宽度（像素）。
- * 返回值：{ wrapRef, svgWidth }。
+ * 职责：立即测量元素宽度并持续监听尺寸变化（优先 ResizeObserver，不支持时回退 window resize）。
+ * 思路：仅在宽度 > 120px 时回调，避免隐藏态或动画首帧的 0px 污染坐标系，并返回统一清理函数。
+ * 参数：el — 目标容器元素；onWidth — 有效像素宽度回调。
+ * 返回值：取消监听的清理函数。
+ */
+export function observeElementWidth(
+  el: WidthMeasurableElement,
+  onWidth: (width: number) => void
+): () => void {
+  const updateWidth = () => {
+    const w = Math.round(el.getBoundingClientRect().width);
+    if (Number.isFinite(w) && w > 120) onWidth(w);
+  };
+  updateWidth();
+  if (typeof ResizeObserver === "undefined") {
+    if (typeof window === "undefined") return () => {};
+    window.addEventListener("resize", updateWidth);
+    return () => window.removeEventListener("resize", updateWidth);
+  }
+  const ro = new ResizeObserver(updateWidth);
+  ro.observe(el as unknown as Element);
+  return () => ro.disconnect();
+}
+
+/**
+ * 职责：监听图表外层容器像素宽度并在挂载、空态切有数据或窗口缩放时平滑重算 SVG 坐标系。
+ * 思路：使用 callback ref（containerRef）跟踪真实 DOM 挂载状态，避免条件渲染导致 ResizeObserver 漏绑、宽度卡死与 SVG 溢出。
+ * 参数：active — 当前视图是否激活宽度监听；defaultWidth — 初始兜底宽度（像素）。
+ * 返回值：{ containerRef, wrapRef, svgWidth }。
  */
 export function useContainerWidth(active = true, defaultWidth = 640) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
+  const [wrapEl, setWrapEl] = useState<HTMLDivElement | null>(null);
   const [svgWidth, setSvgWidth] = useState<number>(defaultWidth);
 
-  useEffect(() => {
-    if (!active) return;
-    const el = wrapRef.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
-    const updateWidth = () => {
-      const w = Math.round(el.getBoundingClientRect().width);
-      if (w > 120) setSvgWidth(w);
-    };
-    updateWidth();
-    const ro = new ResizeObserver(updateWidth);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [active]);
+  const containerRef = useCallback((node: HTMLDivElement | null) => {
+    wrapRef.current = node;
+    setWrapEl(node);
+  }, []);
 
-  return { wrapRef, svgWidth };
+  useIsomorphicLayoutEffect(() => {
+    if (!active || !wrapEl) return;
+    return observeElementWidth(wrapEl, (w) => {
+      setSvgWidth((prev) => (prev === w ? prev : w));
+    });
+  }, [active, wrapEl]);
+
+  return { containerRef, wrapRef, svgWidth };
 }
 
 /**

@@ -68,7 +68,7 @@ function ConversationCacheRateChart({
   overallCacheHitRate: number;
   onSelectCallIndex: (callIndex: number) => void;
 }) {
-  const { wrapRef, svgWidth } = useContainerWidth(true, 640);
+  const { containerRef, svgWidth } = useContainerWidth(true, 640);
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
 
   const chart = useMemo(() => {
@@ -169,7 +169,7 @@ function ConversationCacheRateChart({
       </div>
 
       <div
-        ref={wrapRef}
+        ref={containerRef}
         className="relative w-full touch-pan-y select-none"
         onPointerMove={(e) => {
           if (e.pointerType === "touch" && e.buttons === 0) return;
@@ -197,6 +197,7 @@ function ConversationCacheRateChart({
         <svg
           width={svgWidth}
           height={STEP_CHART_HEIGHT}
+          viewBox={`0 0 ${svgWidth} ${STEP_CHART_HEIGHT}`}
           role="img"
           aria-label="当前会话逐轮缓存命中率变化折线图"
           className="block w-full max-w-full cursor-crosshair overflow-visible"
