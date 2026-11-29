@@ -144,7 +144,7 @@ async function pullPeerLedgersToLocal() {
         "X-Push-Token": PUSH_TOKEN,
         ...(lastPeerEtag ? { "If-None-Match": lastPeerEtag } : {}),
       },
-      signal: AbortSignal.timeout(10_000),
+      signal: AbortSignal.timeout(30_000),
     });
     if (res.status === 304 || res.status === 404) return false;
     if (!res.ok) return false;
