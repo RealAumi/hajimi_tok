@@ -220,6 +220,8 @@ let storageLoadingPromise = null;
 const peerStore = createPeerLedgerStore({
   gcsBucket: GCS_BUCKET, gcsObject: String(process.env.GCS_PEER_OBJECT || "peer-ledgers.json.gz").trim(),
   diskFile: path.join(path.dirname(SNAPSHOT_FILE), "peer-ledgers.json.gz"), getGcpToken: getGcpAccessToken,
+  forceAnonymize: process.env.PEER_FORCE_ANONYMIZE === "1" || process.env.PEER_FORCE_ANONYMIZE === "true",
+  maxDays: Math.max(0, Number(process.env.PEER_MAX_DAYS || 0) || 0),
 });
 
 function refreshSnapshotInBackground() {

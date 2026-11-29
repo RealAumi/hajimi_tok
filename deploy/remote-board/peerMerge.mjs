@@ -511,8 +511,8 @@ export async function handlePeerLedgerRoute(req, res, pathname, peerStore, { ext
       sendJson(res, 400, { error: "Invalid peer ledger shape" });
       return true;
     }
-    const result = await peerStore.upsert(payload);
-    sendJson(res, 200, result, req);
+    const result = payload.mode === "delta" ? await peerStore.applyDelta(payload) : await peerStore.upsert(payload);
+    sendJson(res, result.ok ? 200 : result.status || 409, result, req);
     return true;
   }
   if (pathname.startsWith("/api/peer-ledger/") && req.method === "DELETE") {
@@ -523,6 +523,54 @@ export async function handlePeerLedgerRoute(req, res, pathname, peerStore, { ext
   }
   sendJson(res, 405, { error: "Method not allowed" });
   return true;
+}
+
+/** 服务端安全护栏：按配置强制匿名化并裁剪超期历史会话 */
+function sanitizePeerConvOnServer(conv, peerLabel, forceAnonymize) {
+  if (!conv || typeof conv !== "object") return conv;
+  const tag = peerLabel || "副机";
+  const shortId = String(conv.conversationId || "").slice(0, 6) || "000000";
+  return {
+    ...conv,
+    firstPromptPreview: "",
+    workspaceUri: "",
+    workspacePath: "",
+    ...(forceAnonymize
+      ? {
+          title: `${tag} ${conv.parentConversationId ? "子代理" : "会话"} (${shortId})`,
+          runTitle: undefined,
+          agentName: "",
+          workspaceName: tag,
+          toolUsageCounts: {},
+          steps: Array.isArray(conv.steps) ? conv.steps.map((s) => ({ ...s, toolNames: [] })) : [],
+        }
+      : {}),
+  };
+}
+
+function normalizePeerAccountsOnServer(accounts, peerLabel, { forceAnonymize = false, maxDays = 0 } = {}) {
+  const cutoffMs = maxDays > 0 ? Date.now() - maxDays * 24 * 3600_000 : -Infinity;
+  return (Array.isArray(accounts) ? accounts : []).map((acc) => {
+    const convs = (Array.isArray(acc?.conversations) ? acc.conversations : [])
+      .filter((c) => {
+        if (!c || !c.conversationId) return false;
+        const ts = Date.parse(c.lastModifiedAt || "");
+        return !Number.isFinite(ts) || ts >= cutoffMs;
+      })
+      .map((c) => sanitizePeerConvOnServer(c, peerLabel, forceAnonymize))
+      .sort((a, b) => (b.lastModifiedAt || "").localeCompare(a.lastModifiedAt || ""));
+    return { ...acc, conversations: convs };
+  });
+}
+
+function computePeersRevision(peersMap) {
+  const keys = Object.keys(peersMap || {}).sort();
+  if (keys.length === 0) return "";
+  return crypto
+    .createHash("sha1")
+    .update(keys.map((k) => `${k}:${peersMap[k]?.revision || ""}`).join("|"))
+    .digest("hex")
+    .slice(0, 16);
 }
 
 /** 从副机账本集合中按 conversationId 查找原始脱敏会话详情（含完整 steps[]） */
@@ -541,8 +589,15 @@ export function findPeerConversationDetail(peerState, convId) {
   return best;
 }
 
-/** 创建支持 GCS / 本地磁盘双模式持久化的副机账本存储管理器 */
-export function createPeerLedgerStore({ gcsBucket, gcsObject = "peer-ledgers.json.gz", diskFile, getGcpToken }) {
+/** 创建支持 GCS / 本地磁盘双模式持久化的副机账本存储管理器（支持全量与按会话增量 Delta Upsert） */
+export function createPeerLedgerStore({
+  gcsBucket,
+  gcsObject = "peer-ledgers.json.gz",
+  diskFile,
+  getGcpToken,
+  forceAnonymize = false,
+  maxDays = 0,
+}) {
   let cache = { revision: "", peers: {} };
   let loadedAt = 0;
   let loadingPromise = null;
@@ -628,28 +683,84 @@ export function createPeerLedgerStore({ gcsBucket, gcsObject = "peer-ledgers.jso
     },
     async upsert(payload) {
       const peerId = sanitizePeerId(payload.peerId);
+      const label = String(payload.label || peerId).trim().slice(0, 64);
       const cur = await this.get(false);
+      const cleanAccounts = normalizePeerAccountsOnServer(payload.accounts, label, { forceAnonymize, maxDays });
       const nextPeers = {
         ...(cur?.peers || {}),
         [peerId]: {
           schemaVersion: 1,
           peerId,
-          label: String(payload.label || peerId).trim().slice(0, 64),
+          label,
           revision: String(payload.revision || crypto.randomBytes(6).toString("hex")),
           syncedAt: payload.syncedAt || new Date().toISOString(),
           receivedAt: new Date().toISOString(),
-          accounts: Array.isArray(payload.accounts) ? payload.accounts : [],
+          accounts: cleanAccounts,
         },
       };
-      const nextRev = crypto
-        .createHash("sha1")
-        .update(Object.entries(nextPeers).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}:${v.revision}`).join("|"))
-        .digest("hex")
-        .slice(0, 16);
+      const nextRev = computePeersRevision(nextPeers);
       cache = { revision: nextRev, peers: nextPeers };
       loadedAt = Date.now();
       const persisted = await writeToStorage(cache);
-      return { ok: true, peerId, revision: nextRev, peerCount: Object.keys(nextPeers).length, persisted };
+      return { ok: true, mode: "full", peerId, revision: nextRev, peerRevision: nextPeers[peerId].revision, peerCount: Object.keys(nextPeers).length, persisted };
+    },
+    async applyDelta(payload) {
+      const peerId = sanitizePeerId(payload.peerId);
+      const cur = await this.get(false);
+      const prevPeer = cur?.peers?.[peerId];
+      if (!prevPeer || !payload.baseRevision || prevPeer.revision !== payload.baseRevision) {
+        return { ok: false, status: 409, needFull: true, reason: prevPeer ? "revision_mismatch" : "no_base", serverPeerRevision: prevPeer?.revision || null };
+      }
+      const label = String(payload.label || prevPeer.label || peerId).trim().slice(0, 64);
+      const prevAccBySource = new Map((prevPeer.accounts || []).map((a) => [a.sourceId, a]));
+      const removedAccSet = new Set(Array.isArray(payload.removedAccountSources) ? payload.removedAccountSources : []);
+      let upserted = 0;
+      let removed = 0;
+
+      for (const patch of Array.isArray(payload.accounts) ? payload.accounts : []) {
+        if (!patch || !patch.sourceId) continue;
+        const prevAcc = prevAccBySource.get(patch.sourceId);
+        const convMap = new Map((prevAcc?.conversations || []).map((c) => [c.conversationId, c]));
+        for (const id of Array.isArray(patch.removeIds) ? patch.removeIds : []) {
+          if (convMap.delete(id)) removed += 1;
+        }
+        for (const c of Array.isArray(patch.upsert) ? patch.upsert : []) {
+          if (!c || !c.conversationId) continue;
+          convMap.set(c.conversationId, sanitizePeerConvOnServer(c, label, forceAnonymize));
+          upserted += 1;
+        }
+        prevAccBySource.set(patch.sourceId, {
+          ...(prevAcc || {}),
+          sourceId: patch.sourceId,
+          label: patch.label ?? prevAcc?.label ?? patch.sourceId,
+          ...(patch.accountKey !== undefined ? { accountKey: patch.accountKey } : {}),
+          ...(patch.targetSourceId !== undefined ? { targetSourceId: patch.targetSourceId } : {}),
+          ...(patch.weeklyQuota !== undefined ? { weeklyQuota: patch.weeklyQuota } : {}),
+          ...(patch.liveQuota !== undefined ? { liveQuota: patch.liveQuota } : {}),
+          conversations: [...convMap.values()],
+        });
+      }
+      for (const sid of removedAccSet) prevAccBySource.delete(sid);
+
+      const cleanAccounts = normalizePeerAccountsOnServer([...prevAccBySource.values()], label, { forceAnonymize, maxDays });
+      const peerRevision = String(payload.nextRevision || crypto.randomBytes(6).toString("hex"));
+      const nextPeers = {
+        ...(cur?.peers || {}),
+        [peerId]: {
+          schemaVersion: 1,
+          peerId,
+          label,
+          revision: peerRevision,
+          syncedAt: payload.syncedAt || new Date().toISOString(),
+          receivedAt: new Date().toISOString(),
+          accounts: cleanAccounts,
+        },
+      };
+      const nextRev = computePeersRevision(nextPeers);
+      cache = { revision: nextRev, peers: nextPeers };
+      loadedAt = Date.now();
+      const persisted = await writeToStorage(cache);
+      return { ok: true, mode: "delta", peerId, revision: nextRev, peerRevision, upserted, removed, peerCount: Object.keys(nextPeers).length, persisted };
     },
     async remove(rawPeerId) {
       const peerId = sanitizePeerId(rawPeerId);
@@ -657,9 +768,7 @@ export function createPeerLedgerStore({ gcsBucket, gcsObject = "peer-ledgers.jso
       const nextPeers = { ...(cur?.peers || {}) };
       const existed = peerId in nextPeers;
       delete nextPeers[peerId];
-      const nextRev = Object.keys(nextPeers).length
-        ? crypto.createHash("sha1").update(Object.keys(nextPeers).sort().join("|") + Date.now()).digest("hex").slice(0, 16)
-        : "";
+      const nextRev = computePeersRevision(nextPeers);
       cache = { revision: nextRev, peers: nextPeers };
       loadedAt = Date.now();
       const persisted = await writeToStorage(cache);

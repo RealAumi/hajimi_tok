@@ -24,9 +24,13 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
 const CONFIG_DIR = path.join(os.homedir(), ".config", "mitok");
 const DEFAULT_ENV_PATH = path.join(CONFIG_DIR, "peer-pusher.env");
-const STATE_STAMP_PATH = path.join(CONFIG_DIR, "peer-pusher-last.sha1");
+const STATE_PATH = path.join(CONFIG_DIR, "peer-pusher-state.json");
 const LAUNCHD_LABEL = process.env.MITOK_PEER_LABEL || "com.mitok.peer-pusher";
 const PLIST_PATH = path.join(os.homedir(), "Library", "LaunchAgents", `${LAUNCHD_LABEL}.plist`);
+
+function sha1(val) {
+  return crypto.createHash("sha1").update(JSON.stringify(val) ?? "__undef__").digest("hex").slice(0, 16);
+}
 
 function parseArgValue(flag) {
   const idx = process.argv.indexOf(flag);
@@ -59,13 +63,14 @@ function writeSecretEnv(filePath, entries) {
   fs.chmodSync(filePath, 0o600);
 }
 
-/** 扫描当前副机全部 AntiGravity/T3 账号并构造脱敏账本载荷（默认保留标题与项目名，强制剥离正文与本地路径） */
+/** 扫描当前副机全部 AntiGravity/T3 账号并构造脱敏账本载荷（默认 14 天窗 + 完全匿名，零标题/项目名/正文/路径出网） */
 function buildPeerLedgerPayload(cfg) {
   const peerId = sanitizePeerId(cfg.PEER_ID || os.hostname());
   const label = (cfg.PEER_LABEL || peerId).trim();
-  const anonymize = cfg.PEER_ANONYMIZE === "1" || cfg.PEER_ANONYMIZE === "true";
+  const rawAnon = String(cfg.PEER_ANONYMIZE ?? "1").trim().toLowerCase();
+  const anonymize = rawAnon !== "0" && rawAnon !== "false";
   const targetSourceId = (cfg.PEER_TARGET_SOURCE || "").trim() || undefined;
-  const maxDays = Math.max(7, Number(cfg.PEER_MAX_DAYS || 45));
+  const maxDays = Math.max(7, Number(cfg.PEER_MAX_DAYS || 14));
   const cutoffMs = Date.now() - maxDays * 24 * 3600_000;
 
   const stateRoot = process.env.AGY_STATE_DIR?.trim() || path.join(os.homedir(), ".hamiji-sta");
@@ -135,6 +140,50 @@ function buildPeerLedgerPayload(cfg) {
   };
 }
 
+function loadSyncState() {
+  try {
+    if (!fs.existsSync(STATE_PATH)) return null;
+    return JSON.parse(fs.readFileSync(STATE_PATH, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function buildStateIndex(remoteUrl, payload, cfgMeta) {
+  const accounts = {};
+  for (const acc of payload.accounts) {
+    const convHashes = {};
+    for (const c of acc.conversations) convHashes[c.conversationId] = sha1(c);
+    accounts[acc.sourceId] = {
+      metaHash: sha1({ label: acc.label, accountKey: acc.accountKey, targetSourceId: acc.targetSourceId, weeklyQuota: acc.weeklyQuota, liveQuota: acc.liveQuota }),
+      convHashes,
+    };
+  }
+  return { remoteUrl, peerId: payload.peerId, label: payload.label, ...cfgMeta, revision: payload.revision, accounts };
+}
+
+function saveSyncState(state) {
+  fs.mkdirSync(CONFIG_DIR, { recursive: true, mode: 0o700 });
+  const tmp = `${STATE_PATH}.tmp.${process.pid}.${Date.now()}`;
+  fs.writeFileSync(tmp, JSON.stringify(state), { mode: 0o600 });
+  fs.renameSync(tmp, STATE_PATH);
+}
+
+async function postPeerBody(remoteUrl, pushToken, bodyObj) {
+  const gz = zlib.gzipSync(JSON.stringify(bodyObj), { level: 6 });
+  const res = await fetch(`${remoteUrl}/api/peer-ledger`, {
+    method: "POST",
+    headers: {
+      "X-Push-Token": pushToken,
+      "Content-Type": "application/json; charset=utf-8",
+      "Content-Encoding": "gzip",
+    },
+    body: gz,
+    signal: AbortSignal.timeout(20_000),
+  });
+  return { status: res.status, ok: res.ok, text: await res.text(), gzLen: gz.length };
+}
+
 async function runPushOnce(envPath, force = false) {
   const fileEnv = loadEnvFile(envPath);
   const cfg = { ...fileEnv, ...process.env };
@@ -146,31 +195,89 @@ async function runPushOnce(envPath, force = false) {
     process.exit(1);
   }
 
+  const rawAnon = String(cfg.PEER_ANONYMIZE ?? "1").trim().toLowerCase();
+  const cfgMeta = {
+    anonymize: rawAnon !== "0" && rawAnon !== "false",
+    maxDays: Math.max(7, Number(cfg.PEER_MAX_DAYS || 14)),
+  };
   const payload = buildPeerLedgerPayload(cfg);
-  const prevSha = fs.existsSync(STATE_STAMP_PATH) ? fs.readFileSync(STATE_STAMP_PATH, "utf8").trim() : "";
-  if (!force && prevSha === payload.revision) {
+  const nextState = buildStateIndex(remoteUrl, payload, cfgMeta);
+  const prev = loadSyncState();
+  const canDelta =
+    !process.argv.includes("--full") &&
+    prev &&
+    prev.remoteUrl === remoteUrl &&
+    prev.peerId === payload.peerId &&
+    prev.label === payload.label &&
+    prev.anonymize === cfgMeta.anonymize &&
+    prev.maxDays === cfgMeta.maxDays &&
+    prev.revision;
+
+  if (!force && canDelta && prev.revision === payload.revision) {
     return;
   }
 
-  const gz = zlib.gzipSync(JSON.stringify(payload), { level: 6 });
-  const res = await fetch(`${remoteUrl}/api/peer-ledger`, {
-    method: "POST",
-    headers: {
-      "X-Push-Token": pushToken,
-      "Content-Type": "application/json; charset=utf-8",
-      "Content-Encoding": "gzip",
-    },
-    body: gz,
-    signal: AbortSignal.timeout(20_000),
-  });
-  const text = await res.text();
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status}: ${text.slice(0, 200)}`);
+  if (canDelta) {
+    const accountPatches = [];
+    let upserted = 0;
+    let removed = 0;
+    const curSourceIds = new Set();
+    for (const acc of payload.accounts) {
+      curSourceIds.add(acc.sourceId);
+      const prevAcc = prev.accounts?.[acc.sourceId];
+      const prevHashes = prevAcc?.convHashes || {};
+      const nextHashes = nextState.accounts[acc.sourceId].convHashes;
+      const upsert = acc.conversations.filter((c) => prevHashes[c.conversationId] !== nextHashes[c.conversationId]);
+      const removeIds = Object.keys(prevHashes).filter((id) => !(id in nextHashes));
+      const metaChanged = !prevAcc || prevAcc.metaHash !== nextState.accounts[acc.sourceId].metaHash;
+      if (upsert.length > 0 || removeIds.length > 0 || metaChanged) {
+        upserted += upsert.length;
+        removed += removeIds.length;
+        accountPatches.push({
+          sourceId: acc.sourceId,
+          label: acc.label,
+          ...(acc.accountKey ? { accountKey: acc.accountKey } : {}),
+          ...(acc.targetSourceId ? { targetSourceId: acc.targetSourceId } : {}),
+          ...(acc.weeklyQuota ? { weeklyQuota: acc.weeklyQuota } : {}),
+          ...(acc.liveQuota ? { liveQuota: acc.liveQuota } : {}),
+          upsert,
+          removeIds,
+        });
+      }
+    }
+    const removedAccountSources = Object.keys(prev.accounts || {}).filter((sid) => !curSourceIds.has(sid));
+    if (accountPatches.length === 0 && removedAccountSources.length === 0 && !force) {
+      return;
+    }
+
+    const deltaResp = await postPeerBody(remoteUrl, pushToken, {
+      mode: "delta",
+      schemaVersion: 1,
+      peerId: payload.peerId,
+      label: payload.label,
+      baseRevision: prev.revision,
+      nextRevision: payload.revision,
+      syncedAt: payload.syncedAt,
+      accounts: accountPatches,
+      removedAccountSources,
+    });
+    if (deltaResp.ok) {
+      saveSyncState(nextState);
+      console.log(`[mitok-peer-push] ${new Date().toISOString()} DELTA peer=${payload.peerId} upserted=${upserted} removed=${removed} gz=${deltaResp.gzLen}B rev=${payload.revision}`);
+      return;
+    }
+    if (deltaResp.status !== 409) {
+      throw new Error(`Delta HTTP ${deltaResp.status}: ${deltaResp.text.slice(0, 200)}`);
+    }
   }
-  fs.mkdirSync(CONFIG_DIR, { recursive: true, mode: 0o700 });
-  fs.writeFileSync(STATE_STAMP_PATH, `${payload.revision}\n`, { mode: 0o600 });
+
+  const fullResp = await postPeerBody(remoteUrl, pushToken, { mode: "full", ...payload });
+  if (!fullResp.ok) {
+    throw new Error(`Full HTTP ${fullResp.status}: ${fullResp.text.slice(0, 200)}`);
+  }
+  saveSyncState(nextState);
   const totalConvs = payload.accounts.reduce((a, x) => a + x.conversations.length, 0);
-  console.log(`[mitok-peer-push] ${new Date().toISOString()} OK peer=${payload.peerId} accounts=${payload.accounts.length} convs=${totalConvs} gz=${gz.length}B rev=${payload.revision}`);
+  console.log(`[mitok-peer-push] ${new Date().toISOString()} FULL peer=${payload.peerId} accounts=${payload.accounts.length} convs=${totalConvs} gz=${fullResp.gzLen}B rev=${payload.revision}`);
 }
 
 async function installPeerPusher(envPath) {
@@ -179,7 +286,8 @@ async function installPeerPusher(envPath) {
   let pushToken = (process.env.PUSH_TOKEN || existing.PUSH_TOKEN || "").trim();
   let peerId = (process.env.PEER_ID || existing.PEER_ID || "office-mac").trim();
   let peerLabel = (process.env.PEER_LABEL || existing.PEER_LABEL || "公司 Mac").trim();
-  const anonymize = (process.env.PEER_ANONYMIZE || existing.PEER_ANONYMIZE || "0").trim();
+  const anonymize = (process.env.PEER_ANONYMIZE || existing.PEER_ANONYMIZE || "1").trim();
+  const maxDays = String(Math.max(7, Number(process.env.PEER_MAX_DAYS || existing.PEER_MAX_DAYS || 14)));
   const intervalSec = Math.max(60, Number(process.env.PEER_INTERVAL_SEC || existing.PEER_INTERVAL_SEC || 180));
 
   if ((!remoteUrl || !pushToken) && process.stdin.isTTY) {
@@ -204,6 +312,7 @@ async function installPeerPusher(envPath) {
     PEER_ID: sanitizePeerId(peerId),
     PEER_LABEL: peerLabel,
     PEER_ANONYMIZE: anonymize,
+    PEER_MAX_DAYS: maxDays,
     PEER_INTERVAL_SEC: String(intervalSec),
   });
   console.log(`已保存副机推送配置（chmod 600）：${envPath}`);

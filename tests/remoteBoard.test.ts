@@ -372,6 +372,69 @@ describe("deploy/remote-board/server.mjs (VPS disk persistence mode)", () => {
     expect(afterHomeSync.totals.totalTokens).toBe(3300);
     expect(afterHomeSync.totals.estimatedCostUsd).toBeCloseTo(0.5, 6);
     expect(afterHomeSync.totals.conversationCount).toBe(2);
+
+    // 5. 验证按会话真增量 Delta Upsert 与 409 冲突检测，以及默认完全匿名模式零公司词泄露
+    const anonConv = sanitizeConversationForPeer(
+      {
+        ...officeConv,
+        conversationId: "abcdef12-3456-7890-abcd-ef1234567890",
+        title: "绝密公司项目标题",
+        workspaceName: "secret_corp_repo",
+        agentName: "secret-agent",
+        lastModifiedAt: "2026-11-29T10:00:00.000Z",
+        totalTokens: 700,
+        inputTokens: 500,
+        cacheReadTokens: 0,
+        outputTokens: 200,
+        estimatedCostUsd: 0.2,
+        steps: [{ ...officeConv.steps[0], timestamp: "2026-11-29T10:00:00.000Z", inputTokens: 500, cacheReadTokens: 0, outputTokens: 200, totalTokens: 700, estimatedCostUsd: 0.2, toolNames: ["read_file"] }],
+      },
+      { peerLabel: "公司 Mac" }
+    );
+    expect(anonConv.title).toBe("公司 Mac 会话 (abcdef)");
+    expect(anonConv.workspaceName).toBe("公司 Mac");
+    expect(anonConv.agentName).toBe("");
+    expect(anonConv.toolUsageCounts).toEqual({});
+    expect(anonConv.steps[0].toolNames).toEqual([]);
+
+    // 5.1 错误 baseRevision 返回 409 needFull
+    const badDelta = await fetch(`${base}/api/peer-ledger`, {
+      method: "POST",
+      headers: { "X-Push-Token": "tok-peer-1", "Content-Type": "application/json" },
+      body: JSON.stringify({ mode: "delta", peerId: "office-mac", baseRevision: "wrong-rev", nextRevision: "peer-rev-2", accounts: [] }),
+    });
+    expect(badDelta.status).toBe(409);
+    expect(await badDelta.json()).toMatchObject({ ok: false, needFull: true });
+
+    // 5.2 正确 baseRevision 只上传 1 条新匿名会话（Delta Upsert）
+    const okDelta = await fetch(`${base}/api/peer-ledger`, {
+      method: "POST",
+      headers: { "X-Push-Token": "tok-peer-1", "Content-Type": "application/json", "Content-Encoding": "gzip" },
+      body: zlib.gzipSync(JSON.stringify({
+        mode: "delta",
+        schemaVersion: 1,
+        peerId: "office-mac",
+        label: "公司 Mac",
+        baseRevision: "peer-rev-1",
+        nextRevision: "peer-rev-2",
+        syncedAt: "2026-11-29T10:05:00.000Z",
+        accounts: [{ sourceId: "native", label: "公司原生", accountKey: acctKey, upsert: [anonConv], removeIds: [] }],
+      })),
+    });
+    expect(okDelta.status).toBe(200);
+    expect(await okDelta.json()).toMatchObject({ ok: true, mode: "delta", upserted: 1, removed: 0 });
+
+    const afterDelta = (await (await fetch(`${base}/api/summary?cycle=7d`, { headers: { Cookie: cookie } })).json()) as {
+      totals: { totalTokens: number; estimatedCostUsd: number; conversationCount: number };
+      conversations: Array<{ conversationId: string; title: string; workspaceName: string }>;
+    };
+    expect(afterDelta.totals.totalTokens).toBe(4000);
+    expect(afterDelta.totals.estimatedCostUsd).toBeCloseTo(0.7, 6);
+    expect(afterDelta.totals.conversationCount).toBe(3);
+    expect(afterDelta.conversations.find((c) => c.conversationId === anonConv.conversationId)).toMatchObject({
+      title: "公司 Mac 会话 (abcdef)",
+      workspaceName: "公司 Mac",
+    });
   });
 
   it("builds a valid XML-escaped Show Web Page iOS Shortcut plist and rejects non-HTTP(S) URLs", async () => {

@@ -64,17 +64,19 @@ export function resolvePeersDir(stateRootDir?: string): string {
   return path.join(root, "peers");
 }
 
-/** 剥离会话中的提示词正文与本机绝对路径，保留统计数字与（可选）标题/项目名 */
+/** 剥离会话中的提示词正文与本机绝对路径；默认开启完全匿名（稳定短 ID 命名，零标题/项目名/工具名出网，且不破坏增量指纹） */
 export function sanitizeConversationForPeer(
   conv: ConversationDetail,
   opts: { peerLabel: string; anonymize?: boolean; index?: number }
 ): ConversationDetail {
-  const anon = Boolean(opts.anonymize);
+  const anon = opts.anonymize !== false;
   const tag = opts.peerLabel || "副机";
+  const shortId = String(conv.conversationId || "").slice(0, 6) || String((opts.index ?? 0) + 1);
   return {
     ...conv,
-    title: anon ? `${tag} 会话 #${(opts.index ?? 0) + 1}` : conv.title,
+    title: anon ? `${tag} ${conv.parentConversationId ? "子代理" : "会话"} (${shortId})` : conv.title,
     runTitle: anon ? undefined : conv.runTitle,
+    agentName: anon ? "" : conv.agentName,
     firstPromptPreview: "",
     workspaceUri: "",
     workspacePath: "",
