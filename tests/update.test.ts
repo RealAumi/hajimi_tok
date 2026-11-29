@@ -150,6 +150,7 @@ function runScript(
         HAJIMI_ROOT: sb.workDir,
         HAJIMI_LAUNCH_AGENTS_DIR: sb.launchAgentsDir,
         HAJIMI_SERVICE_LABEL: "com.hamiji.sta.test",
+        MITOK_SKIP_POST_UPDATE: "1",
         ...extraEnv,
       }),
       stdio: ["ignore", "pipe", "pipe"],
@@ -234,6 +235,38 @@ describe("lean scripts/update.mjs & scripts/service.mjs", () => {
     expect(calls.some((c) => c.cmd === "npm" && c.args[0] === "ci")).toBe(false);
     expect(calls.some((c) => c.cmd === "npm" && c.args[0] === "run" && c.args[1] === "build")).toBe(true);
     expect(calls.some((c) => c.cmd === "service.mjs")).toBe(false);
+  }, 20_000);
+
+  it("invokes optional MITOK_POST_UPDATE_HOOK asynchronously when new commits are pulled", async () => {
+    const sb = createSandbox();
+    const hookMarker = path.join(sb.baseDir, "post-update.txt");
+    const hookScript = path.join(sb.baseDir, "post-update.sh");
+    writeExecutable(hookScript, `#!/bin/sh\nprintf '%s|%s' "$1" "$MITOK_UPDATE_REASON" > ${JSON.stringify(hookMarker)}\n`);
+
+    // 无新提交时不触发钩子
+    const noopRes = await runScript(UPDATE_SCRIPT, sb, ["--silent", "--no-restart", "--json"], {
+      MITOK_SKIP_POST_UPDATE: "0",
+      MITOK_POST_UPDATE_HOOK: hookScript,
+    });
+    expect(noopRes.status).toBe(0);
+    expect(fs.existsSync(hookMarker)).toBe(false);
+
+    // 远端推送新提交后触发异步钩子
+    fs.writeFileSync(path.join(sb.seedDir, "app.txt"), "v4\n", "utf8");
+    gitIn(sb.seedDir, ["add", "."]);
+    gitIn(sb.seedDir, ["commit", "-m", "v4"]);
+    gitIn(sb.seedDir, ["push", "origin", "master"]);
+
+    const updRes = await runScript(UPDATE_SCRIPT, sb, ["--silent", "--no-restart", "--json"], {
+      MITOK_SKIP_POST_UPDATE: "0",
+      MITOK_POST_UPDATE_HOOK: hookScript,
+    });
+    expect(updRes.status).toBe(0);
+    expect(JSON.parse(updRes.stdout.trim())).toMatchObject({ ok: true, updated: true, postUpdateTriggered: true });
+    for (let i = 0; i < 30 && !fs.existsSync(hookMarker); i += 1) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    expect(fs.readFileSync(hookMarker, "utf8")).toBe(`${sb.workDir}|git-pull`);
   }, 20_000);
 
   it.skipIf(process.platform !== "darwin")(

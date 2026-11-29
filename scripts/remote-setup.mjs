@@ -18,6 +18,7 @@ const TEMPLATE_DIR = path.join(REPO_ROOT, "deploy", "remote-board");
 const CONFIG_DIR = path.join(os.homedir(), ".config", "mitok");
 const DEPLOY_ENV_PATH = path.join(CONFIG_DIR, "remote-deploy.env");
 const PUSHER_ENV_PATH = path.join(CONFIG_DIR, "remote-pusher.env");
+const POST_UPDATE_HOOK_PATH = path.join(CONFIG_DIR, "post-update.sh");
 const BUNDLE_ROOT = path.join(os.homedir(), ".mitok-remote-bundle");
 const LAUNCHD_LABEL = process.env.MITOK_PUSHER_LABEL || "com.mitok.remote-pusher";
 const PLIST_PATH = path.join(os.homedir(), "Library", "LaunchAgents", `${LAUNCHD_LABEL}.plist`);
@@ -232,6 +233,70 @@ function uninstallPusherService() {
   }
 }
 
+/** 安装仓库外后置自动发版钩子（仅当 dist 指纹变化时才自动触发远程看板重部署，平时零消耗）。 */
+function installAutoDeployHook(cfg) {
+  const mode = cfg.REMOTE_MODE === "vps" ? "vps" : "gcp";
+  const subcmd = mode === "vps" ? "pack-vps" : "deploy-gcp";
+  const pathDirs = [
+    path.dirname(process.execPath),
+    hasBin("gcloud") ? path.dirname(execFileSync("which", ["gcloud"], { encoding: "utf8" }).trim()) : "",
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    "/usr/bin",
+    "/bin",
+  ].filter(Boolean);
+  const uniquePath = [...new Set(pathDirs)].join(":");
+  const logDir = path.join(CONFIG_DIR, "logs");
+  const stampFile = path.join(CONFIG_DIR, "last-remote-dist.sha1");
+  fs.mkdirSync(logDir, { recursive: true, mode: 0o700 });
+
+  const script = `#!/bin/sh
+set -eu
+export PATH="${uniquePath}:\${PATH:-}"
+REPO_ROOT="${REPO_ROOT}"
+[ "\${1:-$REPO_ROOT}" = "$REPO_ROOT" ] || exit 0
+DIST_DIR="$REPO_ROOT/dist"
+[ -d "$DIST_DIR" ] || exit 0
+
+STAMP_FILE="${stampFile}"
+LOG_FILE="${path.join(logDir, "post-update.log")}"
+LOCK_DIR="\${TMPDIR:-/tmp}/mitok-remote-autodeploy.lock"
+
+CURRENT_SHA="$(find "$DIST_DIR" -type f | LC_ALL=C sort | xargs shasum | shasum | awk '{print $1}')"
+PREV_SHA=""
+[ -f "$STAMP_FILE" ] && PREV_SHA="$(cat "$STAMP_FILE" 2>/dev/null || true)"
+[ "$CURRENT_SHA" = "$PREV_SHA" ] && exit 0
+
+if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+  exit 0
+fi
+trap 'rmdir "$LOCK_DIR" 2>/dev/null || true' EXIT
+
+{
+  echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] dist changed ($PREV_SHA -> $CURRENT_SHA, reason=\${MITOK_UPDATE_REASON:-manual}), running ${subcmd}"
+  cd "$REPO_ROOT"
+  "${process.execPath}" "$REPO_ROOT/scripts/remote-setup.mjs" "${subcmd}"
+  printf '%s\n' "$CURRENT_SHA" > "$STAMP_FILE"
+  echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] remote auto-deploy succeeded"
+} >> "$LOG_FILE" 2>&1
+`;
+
+  fs.mkdirSync(CONFIG_DIR, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(POST_UPDATE_HOOK_PATH, script, { mode: 0o700 });
+  fs.chmodSync(POST_UPDATE_HOOK_PATH, 0o700);
+  console.log(`\n已安装远程看板自动同步发版钩子（chmod 700）：${POST_UPDATE_HOOK_PATH}`);
+  console.log(`后续本机自动更新且前端 dist 变动时将自动执行 ${subcmd}，日志位于：${path.join(logDir, "post-update.log")}`);
+}
+
+function uninstallAutoDeployHook() {
+  if (fs.existsSync(POST_UPDATE_HOOK_PATH)) {
+    fs.unlinkSync(POST_UPDATE_HOOK_PATH);
+    console.log(`已移除远程自动发版钩子：${POST_UPDATE_HOOK_PATH}`);
+  } else {
+    console.log("当前未安装远程自动发版钩子。");
+  }
+}
+
 async function interactiveSetup() {
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
   const prev = loadEnv(DEPLOY_ENV_PATH);
@@ -315,6 +380,10 @@ async function interactiveSetup() {
         runInherited(process.execPath, [path.join(REPO_ROOT, "scripts", "remote-push.mjs"), "--once"]);
         installPusherService();
       }
+      const autoDeploy = (await ask("是否开启「本机自动更新后自动同步发版远程看板」？(y/N)", "y")).toLowerCase();
+      if (autoDeploy === "y" || autoDeploy === "yes") {
+        installAutoDeployHook(loadEnv(DEPLOY_ENV_PATH));
+      }
     }
   } finally {
     rl.close();
@@ -335,8 +404,12 @@ try {
     uninstallPusherService();
   } else if (subcmd === "push-once") {
     runInherited(process.execPath, [path.join(REPO_ROOT, "scripts", "remote-push.mjs"), "--once"]);
+  } else if (subcmd === "autodeploy-install") {
+    installAutoDeployHook(loadEnv(DEPLOY_ENV_PATH));
+  } else if (subcmd === "autodeploy-uninstall") {
+    uninstallAutoDeployHook();
   } else {
-    console.log("用法: node scripts/remote-setup.mjs [setup | deploy-gcp | pack-vps | push-once | push-install | push-uninstall]");
+    console.log("用法: node scripts/remote-setup.mjs [setup | deploy-gcp | pack-vps | push-once | push-install | push-uninstall | autodeploy-install | autodeploy-uninstall]");
     process.exitCode = 1;
   }
 } catch (err) {

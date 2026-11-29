@@ -182,6 +182,30 @@ function ensureCompactReminderHookOnBoot(): void {
   execFile(process.execPath, [hookScript, "--auto-install"], { timeout: 5000 }, () => undefined);
 }
 
+/** 生产常驻启动后 10 秒检查可选仓库外后置同步钩子（仅当 dist 指纹变化时才会由钩子自行触发远程部署）。 */
+function scheduleBootPostUpdateHook(): () => void {
+  if (!IS_CANONICAL_PROD_INSTANCE || process.env.MITOK_SKIP_POST_UPDATE === "1") {
+    return () => undefined;
+  }
+  const hookPath = (process.env.MITOK_POST_UPDATE_HOOK || path.join(os.homedir(), ".config", "mitok", "post-update.sh")).trim();
+  if (!hookPath || !fs.existsSync(hookPath)) return () => undefined;
+  const timer = setTimeout(() => {
+    try {
+      const child = spawn("/bin/sh", [hookPath, REPO_ROOT], {
+        cwd: REPO_ROOT,
+        detached: true,
+        stdio: "ignore",
+        env: { ...process.env, MITOK_REPO_ROOT: REPO_ROOT, MITOK_UPDATE_REASON: "boot" },
+      });
+      child.unref();
+    } catch {
+      /* 忽略可选钩子启动异常 */
+    }
+  }, 10_000);
+  timer.unref();
+  return () => clearTimeout(timer);
+}
+
 function listenOptionalMirror(factory: () => Server, port: number, host: string): Server {
   const mirror = factory();
   mirror.on("error", () => { /* 无 IPv6 或被占用时静默忽略 */ });
@@ -213,10 +237,12 @@ function bootstrapServer(): void {
   ensureCompactReminderHookOnBoot();
   const stopQuotaSync = startAgyQuotaSyncLoop();
   const stopAutoUpdate = startSilentAutoUpdateLoop();
+  const stopBootHook = scheduleBootPostUpdateHook();
   for (const sig of ["SIGINT", "SIGTERM"] as const) {
     process.on(sig, () => {
       stopQuotaSync();
       stopAutoUpdate();
+      stopBootHook();
       for (const s of servers) { try { s.close(); } catch { /* ignore */ } }
       process.exit(0);
     });

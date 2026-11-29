@@ -111,10 +111,14 @@ npm run remote:pack:vps
 推送脚本 `scripts/remote-push.mjs` 每 60 秒轮询本机 `http://127.0.0.1:4318`，无变化时发送 0 字节，有变化时仅上传 gzip 增量补丁（服务端重启或版本不匹配返回 `409` 时自动触发一次全量自愈）：
 
 ```bash
-npm run remote:push:once       # 手动单次全量推送并验证连通性
-npm run remote:push:install    # macOS 安装 launchd 常驻推送（Linux 打印 systemd/cron 命令）
-npm run remote:push:uninstall  # 停止并卸载推送守护进程
+npm run remote:push:once           # 手动单次全量推送并验证连通性
+npm run remote:push:install        # macOS 安装 launchd 常驻推送（Linux 打印 systemd/cron 命令）
+npm run remote:push:uninstall      # 停止并卸载推送守护进程
+npm run remote:autodeploy:install  # 可选：本机自动更新且 dist 变动时自动同步发版远程看板
+npm run remote:autodeploy:uninstall
 ```
+
+开启 `remote:autodeploy:install` 后，会在仓库外生成 `~/.config/mitok/post-update.sh`（`chmod 700`）：每当本机自动更新拉取新提交或重启常驻时，先比对 `dist/` 文件指纹——**无变化则立即退出零消耗，有变化才在后台静默重新部署远程看板**，手机端随后自动刷新到新界面。
 
 ---
 

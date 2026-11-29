@@ -29,7 +29,9 @@
     "remote:pack:vps": "node scripts/remote-setup.mjs pack-vps",
     "remote:push:once": "node scripts/remote-setup.mjs push-once",
     "remote:push:install": "node scripts/remote-setup.mjs push-install",
-    "remote:push:uninstall": "node scripts/remote-setup.mjs push-uninstall"
+    "remote:push:uninstall": "node scripts/remote-setup.mjs push-uninstall",
+    "remote:autodeploy:install": "node scripts/remote-setup.mjs autodeploy-install",
+    "remote:autodeploy:uninstall": "node scripts/remote-setup.mjs autodeploy-uninstall"
   },
   "dependencies": {
     "class-variance-authority": "^0.7.1",

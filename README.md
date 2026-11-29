@@ -39,7 +39,8 @@ npm run hook:compact:install           # 手动安装 400K 压缩提醒 Hook（�
 npm run remote:setup        # 交互引导：选择 GCP Cloud Run 或自有 VPS，自动生成密钥并部署
 npm run remote:deploy:gcp   # 后续一键更新前端并重新部署个人 Cloud Run
 npm run remote:pack:vps     # 后续一键刷新 VPS 部署包（配置 SSH 后自动同步重启）
-npm run remote:push:install # 安装本机增量定时推送（卸载用 remote:push:uninstall）
+npm run remote:push:install       # 安装本机增量定时推送（卸载用 remote:push:uninstall）
+npm run remote:autodeploy:install # 开启本机更新后自动同步发版远程看板（仅 dist 变化时触发）
 ```
 
 详细架构、权限配置与安全说明见 [docs/cloud-board.md](docs/cloud-board.md)。所有访问口令、Token 与域名均仅保存在仓库外 `~/.config/mitok/`（`chmod 600`），绝不进入 Git。

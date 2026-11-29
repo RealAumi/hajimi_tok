@@ -4,7 +4,7 @@
  * Pos: 手动与后台常驻共用自更新脚本（scripts/update.mjs）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -17,7 +17,31 @@ const LAUNCH_AGENTS_DIR = path.resolve(
 );
 const PLIST_PATH = path.join(LAUNCH_AGENTS_DIR, `${LABEL}.plist`);
 const SERVICE_SCRIPT = path.join(ROOT, "scripts", "service.mjs");
+const DEFAULT_POST_UPDATE_HOOK = path.join(os.homedir(), ".config", "mitok", "post-update.sh");
 const LOCK_STALE_MS = 15 * 60_000;
+
+/** 触发可选仓库外后置钩子（如远程 Cloud Run / VPS 自动同步发版），完全异步非阻塞。 */
+function triggerPostUpdateHook(rootDir, reason) {
+  if (process.env.MITOK_SKIP_POST_UPDATE === "1") return false;
+  const hookPath = (process.env.MITOK_POST_UPDATE_HOOK || DEFAULT_POST_UPDATE_HOOK).trim();
+  if (!hookPath || !fs.existsSync(hookPath)) return false;
+  try {
+    const child = spawn("/bin/sh", [hookPath, rootDir], {
+      cwd: rootDir,
+      detached: true,
+      stdio: "ignore",
+      env: {
+        ...process.env,
+        MITOK_REPO_ROOT: rootDir,
+        MITOK_UPDATE_REASON: reason,
+      },
+    });
+    child.unref();
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function run(cmd, args, opts = {}) {
   return execFileSync(cmd, args, {
@@ -140,12 +164,14 @@ export function main(argv = process.argv.slice(2)) {
     if (!noRestart && owned) {
       run(process.execPath, [SERVICE_SCRIPT, "restart"], { capture: quietRun, timeout: 30_000 });
     }
+    const postUpdateTriggered = triggerPostUpdateHook(ROOT, "git-pull");
     return emit({
       ok: true,
       updated: true,
       before: beforeHead.slice(0, 7),
       after: afterHead.slice(0, 7),
       needsRestart: owned,
+      postUpdateTriggered,
       message: `已更新 ${beforeHead.slice(0, 7)} -> ${afterHead.slice(0, 7)}`,
     }, 0);
   } catch (err) {
