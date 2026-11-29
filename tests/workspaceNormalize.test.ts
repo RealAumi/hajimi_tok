@@ -1,7 +1,7 @@
 /**
- * Input: vitest 断言原语、node:fs、node:os、node:path、node:sqlite，以及 ../server/{scanner,aggregator,multiSource} 与 ../src/lib/format。
- * Output: 校验 worktree/Swarm 项目归并、未绑定与临时目录合并为「临时对话」、空壳/老 .pb 会话过滤、跨源去重及前端单价重算工作区一致性。
- * Pos: 工作区名称归一化、空壳会话治理与跨源去重专项单测（tests/workspaceNormalize.test.ts）。
+ * Input: vitest 断言原语、node:fs、node:os、node:path、node:sqlite，以及 ../server/{scanner,aggregator,multiSource,t3Threads} 与 ../src/lib/format。
+ * Output: 校验 worktree/Swarm 项目归并、未绑定与临时目录合并为「临时对话」、空壳/老 .pb 会话过滤、跨源去重、T3 线程归档状态同步与子代理继承及前端单价重算一致性。
+ * Pos: 工作区名称归一化、空壳会话治理、T3 线程关联与跨源去重专项单测（tests/workspaceNormalize.test.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import fs from "node:fs";
@@ -498,5 +498,76 @@ describe("scanner workspace normalization, empty-shell filtering, and cross-sour
     const sc3 = createTelemetryScanner(dataDir, rateB, null, undefined, cachePath);
     const snap3 = sc3.scan(false);
     expect(snap3.conversations[0].estimatedCostUsd).toBeCloseTo(30 + (100 / 1_000_000) * 60, 6);
+  });
+
+  it("syncs T3 thread archived_at/deleted_at to root and subagents, and restores cleanly on unarchive", () => {
+    const dataDir = makeTempDir("hajimi-t3-archived-data-");
+    const t3Dir = makeTempDir("hajimi-t3-archived-t3-");
+    const archivedRootId = "aaaa1111-1111-4111-8111-111111111111";
+    const subagentId = "aaaa2222-2222-4222-8222-222222222222";
+    const deletedRootId = "bbbb3333-3333-4333-8333-333333333333";
+    const activeRootId = "cccc4444-4444-4444-8444-444444444444";
+
+    writeJsonlStep(dataDir, archivedRootId, "2026-11-28T01:00:00Z", 1000);
+    writeJsonlStep(dataDir, subagentId, "2026-11-28T01:05:00Z", 500);
+    writeJsonlStep(dataDir, deletedRootId, "2026-11-28T01:10:00Z", 800);
+    writeJsonlStep(dataDir, activeRootId, "2026-11-28T01:15:00Z", 600);
+
+    // 写入 summary 库以建立子代理父子关系
+    const sumDb = new DatabaseSync(path.join(dataDir, "conversation_summaries.db"));
+    createSummaryTable(sumDb);
+    const insSummary = sumDb.prepare(
+      "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    );
+    insSummary.run(archivedRootId, "root-raw", 2, "2026-11-28T01:00:00Z", "[]", "idle", "", "", 0);
+    insSummary.run(subagentId, "sub-raw", 1, "2026-11-28T01:05:00Z", "[]", "idle", "verifier", archivedRootId, 1);
+    insSummary.run(deletedRootId, "del-raw", 1, "2026-11-28T01:10:00Z", "[]", "idle", "", "", 0);
+    insSummary.run(activeRootId, "act-raw", 1, "2026-11-28T01:15:00Z", "[]", "idle", "", "", 0);
+    sumDb.close();
+
+    // 写入 T3 statev2.sqlite（含 archived_at / deleted_at）
+    const t3DbPath = path.join(t3Dir, "statev2.sqlite");
+    const t3Db = new DatabaseSync(t3DbPath);
+    t3Db.exec(`
+      CREATE TABLE orchestration_v2_projection_threads (
+        thread_id TEXT PRIMARY KEY,
+        title TEXT,
+        archived_at TEXT,
+        deleted_at TEXT
+      );
+      CREATE TABLE orchestration_v2_projection_provider_threads (
+        provider_thread_id TEXT PRIMARY KEY,
+        thread_id TEXT,
+        payload_json TEXT
+      );
+    `);
+    const insThread = t3Db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, ?)");
+    const insPt = t3Db.prepare("INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?)");
+    insThread.run("thread-archived", "捷淞系统｜Swarm 归档线程", "2026-11-28T02:00:00.000Z", null);
+    insThread.run("thread-deleted", "已删除线程", null, "2026-11-28T02:10:00.000Z");
+    insThread.run("thread-active", "活跃线程", null, null);
+    insPt.run(`pt:${archivedRootId}`, "thread-archived", JSON.stringify({ nativeThreadRef: { nativeId: archivedRootId } }));
+    insPt.run(`pt:${deletedRootId}`, "thread-deleted", JSON.stringify({ nativeThreadRef: { nativeId: deletedRootId } }));
+    insPt.run(`pt:${activeRootId}`, "thread-active", JSON.stringify({ nativeThreadRef: { nativeId: activeRootId } }));
+
+    try {
+      const scanner = createTelemetryScanner(dataDir, undefined, t3Dir);
+      const snap1 = scanner.scan(true);
+      const byId1 = new Map(snap1.conversations.map((c) => [c.conversationId, c]));
+      expect(byId1.get(archivedRootId)?.archived).toBe(true);
+      expect(byId1.get(subagentId)?.archived).toBe(true);
+      expect(byId1.get(deletedRootId)?.archived).toBe(true);
+      expect(byId1.get(activeRootId)?.archived).toBe(false);
+
+      // 验证在 T3 中取消归档后，复用同一 scanner 缓存时父与子代理均恢复为未归档
+      t3Db.prepare("UPDATE orchestration_v2_projection_threads SET archived_at = NULL WHERE thread_id = ?").run("thread-archived");
+      const snap2 = scanner.scan(true);
+      const byId2 = new Map(snap2.conversations.map((c) => [c.conversationId, c]));
+      expect(byId2.get(archivedRootId)?.archived).toBe(false);
+      expect(byId2.get(subagentId)?.archived).toBe(false);
+      expect(byId2.get(deletedRootId)?.archived).toBe(true);
+    } finally {
+      t3Db.close();
+    }
   });
 });

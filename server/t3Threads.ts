@@ -1,7 +1,7 @@
 /**
  * Input: node:crypto、node:fs、node:os、node:path、node:sqlite 与可选 ./scanner 只读快照兜底打开器。
- * Output: 导出 T3ThreadLink、T3ThreadIndex、resolveDefaultT3UserdataDir 与 createT3ThreadIndex，提供零拷贝优先、带指纹与短窗缓存的 T3 线程与标题索引。
- * Pos: 服务端 T3 Code 线程归并辅助层，将同一 T3 线程（如定时任务 fresh_session 多次轮转）产生的多个底层会话关联到同一组并还原正式中文标题。
+ * Output: 导出 T3ThreadLink、T3ThreadIndex、resolveDefaultT3UserdataDir 与 createT3ThreadIndex，提供零拷贝优先、带指纹与短窗缓存的 T3 线程、标题与归档状态索引。
+ * Pos: 服务端 T3 Code 线程归并辅助层，将同一 T3 线程（如定时任务 fresh_session 多次轮转）产生的多个底层会话关联到同一组，还原正式中文标题并同步 T3 侧归档/删除状态。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import crypto from "node:crypto";
@@ -13,6 +13,7 @@ import { DatabaseSync } from "node:sqlite";
 export interface T3ThreadLink {
   t3ThreadId: string; // 脱敏短哈希后的 T3 线程分组键（避免暴露本地项目 ID）
   t3ThreadTitle: string; // T3 侧正式线程标题（若有效）
+  t3Archived: boolean; // T3 侧是否已归档或删除（archived_at / deleted_at 非空）
 }
 
 type SqliteOpener = (dbPath: string) => {
@@ -145,9 +146,23 @@ export function createT3ThreadIndex(openSqlite: SqliteOpener, t3UserdataDir?: st
           /* 旧版库无 scheduled_tasks 表时忽略 */
         }
 
+        const threadCols = new Set<string>();
+        try {
+          const colRows = opened.db
+            .prepare("PRAGMA table_info(orchestration_v2_projection_threads)")
+            .all() as Array<{ name?: string | null }>;
+          for (const c of colRows) {
+            if (typeof c.name === "string" && c.name) threadCols.add(c.name.toLowerCase());
+          }
+        } catch {
+          /* 忽略旧版库或受限连接上的列探测失败 */
+        }
+        const archivedExpr = threadCols.has("archived_at") ? "t.archived_at" : "NULL AS archived_at";
+        const deletedExpr = threadCols.has("deleted_at") ? "t.deleted_at" : "NULL AS deleted_at";
+
         const rows = opened.db
           .prepare(`
-            SELECT pt.provider_thread_id, pt.thread_id, pt.payload_json, t.title
+            SELECT pt.provider_thread_id, pt.thread_id, pt.payload_json, t.title, ${archivedExpr}, ${deletedExpr}
             FROM orchestration_v2_projection_provider_threads pt
             LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = pt.thread_id
           `)
@@ -156,6 +171,8 @@ export function createT3ThreadIndex(openSqlite: SqliteOpener, t3UserdataDir?: st
           thread_id: string | null;
           payload_json: string | null;
           title: string | null;
+          archived_at: string | null;
+          deleted_at: string | null;
         }>;
 
         const nextMap = new Map<string, T3ThreadLink>();
@@ -179,12 +196,23 @@ export function createT3ThreadIndex(openSqlite: SqliteOpener, t3UserdataDir?: st
           if (!nativeId) continue;
 
           const t3ThreadTitle = sanitizeTitle(r.title) || schedTitleByThread.get(r.thread_id) || "";
+          const t3Archived = Boolean(
+            (typeof r.archived_at === "string" && r.archived_at.trim()) ||
+            (typeof r.deleted_at === "string" && r.deleted_at.trim())
+          );
           const key = nativeId.toLowerCase();
           const prev = nextMap.get(key);
-          if (!prev || (!prev.t3ThreadTitle && t3ThreadTitle)) {
+          if (!prev) {
             nextMap.set(key, {
               t3ThreadId: toOpaqueThreadKey(r.thread_id),
               t3ThreadTitle,
+              t3Archived,
+            });
+          } else {
+            nextMap.set(key, {
+              t3ThreadId: prev.t3ThreadId,
+              t3ThreadTitle: prev.t3ThreadTitle || t3ThreadTitle,
+              t3Archived: prev.t3Archived || t3Archived,
             });
           }
         }

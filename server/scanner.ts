@@ -1,7 +1,7 @@
 /**
- * Input: node:sqlite、node:fs、node:path、node:os，以及 ./protobuf、./pricing、./workspaceNormalize 与 src/types/telemetry.ts。
+ * Input: node:sqlite、node:fs、node:path、node:os，以及 ./protobuf、./pricing、./t3Threads、./scanCache、./workspaceNormalize 与 src/types/telemetry.ts。
  * Output: 导出 resolveDefaultDataDir、openSqliteSafe、parseWorkspaceUris、TEMP_CHAT_WORKSPACE、parsePbtxtAnnotation 与 createTelemetryScanner。
- * Pos: 服务端数据采集核心层，零侵入只读融合 SQLite gen_metadata、transcript.jsonl、conversation_summaries 与 pbtxt，并委托工作区归一化与空壳会话过滤。
+ * Pos: 服务端数据采集核心层，零侵入只读融合 SQLite gen_metadata、transcript.jsonl、conversation_summaries、pbtxt 与 T3 线程归档/标题索引，并委托工作区归一化与空壳会话过滤。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 
@@ -581,7 +581,7 @@ export function createTelemetryScanner(
         const dbPath = path.join(convDir, `${id}.db`), jsonlPath = path.join(brainDir, id, ".system_generated", "logs", "transcript.jsonl");
         const pbtxtPath = path.join(dataDir, "annotations", `${id}.pbtxt`), sRow = summaryMap.get(id);
         const t3Link = t3ThreadMap.get(id.toLowerCase());
-        const t3Sig = t3Link ? `${t3Link.t3ThreadId}|${t3Link.t3ThreadTitle}` : "";
+        const t3Sig = t3Link ? `${t3Link.t3ThreadId}|${t3Link.t3ThreadTitle}|${t3Link.t3Archived ? 1 : 0}` : "";
         const fp = `${getFileSig(dbPath)}#${getFileSig(`${dbPath}-wal`)}#${getFileSig(jsonlPath)}#${getFileSig(pbtxtPath)}#${t3Sig}#${sRow ? `${sRow.title ?? ""}|${sRow.step_count ?? 0}|${sRow.last_modified_time ?? ""}|${sRow.workspace_uris ?? ""}|${sRow.status ?? ""}|${sRow.parent_conversation_id ?? ""}` : ""}`;
         const hit = cache.get(id);
         if (!forceRefresh && hit && hit.fingerprint === fp) { trackMode(hit.readMode); conversations.push(hit.detail); continue; }
@@ -643,7 +643,7 @@ export function createTelemetryScanner(
           conversationId: id, title: resolvedTitle,
           firstPromptPreview: jsonl.firstPromptPreview, workspaceUri: ws.workspaceUri, workspaceName: ws.workspaceName, workspacePath: ws.workspacePath,
           parentConversationId: sRow?.parent_conversation_id ?? "", nestingDepth: Number(sRow?.nesting_depth ?? 0),
-          agentName: sRow?.agent_name ?? "", archived: pbtxt.archived, status: sRow?.status || "unknown",
+          agentName: sRow?.agent_name ?? "", archived: pbtxt.archived || Boolean(t3Link?.t3Archived), status: sRow?.status || "unknown",
           createdAt: jsonl.earliestAt || steps[0]?.timestamp || lastModifiedAt, lastModifiedAt, models,
           primaryModel: models[0] || jsonl.activeModelFromSettings || "Unknown Model", callCount: steps.length,
           stepCount: Math.max(Number(sRow?.step_count ?? 0), jsonl.maxStepIndex + 1, steps.length),
@@ -700,13 +700,30 @@ export function createTelemetryScanner(
       }
       for (const c of activeConversations) c.subagentCount = childCounts.get(c.conversationId) ?? 0;
 
+      // 4.2. 子代理沿父链动态继承祖先归档状态（不回写缓存内原对象，确保取消归档时可即时恢复）
+      const hasArchivedAncestor = (conv: ConversationDetail): boolean => {
+        let curParentId = conv.parentConversationId;
+        const seen = new Set<string>([conv.conversationId]);
+        while (curParentId && !seen.has(curParentId)) {
+          seen.add(curParentId);
+          const ancestor = activeById.get(curParentId) ?? byId.get(curParentId);
+          if (!ancestor) break;
+          if (ancestor.archived) return true;
+          curParentId = ancestor.parentConversationId;
+        }
+        return false;
+      };
+      const resolvedConversations = activeConversations.map((c) =>
+        !c.archived && c.parentConversationId && hasArchivedAncestor(c) ? { ...c, archived: true } : c
+      );
+
       if (changed) scanVersion++;
       if (diskCache && !hadAnyReadError && (parsedCount > 0 || evicted)) {
         diskCache.scheduleSave(cache, !hadDiskSeed || parsedCount >= 5);
       }
       lastScanAt = hadAnyReadError ? 0 : Date.now();
       lastSnapshot = {
-        conversations: activeConversations,
+        conversations: resolvedConversations,
         health: {
           dataDir, exists: true, summaryDbAvailable, conversationDbCount, transcriptCount,
           sqliteReadMode, scanDurationMs: Math.round(performance.now() - t0), scannedAt: new Date().toISOString(), warnings,
