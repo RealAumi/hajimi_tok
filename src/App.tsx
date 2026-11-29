@@ -1,5 +1,5 @@
 /**
- * Input: React 状态/副作用/记忆化钩子、@/types/telemetry 类型、@/components 业务组件、@/components/ui 基础组件与 lucide-react 图标。
+ * Input: React 状态/副作用/记忆化钩子、@/types/telemetry 类型、@/lib/resilientFetch 抗瞬断请求原语、@/components 业务组件、@/components/ui 基础组件与 lucide-react 图标。
  * Output: 导出 App 紧凑高密度版统计主界面与 buildModelShortcuts 动态模型家族快捷项生成器。
  * Pos: 前端单页根组件，自动识别本机已用模型生成顶栏快捷切换并展示单行四卡与主会话折叠表。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
@@ -19,6 +19,7 @@ import {
   writeStoredJson,
 } from "@/lib/format";
 import { resolveModelPool, stripModelReasoningSuffix } from "@/lib/models";
+import { bindPageResumeLifecycle, fetchWithRetry, isSilentFetchAbort } from "@/lib/resilientFetch";
 import { useThemeState } from "@/lib/theme";
 import { BrandLogo } from "@/components/BrandLogo";
 import { CacheHitRateCard } from "@/components/CacheHitRateCard";
@@ -272,10 +273,14 @@ export function App() {
         if (forceRefresh) params.set("refresh", "1");
 
         const savedEtag = cached ? etagCacheRef.current.get(cacheKey) : undefined;
-        const res = await fetch(`/api/summary?${params.toString()}`, {
-          signal: controller.signal,
-          ...(savedEtag ? { headers: { "If-None-Match": savedEtag } } : {}),
-        });
+        const res = await fetchWithRetry(
+          `/api/summary?${params.toString()}`,
+          {
+            signal: controller.signal,
+            ...(savedEtag ? { headers: { "If-None-Match": savedEtag } } : {}),
+          },
+          { retryDelaysMs: forceRefresh ? [300, 900] : [350, 1000, 2000] }
+        );
         const nextBuildId = res.headers.get("X-Hamiji-Build") || "";
         if (nextBuildId) {
           if (buildIdRef.current && buildIdRef.current !== nextBuildId) {
@@ -287,6 +292,10 @@ export function App() {
           } else {
             buildIdRef.current = nextBuildId;
           }
+        }
+        if (res.status === 401) {
+          window.location.reload();
+          return;
         }
         if (res.status === 304) {
           if (reqSeq === requestSeqRef.current) setError(null);
@@ -323,7 +332,7 @@ export function App() {
         });
         setError(null);
       } catch (err) {
-        if (err instanceof DOMException && err.name === "AbortError") return;
+        if (isSilentFetchAbort(err, controller.signal)) return;
         if (reqSeq !== requestSeqRef.current) return;
         setError(err instanceof Error ? err.message : "无法连接本地统计服务");
       } finally {
@@ -335,7 +344,7 @@ export function App() {
     [selectedSource, cycle, selectedWorkspace, selectedModel, nodeLimitParam]
   );
 
-  // 1.2. 筛选变化即拉取；仅在前台可见且位于主看板时 10 秒轮询
+  // 1.2. 筛选变化即拉取；仅在前台可见且位于主看板时 10 秒轮询，并在 Safari 唤醒/恢复联网时防抖重连
   useEffect(() => {
     if (isCalendarRoute) return;
     void fetchSummary(false);
@@ -346,8 +355,8 @@ export function App() {
     if (isCalendarRoute) return;
     const poll = () => { if (document.visibilityState === "visible") void fetchSummary(false); };
     const timer = window.setInterval(poll, 10_000);
-    document.addEventListener("visibilitychange", poll);
-    return () => { window.clearInterval(timer); document.removeEventListener("visibilitychange", poll); };
+    const unbind = bindPageResumeLifecycle(poll, () => abortRef.current?.abort(), 120);
+    return () => { window.clearInterval(timer); unbind(); };
   }, [fetchSummary, isCalendarRoute]);
 
   // 1.2.1. 首屏加载完成后空闲静默预热其余核心配额池缓存，实现 1/2/3 快捷键 0ms 瞬切

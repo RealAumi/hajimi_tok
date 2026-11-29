@@ -11,3 +11,4 @@
 - `blessings.test.ts`｜MiTok Logo 三连击隐藏彩蛋 30 句吉祥话唯一性、无 emoji 校验与洗牌抽签不重复单测
 - `remoteBoard.test.ts`｜通用远程看板服务端（`deploy/remote-board/server.mjs`）静态图标公开访问、口令门禁、全量/增量 gzip 推送与 VPS 磁盘持久化重启恢复集成测试
 - `chartWidth.test.ts`｜图表容器宽度监听（同步测量、`ResizeObserver`、window resize 回退与清理）及 SVG `viewBox` / `max-w-full` 防溢出回归单测
+- `resilientFetch.test.ts`｜Safari/iOS `Load failed` 瞬断退避重试、503 恢复、挂起超时重试及后台/取消假错静默过滤回归单测

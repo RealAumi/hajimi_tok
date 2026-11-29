@@ -11,3 +11,4 @@
 - `modelStyle.ts`｜全局共享的模型紧凑短名解析、联动 `--theme-chart-1..8` 主题色盘的系列配色与同图防撞色去重器
 - `theme.ts`｜经典原版（默认亮色）+ 6 套视觉主题预设（极简黑白 / 东京夜幕 / 暖陶纸感 / 星云紫 / 北欧霜蓝 / 终端绿）、即时 localStorage 持久化、bfcache 回同步与旧预设迁移钩子
 - `themeCss.ts`｜零物理 CSS 约束下的虚拟 Tailwind v4 样式与画布纹理/卡片材质/动态圆角/8 色数据图表色盘令牌生成器
+- `resilientFetch.ts`｜抗 Safari/iOS WebKit 唤醒瞬断（`Load failed`）的退避重试、单次超时与后台中止静默过滤原语

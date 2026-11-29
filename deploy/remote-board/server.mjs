@@ -735,6 +735,10 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+// 高于 Safari/Cloud Run 反代连接池保活上限，减少陈旧 Keep-Alive 竞态断链触发 Load failed
+server.keepAliveTimeout = 65_000;
+server.headersTimeout = 66_000;
+
 server.listen(PORT, HOST, () => {
   const mode = GCS_BUCKET ? `gcs://${GCS_BUCKET}/${GCS_OBJECT}` : `disk:${SNAPSHOT_FILE}`;
   console.log(`[mitok-remote] listening on http://${HOST}:${PORT} (${mode})`);

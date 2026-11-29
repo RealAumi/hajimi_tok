@@ -352,7 +352,7 @@ export function createTelemetryHttpServer(
   })();
 
   // 0.1. 构建无框架原生 HTTP 服务器并统一包裹安全来源边界与异常边界
-  return http.createServer(async (req, res) => {
+  const server = http.createServer(async (req, res) => {
     let trustedOrigin: string | null = null;
     try {
       // 1.0. 严格校验本地回环 Host、Origin 与跨站请求边界，阻止外部网页窃取遥测数据或触发本地写操作
@@ -592,4 +592,8 @@ export function createTelemetryHttpServer(
       }
     }
   });
+  // 高于 Safari/代理默认连接池保活上限，减少复用陈旧 Keep-Alive 套接字触发 Load failed
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
+  return server;
 }
