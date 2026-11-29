@@ -55,6 +55,7 @@ npm run remote:deploy:gcp         # 手动更新前端并重新部署个人 Clou
 npm run remote:pack:vps           # 手动刷新 VPS 部署包（配置 SSH 后自动同步重启）
 npm run remote:push:install       # 安装本机增量定时推送（卸载用 remote:push:uninstall）
 npm run remote:autodeploy:install # 开启本机更新后自动同步发版远程看板（仅 dist 变化时触发）
+npm run remote:shortcut           # macOS 一键生成并签名 iPhone 浮窗快捷指令（~/.config/mitok/，不入 Git）
 ```
 
-详细架构、权限配置与安全说明见 [docs/cloud-board.md](docs/cloud-board.md)。所有访问口令、Token 与域名均仅保存在仓库外 `~/.config/mitok/`（`chmod 600`），绝不进入 Git。
+详细架构、权限配置、**iPhone 快捷指令浮窗秒看指南**（控制中心 / 轻点背面 / 操作按钮原地弹出，不切出当前 App）与安全说明见 [docs/cloud-board.md](docs/cloud-board.md)。所有访问口令、Token、个人域名与生成的 `.shortcut` 均仅保存在仓库外 `~/.config/mitok/`（`chmod 600`），绝不进入 Git。

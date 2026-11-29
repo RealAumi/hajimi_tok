@@ -1,6 +1,6 @@
 /**
- * Input: Node 22 内置 http/fs/path/crypto/zlib 模块、环境变量（VIEW_PASSWORD/PUSH_TOKEN/COOKIE_SECRET 及可选 GCS_BUCKET 或 SNAPSHOT_FILE）与 dist/ 构建产物。
- * Output: 启动带口令门禁、增量快照接收与双模式持久化（GCP GCS 或 VPS 本地磁盘）的 MiTok 只读远程看板 HTTP 服务。
+ * Input: Node 22 内置 http/fs/path/crypto/zlib 模块、环境变量（VIEW_PASSWORD/PUSH_TOKEN/COOKIE_SECRET 及可选 GCS_BUCKET 或 SNAPSHOT_FILE）、sw.js 与 dist/ 构建产物。
+ * Output: 启动带口令门禁、SW 秒开 App Shell、增量快照接收与非阻塞双模式持久化（GCP GCS 或 VPS 本地磁盘）的 MiTok 只读远程看板 HTTP 服务。
  * Pos: 可直接部署至 GCP Cloud Run 或任意自有 VPS/Docker 的通用脱敏远程看板服务端模板（deploy/remote-board/server.mjs）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -36,15 +36,23 @@ if (!VIEW_PASSWORD || !PUSH_TOKEN) {
 const LOGIN_HTML = fs.readFileSync(path.join(__dirname, "login.html"), "utf8");
 const RAW_DIST_HTML = fs.readFileSync(path.join(DIST_DIR, "index.html"), "utf8");
 const BUILD_ID = crypto.createHash("sha1").update(RAW_DIST_HTML).digest("hex").slice(0, 12);
+const SW_PATH = path.join(__dirname, "sw.js");
+const SW_JS = fs.existsSync(SW_PATH) ? fs.readFileSync(SW_PATH, "utf8").replaceAll("__MITOK_BUILD_ID__", BUILD_ID) : "";
 
 const PWA_HEAD_INJECT = `    <meta name="robots" content="noindex, nofollow" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta id="mitok-status-bar" name="apple-mobile-web-app-status-bar-style" content="default" />
     <meta name="apple-mobile-web-app-title" content="MiTok" />
-    <link rel="manifest" href="/manifest.json" />
-  </head>`;
+    <link rel="manifest" href="/manifest.json" />`;
 
-const APP_HTML = RAW_DIST_HTML.replace("</head>", PWA_HEAD_INJECT);
+const SW_BOOT_SCRIPT = `<script>(function(){if("serviceWorker"in navigator){navigator.serviceWorker.register("/sw.js",{updateViaCache:"none"}).catch(function(){});}var f=window.fetch;if(typeof f==="function"){window.fetch=function(){return f.apply(this,arguments).then(function(r){if(r&&r.status===401&&"caches"in window){caches.keys().then(function(ks){ks.forEach(function(k){if(k.indexOf("mitok-shell-")===0)caches.delete(k);});}).catch(function(){});}return r;});};}})();</script>`;
+
+const APP_HTML_HEAD = RAW_DIST_HTML.includes("<title>MiTok</title>")
+  ? RAW_DIST_HTML.replace("<title>MiTok</title>", `<title>MiTok</title>\n${PWA_HEAD_INJECT}`)
+  : RAW_DIST_HTML.replace("</head>", `${PWA_HEAD_INJECT}\n  </head>`);
+const APP_HTML = SW_JS && APP_HTML_HEAD.includes("</body>")
+  ? APP_HTML_HEAD.replace("</body>", `${SW_BOOT_SCRIPT}\n  </body>`)
+  : APP_HTML_HEAD;
 const PUBLIC_ROOT_PNG_RE = /^\/(?:mitok-logo(?:-[a-z0-9_]+)*|favicon(?:-dark)?|apple-touch-icon)\.png$/;
 
 const MANIFEST_JSON = JSON.stringify({
@@ -208,10 +216,7 @@ let snapshotCache = null;
 let snapshotLoadedAt = 0;
 let storageLoadingPromise = null;
 
-async function getSnapshot(forceRefresh = false) {
-  const now = Date.now();
-  const stale = !snapshotCache || forceRefresh || (Boolean(GCS_BUCKET) && now - snapshotLoadedAt > REMOTE_REFRESH_TTL_MS);
-  if (!stale) return snapshotCache;
+function refreshSnapshotInBackground() {
   if (!storageLoadingPromise) {
     storageLoadingPromise = readSnapshotFromStorage()
       .then((loaded) => {
@@ -224,6 +229,14 @@ async function getSnapshot(forceRefresh = false) {
       });
   }
   return storageLoadingPromise;
+}
+
+async function getSnapshot(forceRefresh = false) {
+  if (!snapshotCache || forceRefresh) return refreshSnapshotInBackground();
+  if (GCS_BUCKET && Date.now() - snapshotLoadedAt > REMOTE_REFRESH_TTL_MS) {
+    void refreshSnapshotInBackground();
+  }
+  return snapshotCache;
 }
 
 function applyViewPatch(prevView, patch) {
@@ -500,6 +513,17 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (pathname === "/sw.js" && req.method === "GET" && SW_JS) {
+      res.writeHead(200, {
+        "Content-Type": "application/javascript; charset=utf-8",
+        "Cache-Control": "no-cache",
+        "Service-Worker-Allowed": "/",
+        "X-Content-Type-Options": "nosniff",
+      });
+      res.end(SW_JS);
+      return;
+    }
+
     if (PUBLIC_ROOT_PNG_RE.test(pathname) && req.method === "GET") {
       serveDistFile(pathname.slice(1), "public, max-age=86400", res);
       return;
@@ -602,7 +626,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if ((pathname === "/" || pathname === "/calendar") && req.method === "GET") {
-      sendHtml(res, 200, APP_HTML);
+      sendHtml(res, 200, APP_HTML, { "X-Mitok-App": "1" });
       return;
     }
 
@@ -742,4 +766,5 @@ server.headersTimeout = 66_000;
 server.listen(PORT, HOST, () => {
   const mode = GCS_BUCKET ? `gcs://${GCS_BUCKET}/${GCS_OBJECT}` : `disk:${SNAPSHOT_FILE}`;
   console.log(`[mitok-remote] listening on http://${HOST}:${PORT} (${mode})`);
+  void getSnapshot(false);
 });

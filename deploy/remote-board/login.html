@@ -129,6 +129,9 @@
     <div class="err" id="err"></div>
   </form>
   <script>
+    if ("caches" in window) {
+      caches.keys().then((ks) => ks.forEach((k) => { if (k.indexOf("mitok-shell-") === 0) caches.delete(k); })).catch(() => {});
+    }
     const f = document.getElementById("f");
     const pw = document.getElementById("pw");
     const btn = document.getElementById("btn");

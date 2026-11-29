@@ -1,6 +1,6 @@
 /**
- * Input: Node 22 内置 child_process/crypto/fs/os/path/readline 模块、deploy/remote-board 模板目录与用户交互输入。
- * Output: 提供 GCP Cloud Run 与自有 VPS（Docker Compose）双路径自托管引导、打包部署及本机定时推送安装 CLI。
+ * Input: Node 22 内置 child_process/crypto/fs/os/path/readline/url 模块、deploy/remote-board 模板目录与用户交互输入。
+ * Output: 提供 GCP Cloud Run 与自有 VPS（Docker Compose）双路径自托管引导、打包部署、本机定时推送安装及 macOS 一键生成苹果签名 iOS 浮窗快捷指令 CLI。
  * Pos: 项目内置远程手机看板一键引导与部署入口脚本（scripts/remote-setup.mjs，挂载为 npm run remote:*）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -10,7 +10,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline/promises";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -69,7 +69,7 @@ function buildAndStageBundle(mode, extraServerEnv = null) {
 
   const stageDir = path.join(BUNDLE_ROOT, mode);
   fs.mkdirSync(stageDir, { recursive: true });
-  for (const name of ["server.mjs", "login.html", "Dockerfile", "docker-compose.yml", "Caddyfile.example"]) {
+  for (const name of ["server.mjs", "login.html", "sw.js", "Dockerfile", "docker-compose.yml", "Caddyfile.example"]) {
     const src = path.join(TEMPLATE_DIR, name);
     if (fs.existsSync(src)) fs.copyFileSync(src, path.join(stageDir, name));
   }
@@ -390,29 +390,174 @@ async function interactiveSetup() {
   }
 }
 
-const subcmd = (process.argv[2] || "setup").trim().toLowerCase();
-try {
-  if (subcmd === "setup") {
-    await interactiveSetup();
-  } else if (subcmd === "deploy-gcp") {
-    deployGcpFromConfig(loadEnv(DEPLOY_ENV_PATH));
-  } else if (subcmd === "pack-vps") {
-    packOrPushVps(loadEnv(DEPLOY_ENV_PATH));
-  } else if (subcmd === "push-install") {
-    installPusherService();
-  } else if (subcmd === "push-uninstall") {
-    uninstallPusherService();
-  } else if (subcmd === "push-once") {
-    runInherited(process.execPath, [path.join(REPO_ROOT, "scripts", "remote-push.mjs"), "--once"]);
-  } else if (subcmd === "autodeploy-install") {
-    installAutoDeployHook(loadEnv(DEPLOY_ENV_PATH));
-  } else if (subcmd === "autodeploy-uninstall") {
-    uninstallAutoDeployHook();
-  } else {
-    console.log("用法: node scripts/remote-setup.mjs [setup | deploy-gcp | pack-vps | push-once | push-install | push-uninstall | autodeploy-install | autodeploy-uninstall]");
-    process.exitCode = 1;
+function escapePlistXml(value) {
+  return String(value)
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&apos;");
+}
+
+/**
+ * 职责：构造 iOS「显示网页（SFSafariViewController 浮窗）」单动作快捷指令 XML plist，关闭阅读器模式。
+ * 参数：rawUrl — 用户个人远程看板 HTTPS/HTTP 地址。
+ * 返回值：可直接经 plutil 转 binary1 并用 shortcuts sign 签名的 Apple PropertyList XML 字符串。
+ */
+export function buildIosShortcutPlistXml(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(String(rawUrl || "").trim());
+  } catch {
+    throw new Error(`无效的远程看板 URL：${rawUrl}`);
   }
-} catch (err) {
-  console.error("[mitok-remote-setup]", err instanceof Error ? err.message : String(err));
-  process.exit(1);
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new Error(`仅支持 http/https 协议的看板地址，收到：${parsed.protocol}`);
+  }
+  const normalizedUrl = parsed.toString().replace(/\/+$/, "");
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>WFWorkflowActions</key>
+  <array>
+    <dict>
+      <key>WFWorkflowActionIdentifier</key>
+      <string>is.workflow.actions.showwebpage</string>
+      <key>WFWorkflowActionParameters</key>
+      <dict>
+        <key>WFURL</key>
+        <string>${escapePlistXml(normalizedUrl)}</string>
+        <key>WFEnterSafariReader</key>
+        <false/>
+      </dict>
+    </dict>
+  </array>
+  <key>WFWorkflowClientVersion</key>
+  <string>2605.0.5</string>
+  <key>WFWorkflowHasOutputFallback</key>
+  <false/>
+  <key>WFWorkflowHasShortcutInputVariables</key>
+  <false/>
+  <key>WFWorkflowIcon</key>
+  <dict>
+    <key>WFWorkflowIconGlyphNumber</key>
+    <integer>59771</integer>
+    <key>WFWorkflowIconStartColor</key>
+    <integer>463140863</integer>
+  </dict>
+  <key>WFWorkflowImportQuestions</key>
+  <array/>
+  <key>WFWorkflowInputContentItemClasses</key>
+  <array/>
+  <key>WFWorkflowMinimumClientVersion</key>
+  <integer>900</integer>
+  <key>WFWorkflowMinimumClientVersionString</key>
+  <string>900</string>
+  <key>WFWorkflowOutputContentItemClasses</key>
+  <array/>
+  <key>WFWorkflowTypes</key>
+  <array/>
+</dict>
+</plist>
+`;
+}
+
+function parseShortcutArgs(argv) {
+  let url = "";
+  let name = "MiTok看板";
+  let outPath = "";
+  for (let i = 0; i < argv.length; i += 1) {
+    const cur = argv[i];
+    if (cur === "--url" && argv[i + 1]) {
+      url = argv[++i];
+    } else if (cur === "--name" && argv[i + 1]) {
+      name = argv[++i];
+    } else if (cur === "--out" && argv[i + 1]) {
+      outPath = argv[++i];
+    } else if (!cur.startsWith("-") && !url) {
+      url = cur;
+    }
+  }
+  return { url: url.trim(), name: name.trim() || "MiTok看板", outPath: outPath.trim() };
+}
+
+/** 在 macOS 上生成并经苹果签名的 iOS 浮窗快捷指令（输出落在仓库外 ~/.config/mitok/，chmod 600）。 */
+function generateIosShortcut(argv) {
+  const opts = parseShortcutArgs(argv);
+  const pusherEnv = loadEnv(PUSHER_ENV_PATH);
+  const deployEnv = loadEnv(DEPLOY_ENV_PATH);
+  const targetUrl = opts.url || pusherEnv.REMOTE_URL || deployEnv.REMOTE_URL || "";
+  if (!targetUrl) {
+    throw new Error(
+      "未检测到远程看板地址：请传入 --url https://<你的看板域名>，或先运行 npm run remote:setup 完成远程部署。"
+    );
+  }
+  const plistXml = buildIosShortcutPlistXml(targetUrl);
+  const safeName = opts.name.replace(/[/\\:\0]/g, "_").replace(/\.shortcut$/i, "") || "MiTok看板";
+
+  if (process.platform !== "darwin" || !hasBin("plutil") || !hasBin("shortcuts")) {
+    console.log("当前环境不支持 macOS `plutil` / `shortcuts sign` 自动签名，可在 iPhone 上 20 秒手动创建：");
+    console.log("  1. 打开「快捷指令」App -> 点右上角 + -> 搜索并添加「显示网页」（英文 Show Web Page，勿选「打开 URL」）。");
+    console.log(`  2. 填入你的远程看板地址：${targetUrl}`);
+    console.log(`  3. 展开动作关闭「进入阅读器视图」-> 命名为 ${safeName} -> 完成。`);
+    console.log("  4. 绑定至「控制中心 / 轻点背面 / 操作按钮」即可在任意 App 上方秒弹浮窗（详见 docs/cloud-board.md）。");
+    return "";
+  }
+
+  fs.mkdirSync(CONFIG_DIR, { recursive: true, mode: 0o700 });
+  const finalOut = opts.outPath ? path.resolve(opts.outPath) : path.join(CONFIG_DIR, `${safeName}.shortcut`);
+  fs.mkdirSync(path.dirname(finalOut), { recursive: true });
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mitok-shortcut-"));
+  const rawPlist = path.join(tmpDir, "raw.plist");
+  const unsignedFile = path.join(tmpDir, "unsigned.shortcut");
+  try {
+    fs.writeFileSync(rawPlist, plistXml, { encoding: "utf8", mode: 0o600 });
+    runInherited("plutil", ["-convert", "binary1", rawPlist, "-o", unsignedFile]);
+    runInherited("shortcuts", ["sign", "--mode", "anyone", "--input", unsignedFile, "--output", finalOut]);
+    fs.chmodSync(finalOut, 0o600);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  console.log(`\n已生成并签名 iPhone 浮窗快捷指令（chmod 600，未进入 Git）：${finalOut}`);
+  console.log("导入与绑定提示：");
+  console.log("  1. 在 Mac 上双击该文件点击「添加快捷指令」（同 Apple ID 自动 iCloud 同步到 iPhone），或 AirDrop 到 iPhone 添加。");
+  console.log("  2. 先在 iPhone Safari 打开一次远程地址并输一次口令，即可共享 90 天免登 Cookie 与离线壳秒开缓存。");
+  console.log("  3. 在 iPhone 绑定「控制中心 / 轻点背面 / 操作按钮」，详见 docs/cloud-board.md。");
+  return finalOut;
+}
+
+const isMainEntry =
+  typeof process.argv[1] === "string" && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+
+if (isMainEntry) {
+  const subcmd = (process.argv[2] || "setup").trim().toLowerCase();
+  try {
+    if (subcmd === "setup") {
+      await interactiveSetup();
+    } else if (subcmd === "deploy-gcp") {
+      deployGcpFromConfig(loadEnv(DEPLOY_ENV_PATH));
+    } else if (subcmd === "pack-vps") {
+      packOrPushVps(loadEnv(DEPLOY_ENV_PATH));
+    } else if (subcmd === "push-install") {
+      installPusherService();
+    } else if (subcmd === "push-uninstall") {
+      uninstallPusherService();
+    } else if (subcmd === "push-once") {
+      runInherited(process.execPath, [path.join(REPO_ROOT, "scripts", "remote-push.mjs"), "--once"]);
+    } else if (subcmd === "autodeploy-install") {
+      installAutoDeployHook(loadEnv(DEPLOY_ENV_PATH));
+    } else if (subcmd === "autodeploy-uninstall") {
+      uninstallAutoDeployHook();
+    } else if (subcmd === "shortcut") {
+      generateIosShortcut(process.argv.slice(3));
+    } else {
+      console.log("用法: node scripts/remote-setup.mjs [setup | deploy-gcp | pack-vps | push-once | push-install | push-uninstall | autodeploy-install | autodeploy-uninstall | shortcut]");
+      process.exitCode = 1;
+    }
+  } catch (err) {
+    console.error("[mitok-remote-setup]", err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  }
 }

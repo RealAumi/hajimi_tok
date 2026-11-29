@@ -31,7 +31,8 @@
     "remote:push:install": "node scripts/remote-setup.mjs push-install",
     "remote:push:uninstall": "node scripts/remote-setup.mjs push-uninstall",
     "remote:autodeploy:install": "node scripts/remote-setup.mjs autodeploy-install",
-    "remote:autodeploy:uninstall": "node scripts/remote-setup.mjs autodeploy-uninstall"
+    "remote:autodeploy:uninstall": "node scripts/remote-setup.mjs autodeploy-uninstall",
+    "remote:shortcut": "node scripts/remote-setup.mjs shortcut"
   },
   "dependencies": {
     "class-variance-authority": "^0.7.1",

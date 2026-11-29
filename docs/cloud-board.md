@@ -122,8 +122,49 @@ npm run remote:autodeploy:uninstall
 
 ---
 
+## iPhone 快捷指令浮窗（无需切出当前 App 秒看看板）
+
+部署好个人远程看板后，如果你在手机端使用 T3 Code 或其他 App 时希望**不切出当前应用、原地弹出浮窗看一眼额度并立刻退回**，可以用 iOS 自带「快捷指令」的 **「显示网页」（`Show Web Page` / `SFSafariViewController`）** 动作，配合远端内置的 Service Worker 离线壳（`sw.js`）和 `localStorage` 快照，做到弹窗秒出画面、看完即关。
+
+> 关键区别：动作必须选 **「显示网页」**（`is.workflow.actions.showwebpage`），**不要选「打开 URL」**。「打开 URL」会强行切出当前 App 跳去 Safari；「显示网页」会以浮窗直接盖在当前 App 上方，点左上角「完成」或下拉关闭即原地返回，且自动共享 Safari 的 90 天免登 Cookie。
+
+### 方式一：macOS 一键生成苹果已签名 `.shortcut` 文件（推荐）
+
+在仓库根目录执行（自动读取 `~/.config/mitok/remote-pusher.env` 中的个人地址，也可通过 `--url` 手动指定）：
+
+```bash
+npm run remote:shortcut
+# 或手动指定你的远程看板地址（输出至仓库外 ~/.config/mitok/MiTok看板.shortcut，权限 600）：
+npm run remote:shortcut -- --url https://your-mitok-domain.example.com
+```
+
+脚本会在本机调用 `plutil` 与 `shortcuts sign --mode anyone` 完成苹果签名，输出到 `~/.config/mitok/MiTok看板.shortcut`（不进入 Git）。导入到手机任选一种方式：
+- **同 Apple ID 自动同步**：在 Mac 上双击生成的 `.shortcut` 文件点击「添加快捷指令」，几秒后通过 iCloud 同步到 iPhone 的「快捷指令」App；
+- **隔空投送（AirDrop）**：右键该文件隔空投送到 iPhone，点击「添加快捷指令」。
+
+### 方式二：直接在 iPhone 上 20 秒手动创建（无需 Mac）
+
+1. 打开 iPhone 自带 **「快捷指令」** App，点右上角 **`+`**。
+2. 底部搜索并添加 **「显示网页」**（英文系统搜 `Show Web Page`，切勿选「打开 URL」）。
+3. 点击动作里的 `URL` 槽位，粘贴你的远程看板地址（如 `https://your-mitok-domain.example.com`）。
+4. 点动作右侧展开箭头，确认 **「进入阅读器视图」为关闭**，顶部重命名为 `MiTok看板` 后点「完成」。
+
+### 绑定系统触发入口（在任意 App 内原地秒弹，任选其一）
+
+- **控制中心按钮（最稳、不误触，推荐）**：屏幕右上角下拉打开控制中心 -> 点左上角 **`+`** -> 底部「添加控制」-> 搜「快捷指令」-> 选「运行快捷指令」-> 点击控件并指定为 **`MiTok看板`**。
+- **轻点背面两下 / 三下**：打开 iPhone「设置」->「辅助功能」->「触控」-> 滑到底部进入「轻点背面」-> 选「轻点两下」或「轻点三下」-> 滑到底部快捷指令分区选 **`MiTok看板`**。
+- **操作按钮（iPhone 15 Pro 及以上）**：「设置」->「操作按钮」-> 切换至「快捷指令」-> 选 **`MiTok看板`**。
+
+### 首次使用与秒开说明
+
+- **首次免登与缓存预热**：先在 iPhone 系统 **Safari** 中打开一次你的远程看板地址并输入口令完成登录（顺带激活 90 天免登 Cookie 与 `/sw.js` 离线壳缓存）。之后每次通过快捷指令弹浮窗都无需重输口令；从第 2 次弹窗起，本地 Service Worker 会瞬间吐出首页外壳并配合前端 `localStorage` 快照立即绘制上次视图，同时后台静默刷新最新数字。
+- **首次运行授权**：第一次通过控制中心 / 轻点背面触发时，若 iOS 弹出隐私权限提示，点 **「始终允许」** 即可。
+- **网络与冷启动提示**：若部署在 GCP Cloud Run，国内网络环境访问 `*.run.app` 通常需要代理且空闲缩容到 0 后存在首次冷启动；若希望国内直连且零冷启动，建议使用上文方案二（自有 VPS + Caddy HTTPS）。
+
+---
+
 ## 安全与隐私红线
 
-- **严禁提交密钥**：`VIEW_PASSWORD`、`PUSH_TOKEN`、`COOKIE_SECRET`、个人域名与 GCP 项目 ID 均只保存在本机 `~/.config/mitok/`（`chmod 600`）或远程运行环境变量中，切勿提交到任何代码仓库。
+- **严禁提交密钥与个人地址**：`VIEW_PASSWORD`、`PUSH_TOKEN`、`COOKIE_SECRET`、个人域名、GCP 项目 ID 以及生成的 `.shortcut` 安装包均只保存在本机 `~/.config/mitok/`（`chmod 600`）或远程运行环境变量中，切勿提交到任何代码仓库。
 - **开启预算提醒（GCP）**：建议在个人 GCP 结算台设置低额预算告警（如 $5 / $10），并保持 `--min-instances=0` 与 `--max-instances=2`。
 - **仅同步脱敏摘要**：`scripts/remote-push.mjs` 默认剥离本地目录路径与提示词原文片段，切勿直接暴露或上传本地原始 SQLite 库文件。

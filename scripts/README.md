@@ -7,5 +7,5 @@
 - `statusline-bridge.mjs`｜可选 `agy` CLI 官方 `statusLine` 配额桥接（支持 `--install` 与 `--login` 多账号隔离周剩同步）
 - `compact-reminder-hook.mjs`｜Antigravity 全局 400K 上下文 `/compact` 软提醒 Hook（`PreInvocation` + `Stop` 单次兜底）
 - `remote-push.mjs`｜通用脱敏本机增量快照推送守护脚本（单向 gzip 增量同步至个人 GCP Cloud Run 或自有 VPS 远程看板）
-- `remote-setup.mjs`｜自托管远程看板交互引导与部署 CLI（支持 GCP Cloud Run 与自有 VPS Docker Compose 双路径、定时推送及自动发版钩子安装）
+- `remote-setup.mjs`｜自托管远程看板交互引导与部署 CLI（支持 GCP Cloud Run 与自有 VPS Docker Compose 双路径、定时推送、自动发版钩子安装及 macOS 一键生成签名 iOS 浮窗快捷指令）
 - `check-rules.mjs`｜工程规范门禁（零 CSS、文件 `<=800` 行、头注释与目录文档检查）

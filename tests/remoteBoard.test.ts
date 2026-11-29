@@ -9,6 +9,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import zlib from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -121,6 +122,16 @@ describe("deploy/remote-board/server.mjs (VPS disk persistence mode)", () => {
     const unauthSummary = await fetch(`${base1}/api/summary`);
     expect(unauthSummary.status).toBe(401);
 
+    const swRes = await fetch(`${base1}/sw.js`);
+    expect(swRes.status).toBe(200);
+    expect(swRes.headers.get("content-type")).toContain("application/javascript");
+    expect(swRes.headers.get("cache-control")).toBe("no-cache");
+    expect(await swRes.text()).toContain("mitok-shell-");
+
+    const unauthRoot = await fetch(`${base1}/`);
+    expect(unauthRoot.status).toBe(200);
+    expect(unauthRoot.headers.get("x-mitok-app")).toBeNull();
+
     // 2. Push full gzipped snapshot using Bearer token
     const fullSnap = {
       mode: "full",
@@ -197,10 +208,28 @@ describe("deploy/remote-board/server.mjs (VPS disk persistence mode)", () => {
     const cookie = (loginRes.headers.get("set-cookie") || "").split(";")[0];
     expect(cookie).toContain("mitok_auth=");
 
+    const authedRoot = await fetch(`${base2}/`, { headers: { Cookie: cookie } });
+    expect(authedRoot.status).toBe(200);
+    expect(authedRoot.headers.get("x-mitok-app")).toBe("1");
+    expect(await authedRoot.text()).toContain('serviceWorker.register("/sw.js"');
+
     const summaryRes = await fetch(`${base2}/api/summary?cycle=7d`, { headers: { Cookie: cookie } });
     expect(summaryRes.status).toBe(200);
     const summaryData = (await summaryRes.json()) as { totals: { totalTokens: number }; callTimeline: Array<{ seq: number }> };
     expect(summaryData.totals.totalTokens).toBe(2500);
     expect(summaryData.callTimeline.map((n) => n.seq)).toEqual([1, 2]);
+  });
+
+  it("builds a valid XML-escaped Show Web Page iOS Shortcut plist and rejects non-HTTP(S) URLs", async () => {
+    const mod = (await import(pathToFileURL(path.resolve(process.cwd(), "scripts", "remote-setup.mjs")).href)) as {
+      buildIosShortcutPlistXml: (url: string) => string;
+    };
+    const xml = mod.buildIosShortcutPlistXml("https://mitok.example.com/?a=1&b=2/");
+    expect(xml).toContain("<string>is.workflow.actions.showwebpage</string>");
+    expect(xml).toContain("<key>WFEnterSafariReader</key>");
+    expect(xml).toContain("<false/>");
+    expect(xml).toContain("<string>https://mitok.example.com/?a=1&amp;b=2</string>");
+    expect(() => mod.buildIosShortcutPlistXml("javascript:alert(1)")).toThrow(/仅支持 http\/https/);
+    expect(() => mod.buildIosShortcutPlistXml("not-a-url")).toThrow(/无效/);
   });
 });
