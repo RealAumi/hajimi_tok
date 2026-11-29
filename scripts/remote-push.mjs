@@ -1,7 +1,7 @@
 /**
  * Input: Node 22 内置 fs/os/path/crypto/zlib 模块、本地 127.0.0.1:4318 只读 API 与 ~/.config/mitok/remote-pusher.env 配置。
- * Output: 将本机脱敏后的统计汇总、重置记录与周校准按 gzip 增量补丁单向推送至个人 GCP Cloud Run 或自有 VPS 远程看板。
- * Pos: 通用零密钥的远程看板本机增量推送守护脚本（scripts/remote-push.mjs，支持 --once 单次验证与常驻轮询）。
+ * Output: 将本机脱敏后的统计汇总、重置记录与周校准按 gzip 增量补丁推送至个人 GCP Cloud Run 或自有 VPS 远程看板，并按会话 Delta Pull 增量拉回副机账本至 ~/.hamiji-sta/peers。
+ * Pos: 通用零密钥的远程看板本机双向增量同步守护脚本（scripts/remote-push.mjs，支持 --once 单次验证与常驻轮询）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import fs from "node:fs";
@@ -133,40 +133,127 @@ function buildViewDelta(prevView, nextView) {
 
 let syncedState = null;
 let lastHistoryScanAt = 0;
-let lastPeerEtag = "";
-const PEERS_DIR = path.join(process.env.AGY_STATE_DIR?.trim() || path.join(os.homedir(), ".hamiji-sta"), "peers");
+const STATE_ROOT = process.env.AGY_STATE_DIR?.trim() || path.join(os.homedir(), ".hamiji-sta");
+const PEERS_DIR = path.join(STATE_ROOT, "peers");
+const PULL_STATE_FILE = path.join(STATE_ROOT, "peer-pull-state.json");
 
-/** 从共享远程看板拉取其他副机（如公司 Mac）的脱敏账本落盘至 ~/.hamiji-sta/peers，供本机 :4318 合并还原完整一周 */
-async function pullPeerLedgersToLocal() {
+function loadPullState() {
   try {
-    const res = await fetch(`${REMOTE_URL}/api/peer-ledger`, {
+    const raw = JSON.parse(fs.readFileSync(PULL_STATE_FILE, "utf8"));
+    return {
+      epoch: typeof raw?.epoch === "string" ? raw.epoch : "",
+      seq: Number.isInteger(raw?.seq) && raw.seq > 0 ? raw.seq : 0,
+      etag: typeof raw?.etag === "string" ? raw.etag : "",
+      files: Array.isArray(raw?.files) ? raw.files.filter((f) => typeof f === "string") : [],
+    };
+  } catch {
+    return { epoch: "", seq: 0, etag: "", files: [] };
+  }
+}
+
+function savePullState(st) {
+  try {
+    fs.mkdirSync(path.dirname(PULL_STATE_FILE), { recursive: true, mode: 0o700 });
+    const tmp = `${PULL_STATE_FILE}.tmp.${process.pid}.${Date.now()}`;
+    fs.writeFileSync(tmp, JSON.stringify(st), { mode: 0o600 });
+    fs.renameSync(tmp, PULL_STATE_FILE);
+  } catch {
+    /* 忽略状态文件写入失败，下次会自动退化为全量同步 */
+  }
+}
+
+function mergePeerDeltaAccounts(prevAccounts, patchAccounts) {
+  const prevBySource = new Map((Array.isArray(prevAccounts) ? prevAccounts : []).map((a) => [a?.sourceId, a]));
+  const merged = [];
+  let upserted = 0;
+  for (const patch of Array.isArray(patchAccounts) ? patchAccounts : []) {
+    if (!patch || !patch.sourceId) continue;
+    const prevAcc = prevBySource.get(patch.sourceId);
+    const convMap = new Map((Array.isArray(prevAcc?.conversations) ? prevAcc.conversations : []).map((c) => [c?.conversationId, c]));
+    for (const c of Array.isArray(patch.upsert) ? patch.upsert : []) {
+      if (c && c.conversationId) {
+        convMap.set(c.conversationId, c);
+        upserted += 1;
+      }
+    }
+    const keepIds = Array.isArray(patch.keepIds) ? patch.keepIds : [];
+    const nextConvs = [];
+    for (const id of keepIds) {
+      const c = convMap.get(id);
+      if (!c) return null;
+      nextConvs.push(c);
+    }
+    const { keepIds: _k, upsert: _u, ...accMeta } = patch;
+    merged.push({ ...accMeta, conversations: nextConvs });
+  }
+  return { accounts: merged, upserted };
+}
+
+let peerPullState = loadPullState();
+
+/** 从共享远程看板按会话 Delta Pull 增量拉取其他副机（如公司 Mac）的脱敏账本落盘至 ~/.hamiji-sta/peers */
+async function pullPeerLedgersToLocal(forceFull = false) {
+  try {
+    const allFilesPresent = peerPullState.files.every((f) => fs.existsSync(path.join(PEERS_DIR, f)));
+    const canUseEtag = !forceFull && Boolean(peerPullState.etag) && allFilesPresent;
+    const canUseDelta = !forceFull && Boolean(peerPullState.epoch) && peerPullState.seq > 0 && allFilesPresent;
+    const qs = canUseDelta ? `?sinceSeq=${peerPullState.seq}&sinceEpoch=${encodeURIComponent(peerPullState.epoch)}` : "";
+    const res = await fetch(`${REMOTE_URL}/api/peer-ledger${qs}`, {
       headers: {
         "X-Push-Token": PUSH_TOKEN,
-        ...(lastPeerEtag ? { "If-None-Match": lastPeerEtag } : {}),
+        ...(canUseEtag ? { "If-None-Match": peerPullState.etag } : {}),
       },
       signal: AbortSignal.timeout(30_000),
     });
-    if (res.status === 304 || res.status === 404) return false;
-    if (!res.ok) return false;
+    if (res.status === 304) {
+      const etag = res.headers.get("etag") || "";
+      if (etag && etag !== peerPullState.etag) {
+        peerPullState = { ...peerPullState, etag };
+        savePullState(peerPullState);
+      }
+      return false;
+    }
+    if (res.status === 404 || !res.ok) return false;
     const etag = res.headers.get("etag") || "";
     const data = await res.json();
+    const isDelta = data?.mode === "delta";
     const peers = data?.peers && typeof data.peers === "object" ? data.peers : {};
     fs.mkdirSync(PEERS_DIR, { recursive: true, mode: 0o700 });
     const keep = new Set();
-    let changed = false;
+    const writes = [];
+    let totalUpserted = 0;
+
     for (const [rawId, ledger] of Object.entries(peers)) {
       if (!ledger || !Array.isArray(ledger.accounts)) continue;
       const safeId = String(ledger.peerId || rawId).trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48) || "peer";
       const file = `${safeId}.json`;
       keep.add(file);
       const abs = path.join(PEERS_DIR, file);
-      let prevRev = "";
+      let prevObj = null;
       if (fs.existsSync(abs)) {
-        try { prevRev = JSON.parse(fs.readFileSync(abs, "utf8")).revision || ""; } catch {}
+        try { prevObj = JSON.parse(fs.readFileSync(abs, "utf8")); } catch {}
       }
-      if (prevRev && ledger.revision && prevRev === ledger.revision) continue;
+      if (prevObj?.revision && ledger.revision && prevObj.revision === ledger.revision) continue;
+      let nextLedger;
+      if (isDelta) {
+        const merged = mergePeerDeltaAccounts(prevObj?.accounts, ledger.accounts);
+        if (!merged) {
+          if (forceFull) return false;
+          peerPullState = { epoch: "", seq: 0, etag: "", files: [] };
+          return pullPeerLedgersToLocal(true);
+        }
+        totalUpserted += merged.upserted;
+        nextLedger = { ...ledger, peerId: safeId, accounts: merged.accounts };
+      } else {
+        nextLedger = { ...ledger, peerId: safeId };
+      }
+      writes.push({ abs, nextLedger });
+    }
+
+    let changed = false;
+    for (const { abs, nextLedger } of writes) {
       const tmp = `${abs}.tmp.${process.pid}.${Date.now()}`;
-      fs.writeFileSync(tmp, JSON.stringify({ ...ledger, peerId: safeId }), { mode: 0o600 });
+      fs.writeFileSync(tmp, JSON.stringify(nextLedger), { mode: 0o600 });
       fs.renameSync(tmp, abs);
       changed = true;
     }
@@ -176,7 +263,18 @@ async function pullPeerLedgersToLocal() {
         changed = true;
       }
     }
-    if (etag) lastPeerEtag = etag;
+    peerPullState = {
+      epoch: typeof data?.epoch === "string" ? data.epoch : "",
+      seq: Number.isInteger(data?.seq) && data.seq > 0 ? data.seq : 0,
+      etag,
+      files: [...keep].sort(),
+    };
+    savePullState(peerPullState);
+    if (changed) {
+      console.log(
+        `[mitok-remote-push] ${new Date().toISOString()} PEER pull ${isDelta ? "delta" : "full"} (seq=${peerPullState.seq}, ${isDelta ? `upserted=${totalUpserted}` : "full-sync"}, peers=${keep.size})`
+      );
+    }
     return changed;
   } catch {
     return false;

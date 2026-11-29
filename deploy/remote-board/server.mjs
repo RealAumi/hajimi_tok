@@ -27,7 +27,7 @@ const DIST_DIR = path.resolve(String(process.env.DIST_DIR || path.join(__dirname
 const COOKIE_NAME = "mitok_auth";
 const COOKIE_MAX_AGE = 90 * 24 * 3600;
 const MAX_BODY_BYTES = 12 * 1024 * 1024;
-const REMOTE_REFRESH_TTL_MS = 45_000;
+const REMOTE_REFRESH_TTL_MS = 90_000;
 
 if (!VIEW_PASSWORD || !PUSH_TOKEN) {
   console.error("[mitok-remote] Missing required env vars: VIEW_PASSWORD and PUSH_TOKEN.");
@@ -164,7 +164,7 @@ async function readSnapshotFromStorage() {
       const url = `https://storage.googleapis.com/storage/v1/b/${encodeURIComponent(GCS_BUCKET)}/o/${encodeURIComponent(GCS_OBJECT)}?alt=media`;
       const res = await fetch(url, {
         headers: { Authorization: `Bearer ${token}` },
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(15_000),
       });
       if (res.status === 404) return null;
       if (!res.ok) throw new Error(`GCS read HTTP ${res.status}`);
@@ -224,19 +224,18 @@ const peerStore = createPeerLedgerStore({
   maxDays: Math.max(0, Number(process.env.PEER_MAX_DAYS || 0) || 0),
 });
 
-function refreshSnapshotInBackground() {
+function refreshSnapshotFromStorage() {
   if (!storageLoadingPromise) {
     storageLoadingPromise = readSnapshotFromStorage()
-      .then((loaded) => { if (loaded) snapshotCache = loaded; snapshotLoadedAt = Date.now(); return snapshotCache; })
+      .then((loaded) => { if (loaded) { snapshotCache = loaded; snapshotLoadedAt = Date.now(); } return snapshotCache; })
       .finally(() => { storageLoadingPromise = null; });
   }
   return storageLoadingPromise;
 }
 
 async function getSnapshot(forceRefresh = false) {
-  if (!snapshotCache || forceRefresh) return refreshSnapshotInBackground();
-  if (GCS_BUCKET && Date.now() - snapshotLoadedAt > REMOTE_REFRESH_TTL_MS) {
-    void refreshSnapshotInBackground();
+  if (!snapshotCache || forceRefresh || (GCS_BUCKET && Date.now() - snapshotLoadedAt > REMOTE_REFRESH_TTL_MS)) {
+    return refreshSnapshotFromStorage();
   }
   return snapshotCache;
 }
@@ -781,6 +780,8 @@ server.headersTimeout = 66_000;
 server.listen(PORT, HOST, () => {
   const mode = GCS_BUCKET ? `gcs://${GCS_BUCKET}/${GCS_OBJECT}` : `disk:${SNAPSHOT_FILE}`;
   console.log(`[mitok-remote] listening on http://${HOST}:${PORT} (${mode})`);
-  void getSnapshot(false);
-  void peerStore.get(false);
+  if (!GCS_BUCKET) {
+    void getSnapshot(false);
+    void peerStore.get(false);
+  }
 });

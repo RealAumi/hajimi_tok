@@ -344,7 +344,20 @@ describe("deploy/remote-board/server.mjs (VPS disk persistence mode)", () => {
     // 4. 家里 Mac 拉回副机账本落盘至 peersDir，校验 createPeerLedgerScanner 匹配同 accountKey 并验证云端零双算
     const pullPeer = await fetch(`${base}/api/peer-ledger`, { headers: { "X-Push-Token": "tok-peer-1" } });
     expect(pullPeer.status).toBe(200);
-    const pulled = (await pullPeer.json()) as { peers: Record<string, typeof peerPayload> };
+    const pulled = (await pullPeer.json()) as {
+      mode: string;
+      epoch: string;
+      seq: number;
+      peers: Record<string, typeof peerPayload>;
+    };
+    expect(pulled.mode).toBe("full");
+    expect(pulled.epoch).toBeTruthy();
+    expect(pulled.seq).toBe(1);
+    expect((pulled.peers["office-mac"].accounts[0].conversations[0] as unknown as Record<string, unknown>)._seq).toBeUndefined();
+    const pullSameSeq = await fetch(`${base}/api/peer-ledger?sinceSeq=${pulled.seq}&sinceEpoch=${encodeURIComponent(pulled.epoch)}`, {
+      headers: { "X-Push-Token": "tok-peer-1" },
+    });
+    expect(pullSameSeq.status).toBe(304);
     const peersDir = path.join(tmp, "peers");
     expect(writePeerLedgersToDir(peersDir, pulled.peers)).toEqual({ updated: 1, removed: 0 });
     const peerScanner = createPeerLedgerScanner(peersDir, { accountKey: acctKey, sourceId: "t3:main" });
@@ -435,6 +448,60 @@ describe("deploy/remote-board/server.mjs (VPS disk persistence mode)", () => {
       title: "公司 Mac 会话 (abcdef)",
       workspaceName: "公司 Mac",
     });
+
+    // 5.3 下载方向 Delta Pull：携带 sinceSeq=1&sinceEpoch 仅下发新增的 1 条会话（绝不重传 office-c1）
+    const deltaPull = await fetch(`${base}/api/peer-ledger?sinceSeq=${pulled.seq}&sinceEpoch=${encodeURIComponent(pulled.epoch)}`, {
+      headers: { "X-Push-Token": "tok-peer-1" },
+    });
+    expect(deltaPull.status).toBe(200);
+    const deltaBody = (await deltaPull.json()) as {
+      mode: string;
+      epoch: string;
+      seq: number;
+      peers: Record<string, { accounts: Array<{ keepIds: string[]; upsert: Array<{ conversationId: string; _seq?: number }> }> }>;
+    };
+    expect(deltaBody.mode).toBe("delta");
+    expect(deltaBody.epoch).toBe(pulled.epoch);
+    expect(deltaBody.seq).toBe(2);
+    const accDelta = deltaBody.peers["office-mac"].accounts[0];
+    expect(accDelta.keepIds).toEqual([anonConv.conversationId, "office-c1"]);
+    expect(accDelta.upsert.map((c) => c.conversationId)).toEqual([anonConv.conversationId]);
+    expect(accDelta.upsert[0]._seq).toBeUndefined();
+
+    // 5.4 即使副机触发全量重传（移除 office-c1、保留未变的 anonConv），下载方向仍只传 keepIds、upsert 为空
+    const fullResync = await fetch(`${base}/api/peer-ledger`, {
+      method: "POST",
+      headers: { "X-Push-Token": "tok-peer-1", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        schemaVersion: 1,
+        peerId: "office-mac",
+        label: "公司 Mac",
+        revision: "peer-rev-3",
+        syncedAt: "2026-11-29T10:10:00.000Z",
+        accounts: [{ sourceId: "native", label: "公司原生", accountKey: acctKey, conversations: [anonConv] }],
+      }),
+    });
+    expect(fullResync.status).toBe(200);
+    const deltaAfterFull = (await (await fetch(
+      `${base}/api/peer-ledger?sinceSeq=${deltaBody.seq}&sinceEpoch=${encodeURIComponent(pulled.epoch)}`,
+      { headers: { "X-Push-Token": "tok-peer-1" } }
+    )).json()) as typeof deltaBody;
+    expect(deltaAfterFull.mode).toBe("delta");
+    expect(deltaAfterFull.seq).toBe(3);
+    expect(deltaAfterFull.peers["office-mac"].accounts[0].keepIds).toEqual([anonConv.conversationId]);
+    expect(deltaAfterFull.peers["office-mac"].accounts[0].upsert).toEqual([]);
+
+    // 5.5 epoch 不匹配或 sinceSeq 越界时自动安全回退全量响应
+    const fallbackEpoch = (await (await fetch(
+      `${base}/api/peer-ledger?sinceSeq=2&sinceEpoch=stale-epoch`,
+      { headers: { "X-Push-Token": "tok-peer-1" } }
+    )).json()) as { mode: string };
+    expect(fallbackEpoch.mode).toBe("full");
+    const fallbackSeq = (await (await fetch(
+      `${base}/api/peer-ledger?sinceSeq=99&sinceEpoch=${encodeURIComponent(pulled.epoch)}`,
+      { headers: { "X-Push-Token": "tok-peer-1" } }
+    )).json()) as { mode: string };
+    expect(fallbackSeq.mode).toBe("full");
   });
 
   it("builds a valid XML-escaped Show Web Page iOS Shortcut plist and rejects non-HTTP(S) URLs", async () => {

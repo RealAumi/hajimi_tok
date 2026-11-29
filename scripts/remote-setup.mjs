@@ -69,7 +69,7 @@ function buildAndStageBundle(mode, extraServerEnv = null) {
 
   const stageDir = path.join(BUNDLE_ROOT, mode);
   fs.mkdirSync(stageDir, { recursive: true });
-  for (const name of ["server.mjs", "peerMerge.mjs", "login.html", "sw.js", "Dockerfile", "docker-compose.yml", "Caddyfile.example"]) {
+  for (const name of ["server.mjs", "peerMerge.mjs", "peerStore.mjs", "login.html", "sw.js", "Dockerfile", "docker-compose.yml", "Caddyfile.example"]) {
     const src = path.join(TEMPLATE_DIR, name);
     if (fs.existsSync(src)) fs.copyFileSync(src, path.join(stageDir, name));
   }
