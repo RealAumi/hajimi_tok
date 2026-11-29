@@ -1,52 +1,36 @@
 /**
- * Input: React 状态与记忆化钩子、ConversationUsageSummary 类型、@/lib/format 工具、@/lib/conversationGroups 分组器、@/components/ModelCallChart 模型配色解析器与 @/components/ui 基础组件。
- * Output: 导出 ConversationExplorer 紧凑型主会话聚合列表组件及 groupByMainConversation（默认折叠同 T3 线程多次运行与全部 Subagent）。
- * Pos: 主会话级 Token 汇总、同线程运行与子代理折叠展开及单步详情钻取核心表格组件（src/components/ConversationExplorer.tsx）。
+ * Input: React 状态与记忆化钩子、ConversationUsageSummary 类型、@/lib/format 与 @/lib/cacheTtl 工具、@/lib/conversationGroups 分组器、ConversationDesktopTable、ConversationMobileList 与 @/components/ui 基础组件。
+ * Output: 导出 ConversationExplorer 响应式主会话聚合列表容器（含极简图标筛选、搜索、移动端排序条与分页展开）及 groupByMainConversation。
+ * Pos: 主会话级 Token 汇总、同线程运行与子代理折叠展开及单步详情钻取核心调度容器（src/components/ConversationExplorer.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
-import { Fragment, memo, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, ArrowUp, Bot, ChevronDown, ChevronRight, Eye, History, RotateCcw, Search, X } from "lucide-react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { Archive, ArrowDown, ArrowUp, Flame, RotateCcw, Search, X } from "lucide-react";
 import type { ConversationUsageSummary } from "@/types/telemetry";
-import {
-  formatDateTime,
-  formatExactNumber,
-  formatPercent,
-  formatRelativeTime,
-  formatTokens,
-  formatUsd,
-  readStoredJson,
-  resolveContextHealth,
-  writeStoredJson,
-} from "@/lib/format";
+import { readStoredJson, writeStoredJson } from "@/lib/format";
 import { groupByMainConversation, type MainConversationGroup } from "@/lib/conversationGroups";
-import { formatCompactGap, resolveLiveCacheWarmth } from "@/lib/cacheTtl";
-import { stripModelBrandPrefix } from "@/lib/models";
-import { resolveModelStyle } from "@/lib/modelStyle";
+import { resolveLiveCacheWarmth } from "@/lib/cacheTtl";
+import { ConversationDesktopTable } from "@/components/ConversationDesktopTable";
+import {
+  ConversationMobileList,
+  type ConversationSortKey,
+} from "@/components/ConversationMobileList";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
-import { Switch } from "@/components/ui/switch";
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table";
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
-} from "@/components/ui/tooltip";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
 export { groupByMainConversation, type MainConversationGroup };
 
-const compactModelName = stripModelBrandPrefix;
+const INITIAL_VISIBLE_ROWS = 30; // 首屏默认渲染主会话条数，降低移动端与长列表 DOM 压力
 
-/** 会话列表表头点击排序维度枚举 */
-type SortByKey = "recent" | "tokens" | "cost" | "calls" | "cacheRate";
+const MOBILE_SORT_OPTIONS: ReadonlyArray<{ key: ConversationSortKey; label: string }> = [
+  { key: "recent", label: "活跃" },
+  { key: "tokens", label: "Token" },
+  { key: "cost", label: "成本" },
+  { key: "cacheRate", label: "缓存" },
+];
 
 /** ConversationExplorer 组件入参属性 */
 export interface ConversationExplorerProps {
@@ -60,13 +44,12 @@ export interface ConversationExplorerProps {
 }
 
 /**
- * 职责：紧凑渲染主会话 Token 消耗明细表，默认折叠 Subagent 消耗并支持按需展开。
- * 思路：主表仅展示归并后的主会话行；若包含子代理则提供行内折叠按钮，展开后展示主代理自身与各子代理的拆分行。
+ * 职责：承载主会话聚合列表的筛选、排序、展开状态与极简工具栏，按视口自动切换移动端双行列表与桌面端 6 列精简表。
+ * 思路：1) 归并同 T3 线程运行与全部 Subagent；2) 顶部以极简线性/加粗图标替代冗长文字开关，移动端内置单行排序条；
+ *      3) 计算筛选集合的 Token/成本峰值并下发至桌面与移动双视图渲染相对占比条。
  * 参数：props — 会话列表、筛选控制项及单步详情回调。
- * 返回值：高信息密度会话消耗表格卡片。
+ * 返回值：高信息密度响应式主会话列表卡片。
  */
-const INITIAL_VISIBLE_ROWS = 30; // 首屏默认渲染条数，降低移动端与长列表 DOM 压力
-
 export const ConversationExplorer = memo(function ConversationExplorer({
   conversations,
   selectedWorkspace,
@@ -75,21 +58,28 @@ export const ConversationExplorer = memo(function ConversationExplorer({
   onModelChange,
   onInspectConversation,
 }: ConversationExplorerProps) {
-  // 0. 持久化表头排序、归档开关、缓存仍热开关，刷新页面自动恢复上次筛选态
+  // 0. 持久化排序、归档开关、缓存仍热开关，刷新页面自动恢复上次筛选态
   const initPrefs = useMemo(
     () =>
-      readStoredJson<{ sortBy?: SortByKey; sortDir?: "desc" | "asc"; includeArchived?: boolean; onlyWarm?: boolean }>(
-        "agy_conv_explorer_prefs_v1",
-        {}
-      ),
+      readStoredJson<{
+        sortBy?: ConversationSortKey;
+        sortDir?: "desc" | "asc";
+        includeArchived?: boolean;
+        onlyWarm?: boolean;
+      }>("agy_conv_explorer_prefs_v1", {}),
     []
   );
   const [searchQuery, setSearchQuery] = useState("");
-  const [sortBy, setSortBy] = useState<SortByKey>(initPrefs.sortBy ?? "recent");
-  const [sortDir, setSortDir] = useState<"desc" | "asc">(initPrefs.sortDir === "asc" ? "asc" : "desc");
+  const [sortBy, setSortBy] = useState<ConversationSortKey>(initPrefs.sortBy ?? "recent");
+  const [sortDir, setSortDir] = useState<"desc" | "asc">(
+    initPrefs.sortDir === "asc" ? "asc" : "desc"
+  );
   const [includeArchived, setIncludeArchived] = useState(initPrefs.includeArchived ?? true);
   const [onlyWarm, setOnlyWarm] = useState(initPrefs.onlyWarm ?? false);
   const [expandedRootIds, setExpandedRootIds] = useState<Set<string>>(() => new Set());
+  const [expandedAllChildrenIds, setExpandedAllChildrenIds] = useState<Set<string>>(
+    () => new Set()
+  );
   const [showAllRows, setShowAllRows] = useState(false);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -97,7 +87,7 @@ export const ConversationExplorer = memo(function ConversationExplorer({
     writeStoredJson("agy_conv_explorer_prefs_v1", { sortBy, sortDir, includeArchived, onlyWarm });
   }, [sortBy, sortDir, includeArchived, onlyWarm]);
 
-  const handleToggleSort = (key: SortByKey) => {
+  const handleToggleSort = (key: ConversationSortKey) => {
     if (sortBy === key) {
       setSortDir((d) => (d === "desc" ? "asc" : "desc"));
     } else {
@@ -119,7 +109,7 @@ export const ConversationExplorer = memo(function ConversationExplorer({
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  // 1.1. 先归并子代理至主会话，再计算当前仍热会话数与筛选排序
+  // 1.1. 归并子代理与同线程运行，计算当前仍热集合、筛选排序与消耗占比上限
   const allGroups = useMemo(() => groupByMainConversation(conversations), [conversations]);
 
   const warmGroupIds = useMemo(() => {
@@ -127,7 +117,12 @@ export const ConversationExplorer = memo(function ConversationExplorer({
     const now = Date.now();
     for (const g of allGroups) {
       if (g.root.archived) continue;
-      const w = resolveLiveCacheWarmth(g.rolledLastModifiedAt, g.root.primaryModel, g.root.cacheTtl, now);
+      const w = resolveLiveCacheWarmth(
+        g.rolledLastModifiedAt,
+        g.root.primaryModel,
+        g.root.cacheTtl,
+        now
+      );
       if (w && (w.state === "warm" || w.state === "borderline")) {
         ids.add(g.root.conversationId);
       }
@@ -164,20 +159,39 @@ export const ConversationExplorer = memo(function ConversationExplorer({
       if (sortBy === "cost") return (b.rolledCostUsd - a.rolledCostUsd) * dir;
       if (sortBy === "calls") return (b.rolledCallCount - a.rolledCallCount) * dir;
       if (sortBy === "cacheRate") return (b.rolledCacheHitRate - a.rolledCacheHitRate) * dir;
-      return (new Date(b.rolledLastModifiedAt).getTime() - new Date(a.rolledLastModifiedAt).getTime()) * dir;
+      return (
+        (new Date(b.rolledLastModifiedAt).getTime() - new Date(a.rolledLastModifiedAt).getTime()) *
+        dir
+      );
     });
-  }, [allGroups, includeArchived, onlyWarm, warmGroupIds, selectedWorkspace, searchQuery, sortBy, sortDir]);
+  }, [
+    allGroups,
+    includeArchived,
+    onlyWarm,
+    warmGroupIds,
+    selectedWorkspace,
+    searchQuery,
+    sortBy,
+    sortDir,
+  ]);
+
+  const { maxTokens, maxCostUsd } = useMemo(() => {
+    let tokens = 0;
+    let cost = 0;
+    for (const g of filteredGroups) {
+      if (g.rolledTotalTokens > tokens) tokens = g.rolledTotalTokens;
+      if (g.rolledCostUsd > cost) cost = g.rolledCostUsd;
+    }
+    return { maxTokens: tokens, maxCostUsd: cost };
+  }, [filteredGroups]);
+
   const visibleGroups = showAllRows ? filteredGroups : filteredGroups.slice(0, INITIAL_VISIBLE_ROWS);
   const hiddenRowCount = Math.max(0, filteredGroups.length - visibleGroups.length);
+  const hasActiveFilter = Boolean(
+    searchQuery.trim() || selectedWorkspace || selectedModel || !includeArchived || onlyWarm
+  );
 
-  const hasActiveFilter = Boolean(searchQuery.trim() || selectedWorkspace || selectedModel || !includeArchived || onlyWarm);
-
-  /**
-   * 职责：切换指定主会话下 Subagent 折叠行的展开/收起状态。
-   * 参数：rootId — 顶层主会话 UUID。
-   */
   const toggleExpand = (rootId: string) => {
-    // 2.1. 复制集合并翻转目标 ID
     setExpandedRootIds((prev) => {
       const next = new Set(prev);
       if (next.has(rootId)) next.delete(rootId);
@@ -186,11 +200,28 @@ export const ConversationExplorer = memo(function ConversationExplorer({
     });
   };
 
+  const expandAllChildrenFor = (rootId: string) => {
+    setExpandedAllChildrenIds((prev) => {
+      const next = new Set(prev);
+      next.add(rootId);
+      return next;
+    });
+  };
+
+  const resetAllFilters = () => {
+    setSearchQuery("");
+    onWorkspaceChange("");
+    onModelChange("");
+    setIncludeArchived(true);
+    setOnlyWarm(false);
+  };
+
   return (
-    <Card className="gap-3 py-4">
-      <CardHeader className="space-y-3 px-5 pb-0">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
+    <Card className="gap-3 py-3.5 sm:py-4">
+      <CardHeader className="space-y-2.5 px-3.5 pb-0 sm:px-5">
+        {/* 顶行：标题计数 + 极简线性/加粗图标筛选控件 */}
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-2">
             <CardTitle className="text-[13px] font-semibold tracking-tight text-[var(--theme-text)]">
               主会话
             </CardTitle>
@@ -200,59 +231,100 @@ export const ConversationExplorer = memo(function ConversationExplorer({
             >
               {filteredGroups.length}
             </Badge>
+            {selectedWorkspace && (
+              <button
+                type="button"
+                onClick={() => onWorkspaceChange("")}
+                title="点击清除项目筛选"
+                className="theme-accent-pill inline-flex h-6 max-w-28 cursor-pointer items-center gap-1 rounded-md border px-2 text-[11px] font-medium"
+              >
+                <span className="truncate">{selectedWorkspace}</span>
+                <X className="size-3 shrink-0" />
+              </button>
+            )}
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setOnlyWarm((v) => !v)}
-              aria-pressed={onlyWarm}
-              title="一键筛出缓存大概率仍热的会话，趁热续聊避免重烧"
-              className={`inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium tabular-nums transition-colors ${
-                onlyWarm
-                  ? "border-emerald-500/45 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
-                  : "border-[var(--theme-border)] bg-[var(--theme-surface-solid)] text-[var(--theme-text-secondary)] hover:border-[var(--theme-border-strong)] hover:bg-[var(--theme-surface-elevated)]"
-              }`}
-            >
-              <span
-                className={`inline-block size-1.5 rounded-full ${
-                  warmGroupIds.size > 0
-                    ? "bg-emerald-500"
-                    : "bg-[var(--theme-text-muted)]/40"
-                }`}
-              />
-              <span>缓存仍热</span>
-              <span className="font-mono text-[11px] opacity-80">{warmGroupIds.size}</span>
-            </button>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <button
+                  type="button"
+                  onClick={() => setOnlyWarm((v) => !v)}
+                  aria-pressed={onlyWarm}
+                  aria-label={`仅看缓存仍热会话（当前 ${warmGroupIds.size} 条）`}
+                  className={`inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border px-2 text-xs tabular-nums transition-colors ${
+                    onlyWarm
+                      ? "border-emerald-500/45 bg-emerald-500/12 font-semibold text-emerald-700 dark:text-emerald-300"
+                      : "border-[var(--theme-border)] bg-[var(--theme-surface-solid)] text-[var(--theme-text-muted)] hover:border-[var(--theme-border-strong)] hover:text-[var(--theme-text)]"
+                  }`}
+                >
+                  <Flame
+                    className={`size-3.5 ${
+                      onlyWarm || warmGroupIds.size > 0
+                        ? "text-emerald-600 dark:text-emerald-400"
+                        : ""
+                    }`}
+                    strokeWidth={onlyWarm ? 2.4 : 1.75}
+                  />
+                  <span className="font-mono text-[11px]">{warmGroupIds.size}</span>
+                </button>
+              </TooltipTrigger>
+              <TooltipContent>
+                {onlyWarm
+                  ? "正在仅显示缓存仍热会话"
+                  : `仅看缓存仍热会话（当前 ${warmGroupIds.size} 条）`}
+              </TooltipContent>
+            </Tooltip>
+
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <button
+                  type="button"
+                  onClick={() => setIncludeArchived((v) => !v)}
+                  aria-pressed={!includeArchived}
+                  aria-label={includeArchived ? "隐藏已归档会话" : "显示已归档会话"}
+                  className={`inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg border transition-colors ${
+                    !includeArchived
+                      ? "theme-accent-pill"
+                      : "border-[var(--theme-border)] bg-[var(--theme-surface-solid)] text-[var(--theme-text-muted)] hover:border-[var(--theme-border-strong)] hover:text-[var(--theme-text)]"
+                  }`}
+                >
+                  <Archive className="size-3.5" strokeWidth={!includeArchived ? 2.3 : 1.75} />
+                </button>
+              </TooltipTrigger>
+              <TooltipContent>
+                {includeArchived ? "已含归档（点击隐藏）" : "已隐藏归档（点击恢复显示）"}
+              </TooltipContent>
+            </Tooltip>
+
             {hasActiveFilter && (
-              <Button
-                type="button"
-                variant="ghost"
-                size="xs"
-                onClick={() => {
-                  setSearchQuery("");
-                  onWorkspaceChange("");
-                  onModelChange("");
-                  setIncludeArchived(true);
-                  setOnlyWarm(false);
-                }}
-                className="theme-accent-text h-8 rounded-lg px-2.5 text-xs"
-              >
-                <RotateCcw className="size-3" />
-                重置
-              </Button>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    onClick={resetAllFilters}
+                    aria-label="重置全部筛选"
+                    className="theme-accent-text h-8 w-8 rounded-lg p-0"
+                  >
+                    <RotateCcw className="size-3.5" strokeWidth={2} />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>重置筛选</TooltipContent>
+              </Tooltip>
             )}
           </div>
         </div>
 
-        {/* 极简单行搜索栏（搜索框内置 `/` 快捷键提示；项目直点徽章筛选；排序直点表头） */}
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="relative min-w-[220px] flex-1">
+        {/* 单行搜索框 + 移动端紧凑排序条 */}
+        <div className="space-y-2">
+          <div className="relative">
             <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-[var(--theme-text-muted)]" />
             <Input
               ref={searchInputRef}
               aria-label="搜索会话、项目或 Prompt"
-              placeholder="搜索会话标题、项目或 Prompt..."
+              placeholder="搜索标题、项目或 Prompt"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               onKeyDown={(e) => {
@@ -279,460 +351,74 @@ export const ConversationExplorer = memo(function ConversationExplorer({
             )}
           </div>
 
-          {selectedWorkspace && (
-            <button
-              type="button"
-              onClick={() => onWorkspaceChange("")}
-              title="点击清除项目筛选"
-              className="theme-accent-pill inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium"
-            >
-              <span className="max-w-32 truncate">{selectedWorkspace}</span>
-              <X className="size-3" />
-            </button>
-          )}
-
-          <label className="flex h-8 shrink-0 cursor-pointer items-center gap-2 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-surface-solid)] px-2.5 text-xs text-[var(--theme-text-secondary)] select-none transition-colors hover:border-[var(--theme-border-strong)]">
-            <Switch
-              size="sm"
-              checked={includeArchived}
-              onCheckedChange={setIncludeArchived}
-              aria-label="显示已归档会话"
-            />
-            <span>归档</span>
-          </label>
+          <div
+            role="group"
+            aria-label="排序方式"
+            className="grid grid-cols-4 gap-1 rounded-lg bg-[var(--theme-surface-muted)]/70 p-0.5 md:hidden"
+          >
+            {MOBILE_SORT_OPTIONS.map((opt) => {
+              const active = sortBy === opt.key;
+              const SortIcon = sortDir === "desc" ? ArrowDown : ArrowUp;
+              return (
+                <button
+                  key={opt.key}
+                  type="button"
+                  onClick={() => handleToggleSort(opt.key)}
+                  aria-pressed={active}
+                  className={`inline-flex h-7 cursor-pointer items-center justify-center gap-0.5 rounded-md text-[11px] transition-colors ${
+                    active
+                      ? "bg-[var(--theme-surface-solid)] font-semibold text-[var(--theme-text)] shadow-xs"
+                      : "text-[var(--theme-text-muted)] hover:text-[var(--theme-text)]"
+                  }`}
+                >
+                  <span>{opt.label}</span>
+                  {active && <SortIcon className="size-3" strokeWidth={2.3} />}
+                </button>
+              );
+            })}
+          </div>
         </div>
       </CardHeader>
 
-      <CardContent className="px-5">
+      <CardContent className="px-3.5 sm:px-5">
         {filteredGroups.length === 0 ? (
           <div className="rounded-xl border border-dashed border-[var(--theme-border)] py-10 text-center text-xs text-[var(--theme-text-muted)]">
             暂无匹配会话
           </div>
         ) : (
-          <div className="overflow-hidden rounded-xl border border-[var(--theme-border)]">
-            <Table className="text-xs">
-              <TableHeader>
-                <TableRow className="border-b border-[var(--theme-border)] bg-[var(--theme-surface-muted)]/55 hover:bg-[var(--theme-surface-muted)]/55">
-                  <TableHead className="h-9 w-9 px-2 py-1 text-center text-[11px] font-medium text-[var(--theme-text-muted)]">
-                    明细
-                  </TableHead>
-                  <TableHead className="h-9 max-w-48 py-1 text-[11px] font-medium text-[var(--theme-text-muted)] lg:max-w-72">
-                    主会话
-                  </TableHead>
-                  <TableHead className="h-9 py-1 text-[11px] font-medium text-[var(--theme-text-muted)]">
-                    项目
-                  </TableHead>
-                  <TableHead className="h-9 py-1 text-[11px] font-medium text-[var(--theme-text-muted)]">
-                    主模型
-                  </TableHead>
-                  {(
-                    [
-                      { key: "calls", label: "轮数" },
-                      { key: "cacheRate", label: "新增 / 缓存 / 输出" },
-                      { key: "tokens", label: "总 Token" },
-                      { key: "cost", label: "成本" },
-                      { key: "recent", label: "活跃" },
-                    ] as const
-                  ).map((col) => {
-                    const active = sortBy === col.key;
-                    const Icon = sortDir === "desc" ? ArrowDown : ArrowUp;
-                    return (
-                      <TableHead
-                        key={col.key}
-                        className="h-9 py-1 text-right text-[11px] font-medium text-[var(--theme-text-muted)]"
-                      >
-                        <button
-                          type="button"
-                          onClick={() => handleToggleSort(col.key)}
-                          className={`inline-flex cursor-pointer items-center gap-0.5 transition-colors hover:text-[var(--theme-text)] ${
-                            active ? "theme-accent-text font-semibold" : ""
-                          }`}
-                        >
-                          <span>{col.label}</span>
-                          {active && <Icon className="size-3" />}
-                        </button>
-                      </TableHead>
-                    );
-                  })}
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {visibleGroups.map((group) => {
-                  const { root, children } = group;
-                  const hasSub = children.length > 0;
-                  const isExpanded = expandedRootIds.has(root.conversationId);
-                  const ctxHealth = !root.archived
-                    ? resolveContextHealth(
-                        root.latestContextUsed ?? root.peakContextUsed,
-                        root.contextLimit
-                      )
-                    : null;
-                  const rootTtl = root.cacheTtl;
-                  const liveWarmth = !root.archived
-                    ? resolveLiveCacheWarmth(group.rolledLastModifiedAt, root.primaryModel, rootTtl)
-                    : null;
+          <>
+            <ConversationMobileList
+              groups={visibleGroups}
+              sortBy={sortBy}
+              maxTokens={maxTokens}
+              maxCostUsd={maxCostUsd}
+              selectedWorkspace={selectedWorkspace}
+              expandedRootIds={expandedRootIds}
+              expandedAllChildrenIds={expandedAllChildrenIds}
+              onWorkspaceChange={onWorkspaceChange}
+              onToggleExpand={toggleExpand}
+              onExpandAllChildren={expandAllChildrenFor}
+              onInspectConversation={onInspectConversation}
+            />
 
-                  return (
-                    <Fragment key={root.conversationId}>
-                      {/* 顶层主会话行（宽松呼吸感，包含全部下属 Subagent 汇总值） */}
-                      <TableRow className="group border-[var(--theme-border)] transition-colors hover:bg-[var(--theme-row-hover)]">
-                        <TableCell className="w-9 px-2 py-2.5 text-center">
-                          <Button
-                            type="button"
-                            size="xs"
-                            variant="ghost"
-                            aria-label="查看会话详情"
-                            title="查看会话详情"
-                            onClick={() => onInspectConversation(root)}
-                            className="h-6 w-6 rounded-md p-0 text-[var(--theme-text-muted)] transition-colors group-hover:bg-[var(--theme-surface-elevated)] group-hover:text-[var(--theme-text)]"
-                          >
-                            <Eye className="size-3.5" />
-                          </Button>
-                        </TableCell>
-
-                        <TableCell className="max-w-48 py-2.5 lg:max-w-72">
-                          <div className="flex min-w-0 items-center gap-1.5">
-                            <Tooltip>
-                              <TooltipTrigger asChild>
-                                <button
-                                  type="button"
-                                  onClick={() => onInspectConversation(root)}
-                                  className="min-w-0 cursor-pointer truncate text-left font-medium text-[var(--theme-text)] transition-colors hover:text-[var(--theme-accent-ink)]"
-                                >
-                                  {root.title || `会话 ${root.conversationId.slice(0, 8)}`}
-                                </button>
-                              </TooltipTrigger>
-                              <TooltipContent className="max-w-sm">
-                                {root.firstPromptPreview || "点击查看单步明细"}
-                              </TooltipContent>
-                            </Tooltip>
-                            {hasSub && (
-                              <button
-                                type="button"
-                                onClick={() => toggleExpand(root.conversationId)}
-                                aria-expanded={isExpanded}
-                                aria-label={isExpanded ? "收起明细" : "展开明细"}
-                                className="inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded-md border border-[var(--theme-border)] bg-[var(--theme-surface-elevated)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--theme-text-secondary)] transition-colors hover:border-[var(--theme-border-strong)] hover:text-[var(--theme-text)]"
-                              >
-                                {isExpanded ? (
-                                  <ChevronDown className="size-3" />
-                                ) : (
-                                  <ChevronRight className="size-3" />
-                                )}
-                                {group.siblingRunCount > 1 && group.subagentChildCount > 0
-                                  ? `含 ${group.siblingRunCount} 次运行 · ${group.subagentChildCount} 子代理`
-                                  : group.siblingRunCount > 1
-                                    ? `含 ${group.siblingRunCount} 次运行`
-                                    : `含 ${children.length} 子代理`}
-                              </button>
-                            )}
-                            {ctxHealth && ctxHealth.level !== "ok" && (
-                              <Tooltip>
-                                <TooltipTrigger asChild>
-                                  <span
-                                    className={`inline-flex shrink-0 cursor-default items-center rounded-md px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums ${
-                                      ctxHealth.level === "high"
-                                        ? "bg-rose-500/12 text-rose-600 dark:text-rose-300"
-                                        : "bg-amber-500/12 text-amber-700 dark:text-amber-300"
-                                    }`}
-                                  >
-                                    ctx {formatTokens(ctxHealth.used)}
-                                  </span>
-                                </TooltipTrigger>
-                                <TooltipContent className="max-w-xs">
-                                  当前上下文 {formatTokens(ctxHealth.used)}
-                                  {ctxHealth.limit > 0
-                                    ? ` / ${formatTokens(ctxHealth.limit)} (${formatPercent(ctxHealth.ratio)})`
-                                    : ""}
-                                  {ctxHealth.level === "high"
-                                    ? "，会话已偏胖，空闲超 3–5 分钟或偶发驱逐重热代价很高，建议立即 /compact 或开新会话"
-                                    : "，建议本阶段收尾后 /compact 或开新会话"}
-                                </TooltipContent>
-                              </Tooltip>
-                            )}
-                            {root.archived && (
-                              <Badge
-                                variant="secondary"
-                                className="h-4 shrink-0 rounded px-1.5 text-[10px] text-[var(--theme-text-muted)]"
-                              >
-                                归档
-                              </Badge>
-                            )}
-                          </div>
-                        </TableCell>
-
-                        <TableCell className="py-2.5">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              root.workspaceName &&
-                              onWorkspaceChange(
-                                selectedWorkspace === root.workspaceName ? "" : root.workspaceName
-                              )
-                            }
-                            title={root.workspaceName ? "点击按该项目筛选" : undefined}
-                            className="inline-flex h-5.5 max-w-28 cursor-pointer items-center truncate rounded-md border border-[var(--theme-border)] bg-[var(--theme-surface-elevated)]/60 px-2 text-[11px] font-normal text-[var(--theme-text-secondary)] transition-colors hover:border-[var(--theme-border-strong)] hover:text-[var(--theme-text)]"
-                          >
-                            {root.workspaceName || "临时对话"}
-                          </button>
-                        </TableCell>
-
-                        <TableCell className="py-2.5 text-[var(--theme-text-secondary)]">
-                          <span
-                            title={root.primaryModel || "Unknown"}
-                            className="inline-flex items-center gap-1.5 truncate"
-                          >
-                            <span
-                              style={{
-                                backgroundColor: resolveModelStyle(root.primaryModel || "Unknown", 0)
-                                  .color,
-                              }}
-                              className="inline-block size-2 shrink-0 rounded-full"
-                            />
-                            <span className="truncate">{compactModelName(root.primaryModel)}</span>
-                            {group.allModels.length > 1 && (
-                              <Tooltip>
-                                <TooltipTrigger asChild>
-                                  <span className="cursor-default rounded bg-[var(--theme-surface-elevated)] px-1 font-mono text-[10px] text-[var(--theme-text-muted)]">
-                                    +{group.allModels.length - 1}
-                                  </span>
-                                </TooltipTrigger>
-                                <TooltipContent>
-                                  涉及模型：{group.allModels.join("、")}
-                                </TooltipContent>
-                              </Tooltip>
-                            )}
-                          </span>
-                        </TableCell>
-
-                        <TableCell className="py-2.5 text-right font-mono text-[var(--theme-text-secondary)] tabular-nums">
-                          {formatExactNumber(group.rolledCallCount)}
-                        </TableCell>
-
-                        <TableCell className="py-2.5 text-right font-mono text-[11px] text-[var(--theme-text-muted)] tabular-nums">
-                          {formatTokens(group.rolledInputTokens)} /{" "}
-                          {formatTokens(group.rolledCacheReadTokens)} /{" "}
-                          {formatTokens(group.rolledOutputTokens)}
-                          <span className="ml-1 font-medium text-emerald-600 dark:text-emerald-400">
-                            ({formatPercent(group.rolledCacheHitRate)})
-                          </span>
-                          {rootTtl &&
-                            (rootTtl.lastEventGapMs !== null || rootTtl.maxKeptGapMs !== null) && (
-                              <Tooltip>
-                                <TooltipTrigger asChild>
-                                  <span
-                                    className={`ml-1 inline-flex cursor-default items-center rounded px-1 py-0.5 font-mono text-[10px] font-medium ${
-                                      rootTtl.lastEventKind === "expired"
-                                        ? "bg-rose-500/12 text-rose-600 dark:text-rose-300"
-                                        : "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
-                                    }`}
-                                  >
-                                    {rootTtl.lastEventKind === "expired" &&
-                                    rootTtl.lastEventGapMs !== null
-                                      ? `失效 ${formatCompactGap(rootTtl.lastEventGapMs)}`
-                                      : `保活 ${formatCompactGap(rootTtl.lastEventGapMs ?? rootTtl.maxKeptGapMs)}`}
-                                  </span>
-                                </TooltipTrigger>
-                                <TooltipContent className="max-w-xs space-y-0.5 text-[11px]">
-                                  <div>
-                                    实测样本 {rootTtl.sampleCount} 笔 · 保活≤
-                                    {formatCompactGap(rootTtl.maxKeptGapMs)} · 失效中位{" "}
-                                    {formatCompactGap(
-                                      rootTtl.medianExpiredGapMs ?? rootTtl.minExpiredGapMs
-                                    )}
-                                  </div>
-                                  {rootTtl.lastEventKind && rootTtl.lastEventGapMs !== null && (
-                                    <div className="opacity-85">
-                                      上次事件：
-                                      {rootTtl.lastEventKind === "expired"
-                                        ? `空闲 ${formatCompactGap(rootTtl.lastEventGapMs)} 后缓存失效`
-                                        : `空闲 ${formatCompactGap(rootTtl.lastEventGapMs)} 仍保活`}
-                                      {rootTtl.lastEventAt
-                                        ? `（${formatDateTime(rootTtl.lastEventAt)}）`
-                                        : ""}
-                                    </div>
-                                  )}
-                                </TooltipContent>
-                              </Tooltip>
-                            )}
-                        </TableCell>
-
-                        <TableCell className="py-2.5 text-right font-mono font-semibold text-[var(--theme-text)] tabular-nums">
-                          <Tooltip>
-                            <TooltipTrigger asChild>
-                              <span className="cursor-default">
-                                {formatTokens(group.rolledTotalTokens)}
-                              </span>
-                            </TooltipTrigger>
-                            <TooltipContent>
-                              精确总计: {formatExactNumber(group.rolledTotalTokens)} tokens
-                            </TooltipContent>
-                          </Tooltip>
-                        </TableCell>
-
-                        <TableCell className="py-2.5 text-right font-mono font-medium text-[var(--theme-text-secondary)] tabular-nums">
-                          {formatUsd(group.rolledCostUsd)}
-                        </TableCell>
-
-                        <TableCell className="py-2.5 text-right text-[11px] text-[var(--theme-text-muted)] tabular-nums">
-                          <Tooltip>
-                            <TooltipTrigger asChild>
-                              <span className="inline-flex cursor-default items-center gap-1.5">
-                                {liveWarmth && liveWarmth.state !== "cold" && (
-                                  <span
-                                    className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                                      liveWarmth.state === "warm"
-                                        ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
-                                        : "bg-amber-500/12 text-amber-700 dark:text-amber-300"
-                                    }`}
-                                  >
-                                    {liveWarmth.state === "warm" ? "热" : "快冷"}
-                                  </span>
-                                )}
-                                <span>{formatRelativeTime(group.rolledLastModifiedAt)}</span>
-                              </span>
-                            </TooltipTrigger>
-                            <TooltipContent className="space-y-0.5 text-[11px]">
-                              <div>最近活跃：{formatDateTime(group.rolledLastModifiedAt)}</div>
-                              {liveWarmth && (
-                                <div>
-                                  已空闲 {formatCompactGap(liveWarmth.idleMs)} · 参考 TTL ~
-                                  {formatCompactGap(liveWarmth.refTtlMs)}（
-                                  {liveWarmth.state === "warm"
-                                    ? "预计缓存仍热"
-                                    : liveWarmth.state === "borderline"
-                                      ? "临近过期边界"
-                                      : "大概率已冷"}
-                                  ）
-                                </div>
-                              )}
-                            </TooltipContent>
-                          </Tooltip>
-                        </TableCell>
-                      </TableRow>
-
-                      {/* 展开后的主会话自身 + 各 Subagent 折叠子行 */}
-                      {hasSub && isExpanded && (
-                        <>
-                          <TableRow className="border-[var(--theme-border)]/70 bg-[var(--theme-surface-muted)]/35 text-[11px] hover:bg-[var(--theme-row-hover)]">
-                            <TableCell className="w-9 px-2 py-1.5 text-center">
-                              <Button
-                                type="button"
-                                size="xs"
-                                variant="ghost"
-                                aria-label="查看主会话步骤详情"
-                                title="查看步骤详情"
-                                onClick={() => onInspectConversation(root)}
-                                className="h-5 w-6 p-0 text-[var(--theme-text-muted)] hover:text-[var(--theme-text)]"
-                              >
-                                <Eye className="size-3" />
-                              </Button>
-                            </TableCell>
-                            <TableCell className="max-w-48 truncate py-1.5 pl-5 text-[var(--theme-text-secondary)] lg:max-w-72">
-                              {group.siblingRunCount > 1
-                                ? `├─ 最近运行${root.runTitle ? ` · ${root.runTitle}` : ""}`
-                                : "├─ 主会话自身消耗"}
-                            </TableCell>
-                            <TableCell className="py-1.5 text-[var(--theme-text-muted)]">-</TableCell>
-                            <TableCell
-                              title={root.primaryModel}
-                              className="py-1.5 text-[var(--theme-text-muted)]"
-                            >
-                              {compactModelName(root.primaryModel)}
-                            </TableCell>
-                            <TableCell className="py-1.5 text-right font-mono text-[var(--theme-text-muted)] tabular-nums">
-                              {root.callCount}
-                            </TableCell>
-                            <TableCell className="py-1.5 text-right font-mono text-[var(--theme-text-muted)] tabular-nums">
-                              {formatTokens(root.inputTokens)} / {formatTokens(root.cacheReadTokens)} /{" "}
-                              {formatTokens(root.outputTokens)}
-                            </TableCell>
-                            <TableCell className="py-1.5 text-right font-mono font-medium text-[var(--theme-text-secondary)] tabular-nums">
-                              {formatTokens(root.totalTokens)}
-                            </TableCell>
-                            <TableCell className="py-1.5 text-right font-mono text-[var(--theme-text-muted)] tabular-nums">
-                              {formatUsd(root.estimatedCostUsd)}
-                            </TableCell>
-                            <TableCell className="py-1.5 text-right text-[var(--theme-text-muted)] tabular-nums">
-                              {formatRelativeTime(root.lastModifiedAt)}
-                            </TableCell>
-                          </TableRow>
-
-                          {children.map((sub, idx) => {
-                            const branchChar = idx === children.length - 1 ? "└─" : "├─";
-                            const isSubagent = Boolean(sub.parentConversationId);
-                            const subLabel = isSubagent
-                              ? sub.agentName || `子代理 ${sub.conversationId.slice(0, 6)}`
-                              : sub.runTitle || `历史运行 ${formatDateTime(sub.lastModifiedAt).slice(5, 16)}`;
-                            return (
-                              <TableRow
-                                key={sub.conversationId}
-                                className="border-[var(--theme-border)]/70 bg-[var(--theme-surface-muted)]/35 text-[11px] hover:bg-[var(--theme-row-hover)]"
-                              >
-                                <TableCell className="w-9 px-2 py-1.5 text-center">
-                                  <Button
-                                    type="button"
-                                    size="xs"
-                                    variant="ghost"
-                                    aria-label={`查看 ${subLabel} 步骤详情`}
-                                    title="查看步骤详情"
-                                    onClick={() => onInspectConversation(sub)}
-                                    className="h-5 w-6 p-0 text-[var(--theme-text-muted)] hover:text-[var(--theme-text)]"
-                                  >
-                                    <Eye className="size-3" />
-                                  </Button>
-                                </TableCell>
-                                <TableCell className="max-w-48 truncate py-1.5 pl-5 text-[var(--theme-text-secondary)] lg:max-w-72">
-                                  <span className="inline-flex min-w-0 items-center gap-1.5">
-                                    <span className="shrink-0 font-mono text-[var(--theme-text-muted)]">
-                                      {branchChar}
-                                    </span>
-                                    {isSubagent ? (
-                                      <Bot className="size-3 shrink-0 text-violet-500" />
-                                    ) : (
-                                      <History className="size-3 shrink-0 text-sky-500" />
-                                    )}
-                                    <span className="truncate">{subLabel}</span>
-                                    <span className="shrink-0 font-mono text-[10px] text-[var(--theme-text-muted)]">
-                                      ({sub.conversationId.slice(0, 6)})
-                                    </span>
-                                  </span>
-                                </TableCell>
-                                <TableCell className="py-1.5 text-[var(--theme-text-muted)]">-</TableCell>
-                                <TableCell
-                                  title={sub.primaryModel}
-                                  className="py-1.5 text-[var(--theme-text-muted)]"
-                                >
-                                  {compactModelName(sub.primaryModel)}
-                                </TableCell>
-                                <TableCell className="py-1.5 text-right font-mono text-[var(--theme-text-muted)] tabular-nums">
-                                  {sub.callCount}
-                                </TableCell>
-                                <TableCell className="py-1.5 text-right font-mono text-[var(--theme-text-muted)] tabular-nums">
-                                  {formatTokens(sub.inputTokens)} / {formatTokens(sub.cacheReadTokens)} /{" "}
-                                  {formatTokens(sub.outputTokens)}
-                                </TableCell>
-                                <TableCell className="py-1.5 text-right font-mono font-medium text-[var(--theme-text-secondary)] tabular-nums">
-                                  {formatTokens(sub.totalTokens)}
-                                </TableCell>
-                                <TableCell className="py-1.5 text-right font-mono text-[var(--theme-text-muted)] tabular-nums">
-                                  {formatUsd(sub.estimatedCostUsd)}
-                                </TableCell>
-                                <TableCell className="py-1.5 text-right text-[var(--theme-text-muted)] tabular-nums">
-                                  {formatRelativeTime(sub.lastModifiedAt)}
-                                </TableCell>
-                              </TableRow>
-                            );
-                          })}
-                        </>
-                      )}
-                    </Fragment>
-                  );
-                })}
-              </TableBody>
-            </Table>
-          </div>
+            <ConversationDesktopTable
+              groups={visibleGroups}
+              sortBy={sortBy}
+              sortDir={sortDir}
+              maxTokens={maxTokens}
+              maxCostUsd={maxCostUsd}
+              selectedWorkspace={selectedWorkspace}
+              expandedRootIds={expandedRootIds}
+              expandedAllChildrenIds={expandedAllChildrenIds}
+              onToggleSort={handleToggleSort}
+              onWorkspaceChange={onWorkspaceChange}
+              onToggleExpand={toggleExpand}
+              onExpandAllChildren={expandAllChildrenFor}
+              onInspectConversation={onInspectConversation}
+            />
+          </>
         )}
+
         {hiddenRowCount > 0 && (
           <div className="mt-3 flex justify-center">
             <Button
@@ -742,7 +428,7 @@ export const ConversationExplorer = memo(function ConversationExplorer({
               onClick={() => setShowAllRows(true)}
               className="h-8 rounded-lg px-3.5 text-xs"
             >
-              展开剩余 {hiddenRowCount} 条主会话（共 {filteredGroups.length} 条）
+              展开剩余 {hiddenRowCount} 条（共 {filteredGroups.length} 条）
             </Button>
           </div>
         )}

@@ -8,7 +8,9 @@
 - `CacheTtlPanel.tsx`｜实测缓存 TTL 衰减曲线与各项目速览
 - `ModelCallChart.tsx`｜单次节点折线（消耗 / 缓存率含冷启动去噪 / TPS，含稀疏分段防跨图拉直与模型色彩去重器）
 - `ModelBreakdownCard.tsx`｜模型消耗分布与占比排行榜卡片（与 TPS 曲线组成 8:4 非对称 Bento 行）
-- `ConversationExplorer.tsx`｜主会话折叠表、表头直点排序、首屏分页展开与缓存仍热筛选
+- `ConversationExplorer.tsx`｜响应式主会话列表调度容器（搜索、极简图标筛选、移动端排序条与首屏分页展开）
+- `ConversationDesktopTable.tsx`｜主会话列表桌面端（>=768px）精简 6 列表格、消耗占比条与子行限流展开视图
+- `ConversationMobileList.tsx`｜主会话列表移动端（<768px）零横滑紧凑双行视图与共享图标原语
 - `ConversationDetailDialog.tsx`｜单会话缓存曲线、所属账号标记与逐轮倒序明细弹窗
 - `ResetCalendarPage.tsx`｜`/calendar` 配额重置月历与在线登记页（支持按账号切换）
 - `ThemeSwitcher.tsx`｜顶栏主题配色面板弹窗（经典原版默认 + 6 套精简色卡实时预览、浅色/深色/跟随系统、移动端视口安全定位）与一键明暗切换控件
