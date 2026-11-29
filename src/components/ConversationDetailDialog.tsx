@@ -1,7 +1,7 @@
 /**
- * Input: React 钩子、ConversationDetail/StepUsageRecord 类型、@/lib/format 工具、SvgChartPrimitives 共享绘图原语、resolveModelStyle 与 @/components/ui 组件。
- * Output: 导出 ConversationDetailDialog 单会话逐轮 LLM 推理时间线与单步缓存率折线图模态框组件。
- * Pos: 会话级单步 Token、缓存命中率变化曲线、上下文窗口、延迟与数据源溯源详情弹窗（src/components/ConversationDetailDialog.tsx）。
+ * Input: React 钩子、ConversationDetail/StepUsageRecord 类型、@/lib/format 与 @/lib/cacheTtl 工具、SvgChartPrimitives 共享绘图原语、ConversationStepList 与 @/components/ui 组件。
+ * Output: 导出 ConversationDetailDialog 单会话逐轮 LLM 推理时间线与触摸友好单步缓存率折线图模态框组件。
+ * Pos: 会话级单步 Token、缓存命中率变化曲线、上下文窗口、耗时与数据源溯源详情弹窗（src/components/ConversationDetailDialog.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { useEffect, useMemo, useState } from "react";
@@ -31,12 +31,13 @@ import {
   ChartFloatingTooltip,
   computeUniformTickIndices,
   formatPercentTick,
-  resolveHoverIndexFromMouse,
+  resolveHoverIndexFromClientX,
   SvgAreaGradients,
   SvgCrosshair,
   SvgGridAxes,
   useContainerWidth,
 } from "@/components/SvgChartPrimitives";
+import { ConversationStepList, formatShortToolName } from "@/components/ConversationStepList";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -46,37 +47,35 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table";
 
 const STEP_CHART_HEIGHT = 86;
 const STEP_PAD_LEFT = 42;
 const STEP_PAD_RIGHT = 12;
 const STEP_PAD_TOP = 10;
 const STEP_PAD_BOTTOM = 20;
+const TOP_TOOLS_COLLAPSED = 6;
 
 function ConversationCacheRateChart({
   steps,
+  annotations,
+  ttlSummary,
   overallCacheHitRate,
+  onSelectCallIndex,
 }: {
   steps: StepUsageRecord[];
+  annotations: StepCacheTtlAnnotation[];
+  ttlSummary: ReturnType<typeof analyzeStepCacheTtl>["summary"];
   overallCacheHitRate: number;
+  onSelectCallIndex: (callIndex: number) => void;
 }) {
   const { wrapRef, svgWidth } = useContainerWidth(true, 640);
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
 
   const chart = useMemo(() => {
     const { points, minRate, maxRate } = buildStepCacheRateSeries(steps);
-    const ttlAnalysis = analyzeStepCacheTtl(steps, false);
     const stepAnnMap = new Map<string, StepCacheTtlAnnotation>();
     steps.forEach((s, i) => {
-      stepAnnMap.set(`${s.callIndex}-${s.stepIndex}`, ttlAnalysis.annotations[i]);
+      stepAnnMap.set(`${s.callIndex}-${s.stepIndex}`, annotations[i]);
     });
     const allPercents = points.flatMap((p) => [p.stepRate * 100, p.cumulativeRate * 100]);
     const { minY, maxY } = computeAdaptivePercentBounds(allPercents);
@@ -119,9 +118,8 @@ function ConversationCacheRateChart({
       stepAreaD: buildAreaPath(stepPts, STEP_PAD_TOP + plotH),
       cumLineD: buildLinePath(cumPts),
       tickIndices: computeUniformTickIndices(plotted.length, plotW < 360 ? 3 : 6),
-      ttlSummary: ttlAnalysis.summary,
     };
-  }, [steps, svgWidth]);
+  }, [steps, annotations, svgWidth]);
 
   const active =
     hoveredIdx !== null && hoveredIdx >= 0 && hoveredIdx < chart.plotted.length
@@ -134,37 +132,37 @@ function ConversationCacheRateChart({
       <div className="mb-1 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11px]">
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
           <Percent className="size-3.5 shrink-0 text-emerald-500" />
-          <span className="font-semibold text-[var(--theme-text)]">
-            单步缓存命中率变化
-          </span>
+          <span className="font-semibold text-[var(--theme-text)]">单步缓存率</span>
           <span className="font-mono text-[10px] text-[var(--theme-text-muted)] tabular-nums">
-            均 {formatPercent(overallCacheHitRate)} · 范围 {formatPercent(chart.minRate)} ~{" "}
+            均 {formatPercent(overallCacheHitRate)} · {formatPercent(chart.minRate)}~
             {formatPercent(chart.maxRate)}
           </span>
-          {chart.ttlSummary.sampleCount > 0 && (
-            <span className="rounded bg-slate-200/70 px-1.5 py-0.5 font-mono text-[10px] text-slate-600 tabular-nums dark:bg-slate-800 dark:text-slate-300">
-              {chart.ttlSummary.maxKeptGapMs !== null
-                ? `保活≤${formatCompactGap(chart.ttlSummary.maxKeptGapMs)}`
+          {ttlSummary.sampleCount > 0 && (
+            <span className="rounded bg-[var(--theme-surface-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--theme-text-secondary)] tabular-nums">
+              {ttlSummary.maxKeptGapMs !== null
+                ? `保活≤${formatCompactGap(ttlSummary.maxKeptGapMs)}`
                 : "暂无保活"}
-              {chart.ttlSummary.expiredCount > 0
-                ? ` · 失效 ${chart.ttlSummary.expiredCount} 次(中位 ${formatCompactGap(chart.ttlSummary.medianExpiredGapMs ?? chart.ttlSummary.minExpiredGapMs)})`
+              {ttlSummary.expiredCount > 0
+                ? ` · 失效 ${ttlSummary.expiredCount} 次(中位 ${formatCompactGap(
+                    ttlSummary.medianExpiredGapMs ?? ttlSummary.minExpiredGapMs
+                  )})`
                 : ""}
             </span>
           )}
         </div>
-        <div className="flex items-center gap-3 text-[10px] text-slate-500 dark:text-slate-400">
+        <div className="hidden items-center gap-3 text-[10px] text-[var(--theme-text-muted)] sm:flex">
           <span className="inline-flex items-center gap-1">
             <span className="inline-block h-0.5 w-3 rounded-full bg-emerald-500" />
-            当步命中率
+            当步
           </span>
           <span className="inline-flex items-center gap-1">
             <span className="inline-block h-0.5 w-3 border-t-2 border-dashed border-sky-500" />
-            累计命中率
+            累计
           </span>
-          {chart.ttlSummary.expiredCount > 0 && (
+          {ttlSummary.expiredCount > 0 && (
             <span className="inline-flex items-center gap-1 text-rose-600 dark:text-rose-400">
               <span className="inline-block size-2 rounded-full bg-rose-500" />
-              TTL 失效
+              失效
             </span>
           )}
         </div>
@@ -172,13 +170,29 @@ function ConversationCacheRateChart({
 
       <div
         ref={wrapRef}
-        className="relative w-full select-none"
-        onMouseMove={(e) =>
+        className="relative w-full touch-pan-y select-none"
+        onPointerMove={(e) => {
+          if (e.pointerType === "touch" && e.buttons === 0) return;
           setHoveredIdx(
-            resolveHoverIndexFromMouse(e, STEP_PAD_LEFT, chart.plotW, chart.plotted.length)
-          )
-        }
-        onMouseLeave={() => setHoveredIdx(null)}
+            resolveHoverIndexFromClientX(e.clientX, e.currentTarget, STEP_PAD_LEFT, chart.plotW, chart.plotted.length)
+          );
+        }}
+        onPointerDown={(e) => {
+          const idx = resolveHoverIndexFromClientX(
+            e.clientX,
+            e.currentTarget,
+            STEP_PAD_LEFT,
+            chart.plotW,
+            chart.plotted.length
+          );
+          setHoveredIdx(idx);
+          if (idx !== null && chart.plotted[idx]) {
+            onSelectCallIndex(chart.plotted[idx].step.callIndex);
+          }
+        }}
+        onPointerLeave={(e) => {
+          if (e.pointerType === "mouse") setHoveredIdx(null);
+        }}
       >
         <svg
           width={svgWidth}
@@ -277,20 +291,20 @@ function ConversationCacheRateChart({
         </svg>
 
         {active && (
-          <ChartFloatingTooltip x={active.x} svgWidth={svgWidth} width={216} top={2} flipRatio={0.56}>
-            <div className="flex items-center justify-between gap-1 font-mono text-[10px] text-slate-400">
+          <ChartFloatingTooltip x={active.x} svgWidth={svgWidth} width={212} top={2} flipRatio={0.56}>
+            <div className="flex items-center justify-between gap-1 font-mono text-[10px] text-[var(--theme-text-muted)]">
               <span>#{active.step.callIndex + 1}</span>
               <span>{formatDateTime(active.step.timestamp)}</span>
             </div>
-            <div className="mt-0.5 flex items-center gap-1 truncate text-[10px] font-medium text-slate-600 dark:text-slate-300">
+            <div className="mt-0.5 flex items-center gap-1 truncate text-[10px] font-medium text-[var(--theme-text-secondary)]">
               <span
                 className="size-1.5 shrink-0 rounded-full"
                 style={{ backgroundColor: active.modelStyle.color }}
               />
-              <span className="truncate">{active.step.modelName}</span>
+              <span className="truncate">{stripModelBrandPrefix(active.step.modelName)}</span>
             </div>
-            <div className="mt-1 flex items-baseline justify-between border-t border-slate-100 pt-1 tabular-nums dark:border-slate-800">
-              <span className="text-slate-500">当步缓存率</span>
+            <div className="mt-1 flex items-baseline justify-between border-t border-[var(--theme-border)] pt-1 tabular-nums">
+              <span className="text-[var(--theme-text-muted)]">当步缓存率</span>
               <span
                 className={
                   active.stepRate < 0.5
@@ -302,28 +316,41 @@ function ConversationCacheRateChart({
               </span>
             </div>
             <div className="flex items-baseline justify-between text-[10px] tabular-nums">
-              <span className="text-slate-400">累计至今</span>
+              <span className="text-[var(--theme-text-muted)]">累计至今</span>
               <span className="font-mono font-medium text-sky-600 dark:text-sky-400">
                 {formatPercent(active.cumulativeRate)}
               </span>
             </div>
-            <div className="mt-0.5 flex items-center justify-between text-[10px] text-slate-400 tabular-nums">
-              <span>读缓存 {formatTokens(active.step.cacheReadTokens)}</span>
-              <span>新输入 {formatTokens(active.step.inputTokens)}</span>
+            <div className="mt-0.5 flex items-center justify-between text-[10px] text-[var(--theme-text-muted)] tabular-nums">
+              <span>缓 {formatTokens(active.step.cacheReadTokens)}</span>
+              <span>新 {formatTokens(active.step.inputTokens)}</span>
+              <span className="font-semibold text-[var(--theme-text)]">
+                {formatUsd(active.step.estimatedCostUsd)}
+              </span>
             </div>
             {active.ttl.gapMs !== null && (
-              <div className="mt-0.5 flex items-center justify-between border-t border-slate-100 pt-0.5 text-[10px] tabular-nums dark:border-slate-800">
-                <span className="text-slate-400">距上步 +{formatCompactGap(active.ttl.gapMs)}</span>
+              <div className="mt-0.5 flex items-center justify-between border-t border-[var(--theme-border)] pt-0.5 text-[10px] tabular-nums">
+                <span className="text-[var(--theme-text-muted)]">
+                  距上步 +{formatCompactGap(active.ttl.gapMs)}
+                </span>
                 <span
                   className={
                     active.ttl.status === "expired"
                       ? "font-semibold text-rose-600 dark:text-rose-400"
                       : active.ttl.status === "kept"
                         ? "font-medium text-emerald-600 dark:text-emerald-400"
-                        : "text-slate-400"
+                        : "text-[var(--theme-text-muted)]"
                   }
                 >
-                  {active.ttl.status === "expired" ? "TTL 失效" : active.ttl.status === "kept" ? "缓存保活" : active.ttl.status === "compacted" ? "上下文压缩" : active.ttl.status === "model-switch" ? "切换模型" : "连续调用"}
+                  {active.ttl.status === "expired"
+                    ? "TTL 失效"
+                    : active.ttl.status === "kept"
+                      ? "缓存保活"
+                      : active.ttl.status === "compacted"
+                        ? "上下文压缩"
+                        : active.ttl.status === "model-switch"
+                          ? "切换模型"
+                          : "连续调用"}
                 </span>
               </div>
             )}
@@ -352,12 +379,16 @@ export function ConversationDetailDialog({
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
+  const [showAllTools, setShowAllTools] = useState(false);
+  const [focusedCallIndex, setFocusedCallIndex] = useState<number | null>(null);
 
   useEffect(() => {
     if (!open || !conversationId) return;
     let cancelled = false;
     setLoading(true);
     setErrorMsg(null);
+    setShowAllTools(false);
+    setFocusedCallIndex(null);
 
     const sourceQuery =
       sourceId && sourceId !== "all" ? `?source=${encodeURIComponent(sourceId)}` : "";
@@ -390,6 +421,11 @@ export function ConversationDetailDialog({
     return Object.entries(detail.toolUsageCounts).sort((a, b) => b[1] - a[1]);
   }, [detail]);
 
+  const ttlAnalysis = useMemo(
+    () => (detail ? analyzeStepCacheTtl(detail.steps, false) : null),
+    [detail]
+  );
+
   const modelCostSplit = useMemo(() => {
     if (!detail) return [];
     const map = new Map<string, number>();
@@ -400,7 +436,9 @@ export function ConversationDetailDialog({
     return [...map.entries()].sort((a, b) => b[1] - a[1]);
   }, [detail]);
 
-  // 2.1. 渲染受控弹窗主体（高密度压缩头部 + 竖屏整页可滑防明细被挤扁 + 宽屏表内独立滚动）
+  const visibleTools = showAllTools ? sortedTools : sortedTools.slice(0, TOP_TOOLS_COLLAPSED);
+  const hiddenToolCount = Math.max(0, sortedTools.length - visibleTools.length);
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="flex max-h-[92vh] w-[calc(100vw-1rem)] max-w-[calc(100vw-1rem)] flex-col gap-2 overflow-hidden p-3 sm:w-[calc(100vw-2rem)] sm:max-w-6xl sm:p-4">
@@ -420,7 +458,7 @@ export function ConversationDetailDialog({
             {detail && (detail.nestingDepth > 0 || Boolean(detail.parentConversationId)) && (
               <Badge className="h-4 bg-violet-600 px-1.5 text-[10px] text-white dark:bg-violet-500">
                 <Bot className="size-3" />
-                Subagent {detail.agentName ? `· ${detail.agentName}` : `(L${detail.nestingDepth})`}
+                {detail.agentName || `L${detail.nestingDepth}`}
               </Badge>
             )}
             {detail?.archived && (
@@ -428,19 +466,17 @@ export function ConversationDetailDialog({
                 归档
               </Badge>
             )}
-            <DialogDescription className="flex flex-wrap items-center gap-x-2 font-mono text-[11px] text-slate-400">
-              <span>{conversationId ? conversationId.slice(0, 8) : "-"}</span>
-              {detail?.workspaceName && <span>· {detail.workspaceName}</span>}
-              {detail?.parentConversationId && (
-                <span>· 父 {detail.parentConversationId.slice(0, 8)}</span>
-              )}
+            <DialogDescription className="flex flex-wrap items-center gap-x-1.5 font-mono text-[11px] text-[var(--theme-text-muted)]">
+              {detail?.workspaceName && <span>{detail.workspaceName}</span>}
+              {detail?.primaryModel && <span>· {stripModelBrandPrefix(detail.primaryModel)}</span>}
+              <span>· {conversationId ? conversationId.slice(0, 8) : "-"}</span>
             </DialogDescription>
           </div>
         </DialogHeader>
 
         {loading ? (
-          <div className="flex h-48 flex-col items-center justify-center gap-2 text-slate-500">
-            <Loader2 className="size-5 animate-spin text-indigo-500" />
+          <div className="flex h-48 flex-col items-center justify-center gap-2 text-[var(--theme-text-muted)]">
+            <Loader2 className="size-5 animate-spin text-[var(--theme-accent)]" />
             <span className="text-xs">加载中...</span>
           </div>
         ) : errorMsg ? (
@@ -457,54 +493,61 @@ export function ConversationDetailDialog({
               重试
             </Button>
           </div>
-        ) : detail ? (
-          <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-2 overflow-y-auto lg:overflow-hidden">
-            {/* 极简压缩汇总条（竖屏紧凑不占高，宽屏一字排开） */}
+        ) : detail && ttlAnalysis ? (
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-2 overflow-y-auto md:overflow-hidden">
+            {/* 响应式汇总格（移动端 2x2 对齐，桌面端单行平铺；金额深色加粗为主） */}
             {(() => {
               const ctx = resolveContextHealth(
                 detail.latestContextUsed ?? detail.peakContextUsed,
                 detail.contextLimit
               );
               return (
-                <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 rounded-md border border-[var(--theme-border)] bg-[var(--theme-surface-muted)]/60 px-2.5 py-1.5 text-[11px] tabular-nums">
-                  <span title={`精确总计: ${formatExactNumber(detail.totalTokens)}`}>
-                    <span className="text-slate-400">总 </span>
-                    <strong className="font-semibold">{formatTokens(detail.totalTokens)}</strong>
-                    <span className="text-slate-400"> ({detail.steps.length}轮)</span>
-                  </span>
-                  <span>
-                    <span className="text-slate-400">缓存 </span>
-                    <strong className="font-semibold text-emerald-600 dark:text-emerald-400">
+                <div className="grid shrink-0 grid-cols-2 gap-x-3 gap-y-1.5 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-surface-muted)]/60 px-2.5 py-2 text-[11px] tabular-nums md:flex md:flex-wrap md:items-center md:gap-x-4 md:py-1.5">
+                  <div
+                    className="flex items-baseline gap-1.5"
+                    title={
+                      modelCostSplit.length > 0
+                        ? modelCostSplit.map(([m, c]) => `${m}: ${formatUsd(c)}`).join(" · ")
+                        : undefined
+                    }
+                  >
+                    <strong className="font-mono text-[13px] font-semibold text-[var(--theme-text)]">
+                      {formatUsd(detail.estimatedCostUsd)}
+                    </strong>
+                    <span
+                      title={`精确总计: ${formatExactNumber(detail.totalTokens)}`}
+                      className="font-mono text-[10.5px] text-[var(--theme-text-muted)]"
+                    >
+                      {formatTokens(detail.totalTokens)} · {detail.steps.length}轮
+                    </span>
+                  </div>
+
+                  <div className="flex items-baseline justify-end gap-1 md:justify-start">
+                    <span className="text-[var(--theme-text-muted)]">缓存</span>
+                    <strong className="font-mono font-semibold text-emerald-600 dark:text-emerald-400">
                       {formatPercent(detail.cacheHitRate)}
                     </strong>
-                    <span className="text-slate-400"> 省{formatUsd(detail.cacheSavedUsd)}</span>
-                  </span>
-                  <span>
-                    <span className="text-slate-400">输出 </span>
-                    <strong>
-                      {formatTokens(detail.thinkingTokens)}/{formatTokens(detail.responseTokens)}
-                    </strong>
-                  </span>
-                  <span>
-                    <span className="text-slate-400">上下文 </span>
+                    <span className="font-mono text-[10px] text-[var(--theme-text-muted)]">
+                      省{formatUsd(detail.cacheSavedUsd)}
+                    </span>
+                  </div>
+
+                  <div className="flex items-baseline gap-1">
+                    <span className="text-[var(--theme-text-muted)]">上下文</span>
                     <strong
-                      className={
+                      className={`font-mono ${
                         !detail.archived && ctx.level === "high"
                           ? "text-rose-600 dark:text-rose-400"
                           : !detail.archived && ctx.level === "warn"
                             ? "text-amber-600 dark:text-amber-400"
-                            : ""
-                      }
+                            : "text-[var(--theme-text)]"
+                      }`}
                     >
                       {formatTokens(ctx.used)}
                     </strong>
-                    <span className="text-slate-400">
-                      {" "}
-                      (峰{formatTokens(detail.peakContextUsed)} · {formatDurationMs(detail.totalLatencyMs)})
-                    </span>
                     {!detail.archived && ctx.level !== "ok" && (
                       <span
-                        className={`ml-1 rounded px-1 py-0.2 text-[10px] font-medium ${
+                        className={`rounded px-1 text-[9.5px] font-medium ${
                           ctx.level === "high"
                             ? "bg-rose-500/12 text-rose-600 dark:text-rose-400"
                             : "bg-amber-500/12 text-amber-600 dark:text-amber-400"
@@ -513,168 +556,76 @@ export function ConversationDetailDialog({
                         /compact
                       </span>
                     )}
-                  </span>
-                  <span
-                    className="ml-auto"
-                    title={
-                      modelCostSplit.length > 0
-                        ? modelCostSplit.map(([m, c]) => `${m}: ${formatUsd(c)}`).join(" · ")
-                        : undefined
-                    }
-                  >
-                    <strong className="font-semibold text-amber-600 dark:text-amber-400">
-                      {formatUsd(detail.estimatedCostUsd)}
-                    </strong>
-                    <span className="ml-1 text-slate-400">
-                      {stripModelBrandPrefix(detail.primaryModel)}
+                  </div>
+
+                  <div className="flex items-baseline justify-end gap-1 font-mono text-[10.5px] text-[var(--theme-text-muted)] md:ml-auto">
+                    <span>
+                      思{formatTokens(detail.thinkingTokens)} / 回
+                      {formatTokens(detail.responseTokens)}
                     </span>
-                  </span>
+                    <span className="hidden sm:inline">
+                      · {formatDurationMs(detail.totalLatencyMs)}
+                    </span>
+                  </div>
                 </div>
               );
             })()}
 
-            {/* 单行可横滑工具频次条（不再折行占竖屏高度） */}
+            {/* 收敛工具频次芯片条（默认 Top 6 + 一键展开，彻底告别 2300px 横滚条） */}
             {sortedTools.length > 0 && (
-              <div className="flex shrink-0 items-center gap-1 overflow-x-auto pb-0.5 text-[11px]">
-                <Wrench className="size-3 shrink-0 text-slate-400" />
-                {sortedTools.map(([name, count]) => (
+              <div className="flex shrink-0 flex-wrap items-center gap-1 text-[11px]">
+                <Wrench className="size-3 shrink-0 text-[var(--theme-text-muted)]" />
+                {visibleTools.map(([name, count]) => (
                   <Badge
                     key={name}
                     variant="secondary"
-                    className="h-4 shrink-0 px-1.5 font-mono text-[10px] tabular-nums"
+                    title={name}
+                    className="h-4.5 max-w-36 shrink-0 truncate px-1.5 font-mono text-[10px] tabular-nums"
                   >
-                    {name}×{count}
+                    {formatShortToolName(name)}×{count}
                   </Badge>
                 ))}
+                {hiddenToolCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAllTools(true)}
+                    className="theme-accent-text cursor-pointer rounded px-1.5 py-0.5 font-mono text-[10px] font-medium hover:underline"
+                  >
+                    +{hiddenToolCount}
+                  </button>
+                )}
+                {showAllTools && sortedTools.length > TOP_TOOLS_COLLAPSED && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAllTools(false)}
+                    className="cursor-pointer rounded px-1.5 py-0.5 text-[10px] text-[var(--theme-text-muted)] hover:text-[var(--theme-text)]"
+                  >
+                    收起
+                  </button>
+                )}
               </div>
             )}
 
-            {/* 会话逐轮 Prompt 缓存命中率折线图 */}
+            {/* 会话逐轮 Prompt 缓存命中率折线图（点击/触摸定位具体轮次） */}
             {detail.steps.length > 0 && (
               <ConversationCacheRateChart
                 key={detail.conversationId}
                 steps={detail.steps}
+                annotations={ttlAnalysis.annotations}
+                ttlSummary={ttlAnalysis.summary}
                 overallCacheHitRate={detail.cacheHitRate}
+                onSelectCallIndex={(callIdx) => setFocusedCallIndex(callIdx)}
               />
             )}
 
-            {/* 竖屏保证充足高度可顺滑滚动，宽屏自适应剩余高度独立滚动，逐轮默认倒序（最新在前） */}
-            <div className="min-h-[300px] min-w-0 flex-1 overflow-auto rounded-lg border border-[var(--theme-border)] lg:min-h-0 [&_[data-slot=table-container]]:overflow-visible">
-              <Table>
-                <TableHeader className="sticky top-0 z-10 bg-[var(--theme-surface-elevated)]">
-                  <TableRow className="border-[var(--theme-border)] bg-[var(--theme-surface-elevated)] hover:bg-[var(--theme-surface-elevated)]">
-                    <TableHead>轮次 ↓</TableHead>
-                    <TableHead>时间</TableHead>
-                    <TableHead>模型</TableHead>
-                    <TableHead className="text-right">新增输入</TableHead>
-                    <TableHead className="text-right">缓存读取</TableHead>
-                    <TableHead className="text-right">思考</TableHead>
-                    <TableHead className="text-right">回复</TableHead>
-                    <TableHead className="text-right">上下文水位</TableHead>
-                    <TableHead className="text-right">耗时 / TPS</TableHead>
-                    <TableHead className="text-right">成本</TableHead>
-                    <TableHead>触发工具</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {(() => {
-                    const stepTtlAnns = analyzeStepCacheTtl(detail.steps, false).annotations;
-                    return detail.steps
-                      .map((step, idx) => ({ step, ann: stepTtlAnns[idx] }))
-                      .reverse()
-                      .map(({ step, ann }) => (
-                        <TableRow
-                          key={`${step.callIndex}-${step.stepIndex}`}
-                          className="border-slate-200/60 text-xs dark:border-slate-800/70"
-                        >
-                          <TableCell
-                            title={step.stepIndex > 0 ? `底层轨迹步号 S${step.stepIndex}` : undefined}
-                            className="font-mono tabular-nums"
-                          >
-                            #{step.callIndex + 1}
-                          </TableCell>
-                          <TableCell className="font-mono text-slate-500 tabular-nums dark:text-slate-400">
-                            <div className="flex items-center gap-1.5 whitespace-nowrap">
-                              <span>{formatDateTime(step.timestamp)}</span>
-                              {ann && ann.gapMs !== null && (ann.status === "expired" || ann.status === "compacted" || ann.gapMs >= 60_000) && (
-                                <span
-                                  className={`rounded px-1 py-0.2 text-[10px] font-medium ${
-                                    ann.status === "expired"
-                                      ? "bg-rose-500/12 text-rose-600 dark:bg-rose-500/20 dark:text-rose-300"
-                                      : ann.status === "compacted"
-                                        ? "bg-violet-500/12 text-violet-600 dark:bg-violet-500/20 dark:text-violet-300"
-                                        : ann.status === "kept"
-                                          ? "bg-emerald-500/12 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300"
-                                          : "bg-slate-200/70 text-slate-500 dark:bg-slate-800 dark:text-slate-400"
-                                  }`}
-                                >
-                                  {ann.status === "expired" ? `失效 +${formatCompactGap(ann.gapMs)}` : ann.status === "compacted" ? `压缩 +${formatCompactGap(ann.gapMs)}` : ann.status === "model-switch" ? `切模 +${formatCompactGap(ann.gapMs)}` : `+${formatCompactGap(ann.gapMs)}`}
-                                </span>
-                              )}
-                            </div>
-                          </TableCell>
-                      <TableCell className="font-medium">{step.modelName}</TableCell>
-                      <TableCell className="text-right text-indigo-600 tabular-nums dark:text-indigo-400">
-                        {formatTokens(step.inputTokens)}
-                      </TableCell>
-                      <TableCell className="text-right text-emerald-600 tabular-nums dark:text-emerald-400">
-                        {formatTokens(step.cacheReadTokens)}
-                      </TableCell>
-                      <TableCell className="text-right text-violet-600 tabular-nums dark:text-violet-400">
-                        {formatTokens(step.thinkingTokens)}
-                      </TableCell>
-                      <TableCell className="text-right text-amber-600 tabular-nums dark:text-amber-400">
-                        {formatTokens(step.responseTokens)}
-                      </TableCell>
-                      <TableCell className="text-right text-slate-600 tabular-nums dark:text-slate-300">
-                        {formatTokens(step.contextUsed)}
-                        {step.contextLimit > 0 ? ` / ${formatTokens(step.contextLimit)}` : ""}
-                      </TableCell>
-                      <TableCell
-                        className="text-right text-slate-500 tabular-nums dark:text-slate-400"
-                        title={
-                          step.latencyMs > 0
-                            ? `首包 TTFT ${formatDurationMs(step.ttftMs)} + 流式 ${formatDurationMs(Math.max(0, step.latencyMs - step.ttftMs))}`
-                            : undefined
-                        }
-                      >
-                        {formatDurationMs(step.latencyMs)}
-                        {step.latencyMs > 0 && step.outputTokens > 0
-                          ? ` · ${(step.outputTokens / (step.latencyMs / 1000)).toFixed(1)}/s`
-                          : ""}
-                      </TableCell>
-                      <TableCell className="text-right font-medium tabular-nums">
-                        {formatUsd(step.estimatedCostUsd)}
-                      </TableCell>
-                      <TableCell>
-                        <div className="flex flex-wrap gap-1">
-                          {step.toolNames.length === 0 ? (
-                            <span className="text-slate-400">-</span>
-                          ) : (
-                            (() => {
-                              const counts = new Map<string, number>();
-                              for (const t of step.toolNames) {
-                                counts.set(t, (counts.get(t) ?? 0) + 1);
-                              }
-                              return [...counts.entries()].map(([t, cnt]) => (
-                                <Badge
-                                  key={t}
-                                  variant="secondary"
-                                  className="h-4 px-1 font-mono text-[10px] tabular-nums"
-                                >
-                                  {cnt > 1 ? `${t} ×${cnt}` : t}
-                                </Badge>
-                              ));
-                            })()
-                          )}
-                        </div>
-                      </TableCell>
-                        </TableRow>
-                      ));
-                  })()}
-                </TableBody>
-              </Table>
-            </div>
+            {/* 响应式步骤明细列表（移动端零横滑卡片 + 桌面端零横滑表格 + 快筛 + 分页） */}
+            <ConversationStepList
+              key={`${detail.conversationId}-${detail.steps.length}`}
+              steps={detail.steps}
+              annotations={ttlAnalysis.annotations}
+              focusedCallIndex={focusedCallIndex}
+              onClearFocus={() => setFocusedCallIndex(null)}
+            />
           </div>
         ) : null}
       </DialogContent>

@@ -5,7 +5,7 @@
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { lazy, startTransition, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Activity, AlertCircle, CalendarDays } from "lucide-react";
+import { Activity, AlertCircle, ArrowUp, CalendarDays, List } from "lucide-react";
 import type {
   ConversationUsageSummary,
   DashboardSummaryPayload,
@@ -150,14 +150,28 @@ function resolveInitialCycle(): QuotaCycleMode {
  * 返回值：React 根视图节点。
  */
 export function App() {
-  // 0. 独立重置日历页面路由（按需懒加载，不占主看板首包体积）
-  if (typeof window !== "undefined" && window.location.pathname.replace(/\/+$/, "") === "/calendar") {
-    return (
-      <Suspense fallback={<div className="py-16 text-center text-xs text-slate-400">正在加载重置日历...</div>}>
-        <ResetCalendarPage />
-      </Suspense>
-    );
-  }
+  // 0. 同页 SPA 路由状态（主看板 <-> /calendar 重置日历无缝切换，不新开标签页）
+  const [pathname, setPathname] = useState<string>(() =>
+    typeof window !== "undefined" ? window.location.pathname.replace(/\/+$/, "") : ""
+  );
+  useEffect(() => {
+    const onPop = () => setPathname(window.location.pathname.replace(/\/+$/, ""));
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
+  const navigateTo = useCallback((nextUrl: string) => {
+    window.history.pushState(null, "", nextUrl);
+    setPathname(new URL(nextUrl, window.location.origin).pathname.replace(/\/+$/, ""));
+    window.scrollTo({ top: 0 });
+  }, []);
+  const isCalendarRoute = pathname === "/calendar";
+  const [pastTop, setPastTop] = useState(false);
+  useEffect(() => {
+    const onScroll = () => setPastTop(window.scrollY > 420);
+    onScroll();
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => window.removeEventListener("scroll", onScroll);
+  }, []);
 
   // 0.1. 筛选、主题与详情弹窗状态（配额池、项目、节点窗口与周期均持久化至 localStorage）
   const initViewPrefs = useMemo(
@@ -321,31 +335,20 @@ export function App() {
     [selectedSource, cycle, selectedWorkspace, selectedModel, nodeLimitParam]
   );
 
-  // 1.2. 筛选条件变化时立即拉取；仅在前台可见时 10 秒轮询（命中 ETag 304 零重绘），切回标签页瞬时刷新
+  // 1.2. 筛选变化即拉取；仅在前台可见且位于主看板时 10 秒轮询
   useEffect(() => {
+    if (isCalendarRoute) return;
     void fetchSummary(false);
-    return () => {
-      abortRef.current?.abort();
-    };
-  }, [fetchSummary]);
+    return () => { abortRef.current?.abort(); };
+  }, [fetchSummary, isCalendarRoute]);
 
   useEffect(() => {
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === "visible") {
-        void fetchSummary(false);
-      }
-    }, 10_000);
-    const onVisible = () => {
-      if (document.visibilityState === "visible") {
-        void fetchSummary(false);
-      }
-    };
-    document.addEventListener("visibilitychange", onVisible);
-    return () => {
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", onVisible);
-    };
-  }, [fetchSummary]);
+    if (isCalendarRoute) return;
+    const poll = () => { if (document.visibilityState === "visible") void fetchSummary(false); };
+    const timer = window.setInterval(poll, 10_000);
+    document.addEventListener("visibilitychange", poll);
+    return () => { window.clearInterval(timer); document.removeEventListener("visibilitychange", poll); };
+  }, [fetchSummary, isCalendarRoute]);
 
   // 1.2.1. 首屏加载完成后空闲静默预热其余核心配额池缓存，实现 1/2/3 快捷键 0ms 瞬切
   const hasSummary = summary !== null;
@@ -441,6 +444,14 @@ export function App() {
     setSelectedSource(nextSource);
     setSelectedWorkspace("");
   }, []);
+
+  if (isCalendarRoute) {
+    return (
+      <Suspense fallback={<div className="py-16 text-center text-xs text-[var(--theme-text-muted)]">正在加载重置日历...</div>}>
+        <ResetCalendarPage onNavigateHome={() => navigateTo("/")} />
+      </Suspense>
+    );
+  }
 
   return (
     <TooltipProvider delayDuration={150}>
@@ -571,20 +582,16 @@ export function App() {
                         variant="secondary"
                         className={
                           summary.quotaWindow.isIdleReset
-                            ? "h-7 cursor-default gap-1.5 rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-2.5 text-[11px] font-medium text-emerald-700 tabular-nums dark:text-emerald-300"
-                            : "theme-accent-pill h-7 cursor-default gap-1.5 rounded-lg border px-2.5 text-[11px] font-medium tabular-nums"
+                            ? "h-7 shrink-0 cursor-default gap-1 rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-2 text-[11px] font-medium text-emerald-700 tabular-nums sm:px-2.5 dark:text-emerald-300"
+                            : "theme-accent-pill h-7 shrink-0 cursor-default gap-1 rounded-lg border px-2 text-[11px] font-medium tabular-nums sm:px-2.5"
                         }
                       >
-                        <span
-                          className={`size-1.5 rounded-full ${
-                            summary.quotaWindow.isIdleReset
-                              ? "bg-emerald-500"
-                              : "bg-[var(--theme-accent)]"
-                          }`}
-                        />
-                        {summary.quotaWindow.isIdleReset
-                          ? "已重置·待触发"
-                          : `${formatCycleCountdown(summary.quotaWindow.resetsInMs)}后重置`}
+                        <span className={`size-1.5 rounded-full ${summary.quotaWindow.isIdleReset ? "bg-emerald-500" : "bg-[var(--theme-accent)]"}`} />
+                        {summary.quotaWindow.isIdleReset ? (
+                          <><span className="sm:hidden">已重置</span><span className="hidden sm:inline">已重置·待触发</span></>
+                        ) : (
+                          <><span>{formatCycleCountdown(summary.quotaWindow.resetsInMs)}</span><span className="hidden sm:inline">后重置</span></>
+                        )}
                       </Badge>
                     </TooltipTrigger>
                     <TooltipContent>
@@ -608,13 +615,13 @@ export function App() {
                     className="h-7 w-7 shrink-0 rounded-lg p-0 sm:h-8 sm:w-8"
                   >
                     <a
-                      href={
-                        selectedSource && selectedSource !== "all"
-                          ? `/calendar?source=${encodeURIComponent(selectedSource)}`
-                          : "/calendar"
-                      }
-                      target="_blank"
-                      rel="noopener noreferrer"
+                      href={selectedSource && selectedSource !== "all" ? `/calendar?source=${encodeURIComponent(selectedSource)}` : "/calendar"}
+                      onClick={(e) => {
+                        if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                          e.preventDefault();
+                          navigateTo(selectedSource && selectedSource !== "all" ? `/calendar?source=${encodeURIComponent(selectedSource)}` : "/calendar");
+                        }
+                      }}
                       aria-label="打开重置日历与登记页"
                     >
                       <CalendarDays className="size-3.5 text-[var(--theme-text-secondary)]" />
@@ -630,7 +637,7 @@ export function App() {
         </header>
 
         {/* 分层 Bento 仪表盘内容区 */}
-        <main className="mx-auto max-w-[1320px] space-y-4 px-4 py-4 sm:px-6 sm:py-5">
+        <main className="mx-auto max-w-[1320px] space-y-4 px-4 pt-4 pb-16 sm:px-6 sm:py-5">
           {error && (
             <div
               role="alert"
@@ -736,21 +743,38 @@ export function App() {
                     byModel={summary.byModel}
                     totalCostUsd={summary.totals.estimatedCostUsd}
                     totalTokens={summary.totals.totalTokens}
+                    selectedModel={selectedModel}
+                    onSelectModel={setSelectedModel}
                   />
                 </div>
               </div>
-              <ConversationExplorer
-                conversations={summary.conversations}
-                availableWorkspaces={summary.availableWorkspaces}
-                selectedWorkspace={selectedWorkspace}
-                onWorkspaceChange={setSelectedWorkspace}
-                selectedModel={selectedModel}
-                onModelChange={setSelectedModel}
-                onInspectConversation={handleInspectConversation}
-              />
+              <div id="main-conversations" className="scroll-mt-24">
+                <ConversationExplorer
+                  conversations={summary.conversations}
+                  availableWorkspaces={summary.availableWorkspaces}
+                  selectedWorkspace={selectedWorkspace}
+                  onWorkspaceChange={setSelectedWorkspace}
+                  selectedModel={selectedModel}
+                  onModelChange={setSelectedModel}
+                  onInspectConversation={handleInspectConversation}
+                />
+              </div>
             </>
           ) : null}
         </main>
+        <button
+          type="button"
+          aria-label={pastTop ? "返回顶部" : "直达主会话列表"}
+          title={pastTop ? "回到顶部" : "主会话"}
+          onClick={() =>
+            pastTop
+              ? window.scrollTo({ top: 0, behavior: "smooth" })
+              : document.getElementById("main-conversations")?.scrollIntoView({ behavior: "smooth" })
+          }
+          className="fixed right-3 bottom-4 z-20 flex size-8 cursor-pointer items-center justify-center rounded-full border border-[var(--theme-border)] bg-[var(--theme-surface-solid)]/85 text-[var(--theme-text-secondary)] shadow-sm backdrop-blur-md transition-colors hover:border-[var(--theme-border-strong)] hover:text-[var(--theme-text)] sm:right-5 sm:bottom-5 sm:size-9"
+        >
+          {pastTop ? <ArrowUp className="size-4" strokeWidth={1.8} /> : <List className="size-4" strokeWidth={1.8} />}
+        </button>
 
         {/* 点击会话“详情”按需加载的单步 Token 拆解对话框 */}
         {activeConvId !== null && (

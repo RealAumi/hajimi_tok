@@ -86,13 +86,13 @@ export function ThemeSwitcher({ theme }: ThemeSwitcherProps) {
             aria-controls={panelId}
             aria-haspopup="dialog"
             onClick={() => setOpen((prev) => !prev)}
-            className="relative h-7 w-7 p-0 text-xs font-medium sm:h-8 sm:w-8 lg:w-auto lg:gap-1.5 lg:px-2.5"
+            className="h-7 w-7 p-0 text-xs font-medium sm:h-8 sm:w-8 lg:w-auto lg:gap-1.5 lg:px-2.5"
           >
-            <span
-              className="absolute top-1 right-1 size-1.5 rounded-full lg:static lg:size-2 lg:shrink-0 lg:ring-1 lg:ring-black/15 dark:lg:ring-white/25"
-              style={{ backgroundColor: activeSwatchColor }}
+            <Palette
+              className="size-3.5 shrink-0 transition-colors"
+              style={{ color: activeSwatchColor }}
+              strokeWidth={open ? 2.3 : 1.9}
             />
-            <Palette className="size-3.5 shrink-0 text-[var(--theme-text-secondary)]" />
             <span className="hidden lg:inline">{theme.presetMeta.name}</span>
           </Button>
         </TooltipTrigger>

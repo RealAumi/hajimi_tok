@@ -96,6 +96,21 @@ export function computeUniformTickIndices(total: number, maxTicks: number): numb
   ];
 }
 
+/** 将指针/触摸/鼠标的 clientX 水平坐标映射为图表最近数据点索引 */
+export function resolveHoverIndexFromClientX(
+  clientX: number,
+  targetEl: HTMLElement,
+  padLeft: number,
+  plotW: number,
+  count: number
+): number | null {
+  if (count <= 0) return null;
+  if (count === 1) return 0;
+  const rect = targetEl.getBoundingClientRect();
+  const ratio = Math.max(0, Math.min(1, (clientX - rect.left - padLeft) / plotW));
+  return Math.round(ratio * (count - 1));
+}
+
 /** 将鼠标在图表容器内的水平位置映射为最近数据点索引 */
 export function resolveHoverIndexFromMouse(
   e: MouseEvent<HTMLElement>,
@@ -103,11 +118,7 @@ export function resolveHoverIndexFromMouse(
   plotW: number,
   count: number
 ): number | null {
-  if (count <= 0) return null;
-  if (count === 1) return 0;
-  const rect = e.currentTarget.getBoundingClientRect();
-  const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left - padLeft) / plotW));
-  return Math.round(ratio * (count - 1));
+  return resolveHoverIndexFromClientX(e.clientX, e.currentTarget, padLeft, plotW, count);
 }
 
 /** 渐变面积填充 defs 批量声明 */

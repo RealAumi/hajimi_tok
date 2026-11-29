@@ -89,6 +89,7 @@ export const ModelCallChart = memo(function ModelCallChart({
   const storageKey = `agy_chart_hidden_nodes_${variant}_v1`;
   const [svgWidth, setSvgWidth] = useState<number>(960); // SVG 实测像素宽度
   const [innerHoveredIdx, setInnerHoveredIdx] = useState<number | null>(null); // 非受控悬停下标
+  const [touchPinned, setTouchPinned] = useState(false); // 移动端触摸定格浮窗态
   const [hiddenFamilies, setHiddenFamilies] = useState<Set<string>>(
     () => new Set(readStoredJson<string[]>(storageKey, []))
   ); // 持久化的图例隐藏模型家族键集合
@@ -379,7 +380,7 @@ export const ModelCallChart = memo(function ModelCallChart({
                   onClick={() => toggleFamily(s.familyKey)}
                   aria-pressed={isVisible}
                   title={`点击显示/隐藏 ${s.shortLabel}`}
-                  className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md px-1 py-0.5 font-medium tabular-nums transition-all hover:bg-[var(--theme-surface-elevated)] ${
+                  className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md px-1 py-1 font-medium tabular-nums transition-all hover:bg-[var(--theme-surface-elevated)] sm:py-0.5 ${
                     isVisible
                       ? "text-[var(--theme-text-secondary)]"
                       : "text-[var(--theme-text-muted)] line-through opacity-35 hover:opacity-70"
@@ -421,8 +422,9 @@ export const ModelCallChart = memo(function ModelCallChart({
         ) : (
           <div
             ref={wrapRef}
-            className="relative w-full select-none"
-            onMouseMove={(e) => {
+            className="relative w-full touch-pan-y select-none"
+            onPointerMove={(e) => {
+              if (e.pointerType === "touch" && e.buttons === 0) return;
               const rect = e.currentTarget.getBoundingClientRect();
               const relX = e.clientX - rect.left - PAD_LEFT;
               if (chartData.plotted.length === 1) {
@@ -432,9 +434,30 @@ export const ModelCallChart = memo(function ModelCallChart({
               const ratio = Math.max(0, Math.min(1, relX / chartData.plotW));
               updateHoverIdx(Math.round(ratio * (chartData.plotted.length - 1)));
             }}
-            onMouseLeave={() => updateHoverIdx(null)}
+            onPointerDown={(e) => {
+              if (e.pointerType === "mouse") return;
+              const rect = e.currentTarget.getBoundingClientRect();
+              const relX = e.clientX - rect.left - PAD_LEFT;
+              const idx =
+                chartData.plotted.length === 1
+                  ? 0
+                  : Math.round(
+                      Math.max(0, Math.min(1, relX / chartData.plotW)) *
+                        (chartData.plotted.length - 1)
+                    );
+              setTouchPinned(true);
+              updateHoverIdx(idx);
+            }}
+            onPointerLeave={(e) => {
+              if (e.pointerType === "mouse") {
+                setTouchPinned(false);
+                updateHoverIdx(null);
+              }
+            }}
             onClick={() => {
-              if (activePoint) onSelectConversationId(activePoint.node.conversationId);
+              if (!touchPinned && activePoint) {
+                onSelectConversationId(activePoint.node.conversationId);
+              }
             }}
           >
             <svg
@@ -617,7 +640,7 @@ export const ModelCallChart = memo(function ModelCallChart({
               })}
             </svg>
 
-            {/* 悬停精致浮窗 */}
+            {/* 悬停 / 触摸精致浮窗 */}
             {activePoint && (
               <div
                 style={{
@@ -627,7 +650,10 @@ export const ModelCallChart = memo(function ModelCallChart({
                       : `${Math.min(svgWidth - 262, activePoint.x + 12)}px`,
                   top: "4px",
                 }}
-                className="theme-popover-surface pointer-events-none absolute z-20 w-[250px] rounded-xl border p-3 text-[11px]"
+                onPointerDown={(e) => e.stopPropagation()}
+                className={`theme-popover-surface absolute z-20 w-[250px] rounded-xl border p-3 text-[11px] ${
+                  touchPinned ? "pointer-events-auto" : "pointer-events-none"
+                }`}
               >
                 <div className="flex items-center justify-between gap-2 font-mono text-[10px] whitespace-nowrap text-[var(--theme-text-muted)]">
                   <span>{formatDateTime(activePoint.node.timestamp)} · #{activePoint.node.seq}</span>
@@ -721,6 +747,32 @@ export const ModelCallChart = memo(function ModelCallChart({
                       </span>
                     </div>
                   </>
+                )}
+                {touchPinned && (
+                  <div className="mt-2 flex items-center justify-between border-t border-[var(--theme-border)] pt-1.5">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setTouchPinned(false);
+                        updateHoverIdx(null);
+                      }}
+                      className="cursor-pointer text-[10.5px] text-[var(--theme-text-muted)]"
+                    >
+                      收起
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setTouchPinned(false);
+                        onSelectConversationId(activePoint.node.conversationId);
+                      }}
+                      className="theme-accent-text cursor-pointer text-[10.5px] font-semibold"
+                    >
+                      查看明细
+                    </button>
+                  </div>
                 )}
               </div>
             )}

@@ -26,3 +26,7 @@ npm run hook:compact:install           # 手动安装 400K 压缩提醒 Hook（�
 - **分池与周期**：`全部 / Claude 池 / Gemini 池`（快捷键 `1/2/3`），自动对齐 5h / 7d 窗口、公共/个人重置日历（`/calendar`）与周满额反算。
 - **趋势与缓存诊断**：每日/今日消耗、缓存命中率（区分冷启动与真失效）、TTL 衰减与端到端 TPS；主会话自动折叠同 T3 线程运行与 Subagent。
 - **400K 压缩软提醒**：`service:install`、`service:restart`、`npm run update` 与常驻启动均自动无侵入注册 `~/.gemini/config/hooks.json`；也支持手动 `npm run hook:compact:install` / `uninstall`（卸载后自动记住退订不再重装）。
+
+## 进阶：自托管手机远程看板（GCP Cloud Run）
+
+默认运行完全离线、零数据上传；如果你希望在手机上随时远程查看自己的消耗看板，并有自己的 Google Cloud 免费额度或开发者额度，可参考 [docs/cloud-board.md](docs/cloud-board.md) 在个人 GCP 项目中零暴露部署带密码门禁的 Cloud Run 私有看板（`min-instances=0` 按需唤醒）。

@@ -4,7 +4,7 @@
  * Pos: 挂载于 CacheHitRateCard「TTL 衰减」标签页下的专项可视化视图（src/components/CacheTtlPanel.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Timer } from "lucide-react";
 import type { CacheTtlSummary, WorkspaceUsageBreakdown } from "@/types/telemetry";
 import { formatCompactGap } from "@/lib/cacheTtl";
@@ -15,7 +15,7 @@ import {
   CHART_CARD_CLASS,
   ChartEmptyBox,
   ChartFloatingTooltip,
-  resolveHoverIndexFromMouse,
+  resolveHoverIndexFromClientX,
   SvgAreaGradients,
   SvgCrosshair,
   SvgGridAxes,
@@ -45,6 +45,17 @@ export function CacheTtlPanel({
   const [selectedWs, setSelectedWs] = useState<string>("");
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
   const { wrapRef, svgWidth } = useContainerWidth(true, 640);
+
+  useEffect(() => {
+    if (hoveredIdx === null) return;
+    const onOutside = (e: PointerEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
+        setHoveredIdx(null);
+      }
+    };
+    document.addEventListener("pointerdown", onOutside);
+    return () => document.removeEventListener("pointerdown", onOutside);
+  }, [hoveredIdx, wrapRef]);
 
   const workspacesWithTtl = useMemo(
     () =>
@@ -154,11 +165,26 @@ export function CacheTtlPanel({
         ) : (
           <div
             ref={wrapRef}
-            className="relative w-full select-none"
-            onMouseMove={(e) =>
-              setHoveredIdx(resolveHoverIndexFromMouse(e, PAD_LEFT, plotW, plotted.length))
-            }
-            onMouseLeave={() => setHoveredIdx(null)}
+            className="relative w-full touch-pan-y select-none"
+            onPointerMove={(e) => {
+              if (e.pointerType === "touch" && e.buttons === 0) return;
+              setHoveredIdx(
+                resolveHoverIndexFromClientX(e.clientX, e.currentTarget, PAD_LEFT, plotW, plotted.length)
+              );
+            }}
+            onPointerDown={(e) => {
+              const next = resolveHoverIndexFromClientX(
+                e.clientX,
+                e.currentTarget,
+                PAD_LEFT,
+                plotW,
+                plotted.length
+              );
+              setHoveredIdx((prev) => (e.pointerType !== "mouse" && prev === next ? null : next));
+            }}
+            onPointerLeave={(e) => {
+              if (e.pointerType === "mouse") setHoveredIdx(null);
+            }}
           >
             <svg
               width={svgWidth}

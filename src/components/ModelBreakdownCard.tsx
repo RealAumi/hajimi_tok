@@ -15,6 +15,8 @@ export interface ModelBreakdownCardProps {
   byModel: ModelUsageBreakdown[]; // 当前周期按模型汇总的消耗列表
   totalCostUsd: number; // 当前周期总等效美元成本
   totalTokens: number; // 当前周期总 Token 消耗
+  selectedModel?: string; // 当前激活的模型筛选键（高亮已选行）
+  onSelectModel?: (modelQuery: string) => void; // 点击模型行联动筛选回调
 }
 
 /** 聚合后的模型排行条目 */
@@ -40,6 +42,8 @@ export const ModelBreakdownCard = memo(function ModelBreakdownCard({
   byModel,
   totalCostUsd,
   totalTokens,
+  selectedModel = "",
+  onSelectModel,
 }: ModelBreakdownCardProps) {
   const rows = useMemo<RankedModelRow[]>(() => {
     const map = new Map<
@@ -121,48 +125,66 @@ export const ModelBreakdownCard = memo(function ModelBreakdownCard({
             暂无模型调用数据
           </div>
         ) : (
-          <div className="space-y-3.5">
-            {rows.slice(0, 6).map((row) => (
-              <div key={row.familyKey} className="space-y-1.5">
-                <div className="flex items-baseline justify-between gap-2 text-xs">
-                  <span className="inline-flex min-w-0 items-center gap-2 font-medium text-[var(--theme-text)]">
-                    <span
-                      style={{ backgroundColor: row.color }}
-                      className="size-2 shrink-0 rounded-full"
+          <div className="space-y-2">
+            {rows.slice(0, 6).map((row) => {
+              const isSelected = Boolean(
+                selectedModel && selectedModel.toLowerCase() === row.familyKey.toLowerCase()
+              );
+              return (
+                <button
+                  key={row.familyKey}
+                  type="button"
+                  onClick={() =>
+                    onSelectModel?.(isSelected ? "" : row.familyKey)
+                  }
+                  aria-pressed={isSelected}
+                  title={isSelected ? "点击取消模型筛选" : `点击按 ${row.label} 筛选看板`}
+                  className={`block w-full cursor-pointer space-y-1.5 rounded-lg border px-2 py-1.5 text-left transition-colors ${
+                    isSelected
+                      ? "border-[var(--theme-accent-border)] bg-[var(--theme-accent-soft)]"
+                      : "border-transparent hover:bg-[var(--theme-row-hover)]"
+                  }`}
+                >
+                  <div className="flex items-baseline justify-between gap-2 text-xs">
+                    <span className="inline-flex min-w-0 items-center gap-2 font-medium text-[var(--theme-text)]">
+                      <span
+                        style={{ backgroundColor: row.color }}
+                        className="size-2 shrink-0 rounded-full"
+                      />
+                      <span className="truncate">{row.label}</span>
+                    </span>
+                    <span className="inline-flex shrink-0 items-baseline gap-2 font-mono tabular-nums">
+                      <span className="font-semibold text-[var(--theme-text)]">
+                        {formatUsd(row.costUsd)}
+                      </span>
+                      <span className="w-9 text-right text-[10.5px] text-[var(--theme-text-muted)]">
+                        {row.sharePct >= 1 ? `${row.sharePct.toFixed(0)}%` : "<1%"}
+                      </span>
+                    </span>
+                  </div>
+
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--theme-surface-muted)]">
+                    <div
+                      className="h-full rounded-full transition-all duration-300"
+                      style={{
+                        width: `${Math.max(2, row.sharePct)}%`,
+                        backgroundColor: row.color,
+                      }}
                     />
-                    <span className="truncate">{row.label}</span>
-                  </span>
-                  <span className="inline-flex shrink-0 items-baseline gap-2 font-mono tabular-nums">
-                    <span className="font-semibold text-[var(--theme-text)]">
-                      {formatUsd(row.costUsd)}
-                    </span>
-                    <span className="w-9 text-right text-[10.5px] text-[var(--theme-text-muted)]">
-                      {row.sharePct >= 1 ? `${row.sharePct.toFixed(0)}%` : "<1%"}
-                    </span>
-                  </span>
-                </div>
+                  </div>
 
-                <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--theme-surface-muted)]">
-                  <div
-                    className="h-full rounded-full transition-all duration-300"
-                    style={{
-                      width: `${Math.max(2, row.sharePct)}%`,
-                      backgroundColor: row.color,
-                    }}
-                  />
-                </div>
-
-                <div className="flex items-center justify-between gap-2 font-mono text-[10.5px] text-[var(--theme-text-muted)] tabular-nums">
-                  <span>
-                    {formatTokens(row.tokens)} · {row.calls.toLocaleString("en-US")} 轮
-                  </span>
-                  <span>
-                    命中 {formatPercent(row.cacheHitRate)}
-                    {row.avgTps > 0 ? ` · ${row.avgTps.toFixed(0)}/s` : ""}
-                  </span>
-                </div>
-              </div>
-            ))}
+                  <div className="flex items-center justify-between gap-2 font-mono text-[10.5px] text-[var(--theme-text-muted)] tabular-nums">
+                    <span>
+                      {formatTokens(row.tokens)} · {row.calls.toLocaleString("en-US")} 轮
+                    </span>
+                    <span>
+                      命中 {formatPercent(row.cacheHitRate)}
+                      {row.avgTps > 0 ? ` · ${row.avgTps.toFixed(0)}/s` : ""}
+                    </span>
+                  </div>
+                </button>
+              );
+            })}
           </div>
         )}
       </CardContent>

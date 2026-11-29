@@ -4,7 +4,7 @@
  * Pos: 看板首屏统一 KPI 指标条层，对标 Vercel / OpenRouter / Stripe 单容器发丝分隔四列概览（src/components/KpiCards.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
-import { memo, useId, useMemo } from "react";
+import { memo, useId, useMemo, useState } from "react";
 import { Info } from "lucide-react";
 import type {
   CallNodePoint,
@@ -138,6 +138,8 @@ export const KpiCards = memo(function KpiCards({
   isWorkspaceFiltered = false,
   activeSource = "",
 }: KpiCardsProps) {
+  const [costInfoOpen, setCostInfoOpen] = useState(false);
+
   const {
     isWeeklyPoolView,
     canWriteWeeklyCalibration,
@@ -409,12 +411,13 @@ export const KpiCards = memo(function KpiCards({
           <div className="flex h-4 items-center justify-between gap-1.5 text-[11px] font-medium text-[var(--theme-text-muted)] sm:text-[12px]">
             <span className="inline-flex items-center gap-1 truncate">
               等效成本
-              <Tooltip>
+              <Tooltip open={costInfoOpen} onOpenChange={setCostInfoOpen}>
                 <TooltipTrigger asChild>
                   <button
                     type="button"
+                    onClick={() => setCostInfoOpen((v) => !v)}
                     aria-label="查看等效 API 成本分模型拆解说明"
-                    className="inline-flex cursor-pointer opacity-65 transition-opacity hover:opacity-100"
+                    className="-m-1.5 inline-flex size-6 cursor-pointer items-center justify-center rounded-md opacity-65 transition-opacity hover:opacity-100"
                   >
                     <Info className="size-3" />
                   </button>

@@ -180,20 +180,9 @@ export const ConversationMobileList = memo(function ConversationMobileList({
           ? resolveLiveCacheWarmth(group.rolledLastModifiedAt, root.primaryModel, root.cacheTtl)
           : null;
         const sharePct =
-          sortBy === "cost"
-            ? computeSharePercent(group.rolledCostUsd, maxCostUsd)
-            : computeSharePercent(group.rolledTotalTokens, maxTokens);
-
-        const primaryMetric =
-          sortBy === "cost"
-            ? formatUsd(group.rolledCostUsd)
-            : sortBy === "cacheRate"
-              ? formatPercent(group.rolledCacheHitRate)
-              : formatTokens(group.rolledTotalTokens);
-        const secondaryMetric =
-          sortBy === "cost"
-            ? formatTokens(group.rolledTotalTokens)
-            : formatUsd(group.rolledCostUsd);
+          sortBy === "tokens"
+            ? computeSharePercent(group.rolledTotalTokens, maxTokens)
+            : computeSharePercent(group.rolledCostUsd, maxCostUsd);
 
         return (
           <div key={root.conversationId}>
@@ -201,7 +190,7 @@ export const ConversationMobileList = memo(function ConversationMobileList({
               onClick={() => onInspectConversation(root)}
               className="cursor-pointer px-3 py-2.5 transition-colors active:bg-[var(--theme-row-hover)]"
             >
-              {/* 第 1 行：宽松主标题 + 右上主/副消耗数值 */}
+              {/* 第 1 行：宽松主标题 + 右上金额加粗深色为主、Token 浅色小字为辅 */}
               <div className="flex items-start justify-between gap-2.5">
                 <button
                   type="button"
@@ -214,17 +203,11 @@ export const ConversationMobileList = memo(function ConversationMobileList({
                   {root.title || `会话 ${root.conversationId.slice(0, 8)}`}
                 </button>
                 <div className="shrink-0 text-right font-mono tabular-nums">
-                  <div
-                    className={`text-[12.5px] leading-tight font-semibold ${
-                      sortBy === "cacheRate"
-                        ? cacheRateTone(group.rolledCacheHitRate)
-                        : "text-[var(--theme-text)]"
-                    }`}
-                  >
-                    {primaryMetric}
+                  <div className="text-[13.5px] leading-tight font-semibold text-[var(--theme-text)]">
+                    {formatUsd(group.rolledCostUsd)}
                   </div>
                   <div className="mt-0.5 text-[10.5px] leading-tight text-[var(--theme-text-muted)]">
-                    {secondaryMetric}
+                    {formatTokens(group.rolledTotalTokens)}
                   </div>
                 </div>
               </div>
@@ -267,15 +250,13 @@ export const ConversationMobileList = memo(function ConversationMobileList({
                   <span className="shrink-0 font-mono tabular-nums">
                     {formatExactNumber(group.rolledCallCount)}轮
                   </span>
-                  {sortBy !== "cacheRate" && (
-                    <span
-                      className={`shrink-0 font-mono font-medium tabular-nums ${cacheRateTone(
-                        group.rolledCacheHitRate
-                      )}`}
-                    >
-                      {formatPercent(group.rolledCacheHitRate)}
-                    </span>
-                  )}
+                  <span
+                    className={`shrink-0 font-mono font-medium tabular-nums ${cacheRateTone(
+                      group.rolledCacheHitRate
+                    )}`}
+                  >
+                    {formatPercent(group.rolledCacheHitRate)}
+                  </span>
                 </div>
 
                 <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[10px] tabular-nums">
@@ -342,11 +323,11 @@ export const ConversationMobileList = memo(function ConversationMobileList({
                       : "主会话自身"}
                   </div>
                   <div className="flex shrink-0 items-center gap-2 font-mono text-[10.5px] tabular-nums">
-                    <span className="font-medium text-[var(--theme-text)]">
-                      {formatTokens(root.totalTokens)}
+                    <span className="font-semibold text-[var(--theme-text)]">
+                      {formatUsd(root.estimatedCostUsd)}
                     </span>
                     <span className="text-[var(--theme-text-muted)]">
-                      {formatUsd(root.estimatedCostUsd)}
+                      {formatTokens(root.totalTokens)}
                     </span>
                   </div>
                 </button>
@@ -369,11 +350,11 @@ export const ConversationMobileList = memo(function ConversationMobileList({
                         <span className="truncate">{label}</span>
                       </div>
                       <div className="flex shrink-0 items-center gap-2 font-mono text-[10.5px] tabular-nums">
-                        <span className="font-medium text-[var(--theme-text-secondary)]">
-                          {formatTokens(sub.totalTokens)}
+                        <span className="font-semibold text-[var(--theme-text)]">
+                          {formatUsd(sub.estimatedCostUsd)}
                         </span>
                         <span className="text-[var(--theme-text-muted)]">
-                          {formatRelativeTime(sub.lastModifiedAt)}
+                          {formatTokens(sub.totalTokens)}
                         </span>
                       </div>
                     </button>

@@ -9,9 +9,10 @@
 - `ModelCallChart.tsx`｜单次节点折线（消耗 / 缓存率含冷启动去噪 / TPS，含稀疏分段防跨图拉直与模型色彩去重器）
 - `ModelBreakdownCard.tsx`｜模型消耗分布与占比排行榜卡片（与 TPS 曲线组成 8:4 非对称 Bento 行）
 - `ConversationExplorer.tsx`｜响应式主会话列表调度容器（搜索、极简图标筛选、移动端排序条与首屏分页展开）
-- `ConversationDesktopTable.tsx`｜主会话列表桌面端（>=768px）精简 6 列表格、消耗占比条与子行限流展开视图
-- `ConversationMobileList.tsx`｜主会话列表移动端（<768px）零横滑紧凑双行视图与共享图标原语
-- `ConversationDetailDialog.tsx`｜单会话缓存曲线、所属账号标记与逐轮倒序明细弹窗
-- `ResetCalendarPage.tsx`｜`/calendar` 配额重置月历与在线登记页（支持按账号切换）
+- `ConversationDesktopTable.tsx`｜主会话列表桌面端（>=768px）精简 6 列表格（金额深色为主、Token 浅色为辅、消耗占比条与子行限流展开）
+- `ConversationMobileList.tsx`｜主会话列表移动端（<768px）零横滑紧凑双行视图（金额深色加粗为主、Token 浅色为辅）与共享图标原语
+- `ConversationDetailDialog.tsx`｜单会话响应式明细弹窗（2×2 汇总格、Top6 可展开工具条、触摸可点单步缓存率曲线）
+- `ConversationStepList.tsx`｜会话单步明细响应式列表（移动端零横滑单步卡片流、桌面端零横滑精简表、TTL失效/工具快筛与分页加载）
+- `ResetCalendarPage.tsx`｜`/calendar` 配额重置月历与在线登记页（移动端色点月历 + 点击展开当日明细，支持 SPA 无缝切回主面板）
 - `ThemeSwitcher.tsx`｜顶栏主题配色面板弹窗（经典原版默认 + 6 套精简色卡实时预览、浅色/深色/跟随系统、移动端视口安全定位）与一键明暗切换控件
 - `ui/`｜`shadcn/ui` 基础无障碍组件

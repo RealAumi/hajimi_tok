@@ -166,6 +166,17 @@ export const DailyUsageCard = memo(function DailyUsageCard({
   };
 
   useEffect(() => {
+    if (hoveredDayIdx === null) return;
+    const onOutside = (e: PointerEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
+        setHoveredDayIdx(null);
+      }
+    };
+    document.addEventListener("pointerdown", onOutside);
+    return () => document.removeEventListener("pointerdown", onOutside);
+  }, [hoveredDayIdx]);
+
+  useEffect(() => {
     if (granularity !== "7d") return;
     const el = wrapRef.current;
     if (!el || typeof ResizeObserver === "undefined") return;
@@ -398,7 +409,7 @@ export const DailyUsageCard = memo(function DailyUsageCard({
                   onClick={() => toggleFamily(fam.familyKey)}
                   aria-pressed={isVisible}
                   title={`点击显示/隐藏 ${fam.label}`}
-                  className={`inline-flex cursor-pointer items-center gap-1.5 py-0.5 tabular-nums transition-opacity ${
+                  className={`inline-flex cursor-pointer items-center gap-1.5 py-1 tabular-nums transition-opacity sm:py-0.5 ${
                     isVisible
                       ? "text-[var(--theme-text-secondary)] hover:text-[var(--theme-text)]"
                       : "text-[var(--theme-text-muted)] line-through opacity-40 hover:opacity-70"
@@ -569,7 +580,7 @@ export const DailyUsageCard = memo(function DailyUsageCard({
                       {col.day.isToday ? "今日" : col.day.label}
                     </text>
 
-                    {/* 全列透明交互热区 */}
+                    {/* 全列透明交互热区（支持桌面悬停与移动端触摸点选查看） */}
                     <rect
                       x={PAD_LEFT + idx * slotW}
                       y={0}
@@ -578,8 +589,17 @@ export const DailyUsageCard = memo(function DailyUsageCard({
                       fill="transparent"
                       className={col.day.isToday ? "cursor-pointer" : "cursor-crosshair"}
                       onMouseEnter={() => setHoveredDayIdx(idx)}
-                      onClick={() => {
-                        if (col.day.isToday) setGranularity("today");
+                      onPointerDown={(e) => {
+                        if (e.pointerType !== "mouse") {
+                          setHoveredDayIdx((prev) => (prev === idx ? null : idx));
+                        }
+                      }}
+                      onClick={(e) => {
+                        if (col.day.isToday && (e.detail > 0 || hoveredDayIdx === idx)) {
+                          if (window.matchMedia("(pointer: fine)").matches || hoveredDayIdx === idx) {
+                            setGranularity("today");
+                          }
+                        }
                       }}
                     />
                   </g>

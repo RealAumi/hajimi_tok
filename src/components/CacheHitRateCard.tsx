@@ -139,6 +139,17 @@ export const CacheHitRateCard = memo(function CacheHitRateCard({
   };
 
   useEffect(() => {
+    if (hoveredDayIdx === null) return;
+    const onOutside = (e: PointerEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
+        setHoveredDayIdx(null);
+      }
+    };
+    document.addEventListener("pointerdown", onOutside);
+    return () => document.removeEventListener("pointerdown", onOutside);
+  }, [hoveredDayIdx]);
+
+  useEffect(() => {
     if (granularity !== "7d") return;
     const el = wrapRef.current;
     if (!el || typeof ResizeObserver === "undefined") return;
@@ -375,7 +386,7 @@ export const CacheHitRateCard = memo(function CacheHitRateCard({
             onClick={() => toggleSeries("overall")}
             aria-pressed={showOverall}
             title="点击显示/隐藏日均总命中率"
-            className={`inline-flex cursor-pointer items-center gap-1.5 py-0.5 transition-opacity ${
+            className={`inline-flex cursor-pointer items-center gap-1.5 py-1 transition-opacity sm:py-0.5 ${
               showOverall
                 ? "text-[var(--theme-text-secondary)] hover:text-[var(--theme-text)]"
                 : "text-[var(--theme-text-muted)] line-through opacity-40 hover:opacity-70"
@@ -396,7 +407,7 @@ export const CacheHitRateCard = memo(function CacheHitRateCard({
                 onClick={() => toggleSeries(fam.familyKey)}
                 aria-pressed={isVisible}
                 title={`点击显示/隐藏 ${fam.label}`}
-                className={`inline-flex cursor-pointer items-center gap-1.5 py-0.5 tabular-nums transition-opacity ${
+                className={`inline-flex cursor-pointer items-center gap-1.5 py-1 tabular-nums transition-opacity sm:py-0.5 ${
                   isVisible
                     ? "text-[var(--theme-text-secondary)] hover:text-[var(--theme-text)]"
                     : "text-[var(--theme-text-muted)] line-through opacity-40 hover:opacity-70"
@@ -555,6 +566,11 @@ export const CacheHitRateCard = memo(function CacheHitRateCard({
                     fill="transparent"
                     className="cursor-crosshair"
                     onMouseEnter={() => setHoveredDayIdx(idx)}
+                    onPointerDown={(e) => {
+                      if (e.pointerType !== "mouse") {
+                        setHoveredDayIdx((prev) => (prev === idx ? null : idx));
+                      }
+                    }}
                   />
                 );
               })}

@@ -55,10 +55,11 @@ function toDatetimeLocalValue(d: Date): string {
  * 思路：1) 读写 /api/resets 持久化至 ~/.hamiji-sta/resets.json；2) 复用 buildResetCalendarItems 生成双轨日历项；3) 以标准周一到周日网格展示全月重置节点。
  * 返回值：完整独立页面节点。
  */
-export function ResetCalendarPage() {
-  // 0. 主题、重置记录列表、当前查看月份与登记表单状态
+export function ResetCalendarPage({ onNavigateHome }: { onNavigateHome?: () => void } = {}) {
+  // 0. 主题、重置记录列表、当前查看月份、选中日期与登记表单状态
   const theme = useThemeState();
   const [sources, setSources] = useState<DataSourceInfo[]>([]);
+  const [selectedDayKey, setSelectedDayKey] = useState<string | null>(null);
   const [activeSource, setActiveSource] = useState<string>(() => {
     try {
       const raw = new URLSearchParams(window.location.search).get("source")?.trim() || "";
@@ -264,7 +265,16 @@ export function ResetCalendarPage() {
                 </Select>
               )}
               <Button variant="outline" size="xs" asChild className="h-7 shrink-0 rounded-lg px-2 text-xs sm:h-8 sm:px-2.5">
-                <a href="/" aria-label="返回主面板">
+                <a
+                  href="/"
+                  aria-label="返回主面板"
+                  onClick={(e) => {
+                    if (onNavigateHome && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                      e.preventDefault();
+                      onNavigateHome();
+                    }
+                  }}
+                >
                   <ArrowLeft className="size-3.5" />
                   <span className="hidden sm:inline">返回面板</span>
                 </a>
@@ -285,42 +295,58 @@ export function ResetCalendarPage() {
             </div>
           )}
 
-          {/* 单行极简登记条 */}
-          <Card className="py-4">
-            <CardContent className="px-5">
-              <form onSubmit={handleAddReset} className="flex flex-wrap items-center gap-2.5">
-                <Input
-                  type="datetime-local"
-                  value={inputDatetime}
-                  onChange={(e) => setInputDatetime(e.target.value)}
-                  aria-label="重置日期与时间"
-                  required
-                  className="h-8 w-48 rounded-lg font-mono text-xs tabular-nums"
-                />
-                <Select
-                  value={inputPool}
-                  onValueChange={(v) => setInputPool(v as QuotaResetEvent["pool"])}
-                >
-                  <SelectTrigger aria-label="配额池" size="sm" className="h-8 w-24 rounded-lg text-xs">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="all">双池</SelectItem>
-                    <SelectItem value="gemini">Gemini</SelectItem>
-                    <SelectItem value="claude">Claude</SelectItem>
-                  </SelectContent>
-                </Select>
-                <Input
-                  type="text"
-                  value={inputNote}
-                  onChange={(e) => setInputNote(e.target.value)}
-                  placeholder="备注（可选）"
-                  className="h-8 min-w-[180px] flex-1 rounded-lg text-xs"
-                />
-                <Button type="submit" size="sm" disabled={submitting} className="h-8 rounded-lg px-3.5 text-xs">
-                  <Plus className="size-3.5" />
-                  {submitting ? "保存中" : "登记"}
-                </Button>
+          {/* 极简登记条（移动端两行整齐网格，桌面端单行对齐） */}
+          <Card className="py-3.5 sm:py-4">
+            <CardContent className="px-3.5 sm:px-5">
+              <form
+                onSubmit={handleAddReset}
+                className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:gap-2.5"
+              >
+                <div className="flex items-center gap-2">
+                  <Input
+                    type="datetime-local"
+                    value={inputDatetime}
+                    onChange={(e) => setInputDatetime(e.target.value)}
+                    aria-label="重置日期与时间"
+                    required
+                    className="h-8 min-w-0 flex-1 rounded-lg font-mono text-xs tabular-nums sm:w-48 sm:flex-none"
+                  />
+                  <Select
+                    value={inputPool}
+                    onValueChange={(v) => setInputPool(v as QuotaResetEvent["pool"])}
+                  >
+                    <SelectTrigger
+                      aria-label="配额池"
+                      size="sm"
+                      className="h-8 w-24 shrink-0 rounded-lg text-xs"
+                    >
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="all">双池</SelectItem>
+                      <SelectItem value="gemini">Gemini</SelectItem>
+                      <SelectItem value="claude">Claude</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className="flex min-w-0 flex-1 items-center gap-2">
+                  <Input
+                    type="text"
+                    value={inputNote}
+                    onChange={(e) => setInputNote(e.target.value)}
+                    placeholder="备注（可选）"
+                    className="h-8 min-w-0 flex-1 rounded-lg text-xs"
+                  />
+                  <Button
+                    type="submit"
+                    size="sm"
+                    disabled={submitting}
+                    className="h-8 shrink-0 rounded-lg px-3.5 text-xs"
+                  >
+                    <Plus className="size-3.5" />
+                    {submitting ? "保存中" : "登记"}
+                  </Button>
+                </div>
               </form>
             </CardContent>
           </Card>
@@ -389,30 +415,49 @@ export function ResetCalendarPage() {
               </div>
             </CardHeader>
 
-            <CardContent className="px-5">
-              <div className="grid grid-cols-7 gap-1.5 text-center text-[11px] font-medium text-[var(--theme-text-muted)]">
+            <CardContent className="px-3 sm:px-5">
+              <div className="grid grid-cols-7 gap-1 text-center text-[11px] font-medium text-[var(--theme-text-muted)] sm:gap-1.5">
                 {WEEKDAYS.map((w) => (
-                  <div key={w} className="py-1.5">
+                  <div key={w} className="py-1 sm:py-1.5">
                     {w}
                   </div>
                 ))}
               </div>
-              <div className="grid grid-cols-7 gap-1.5">
+              <div className="grid grid-cols-7 gap-1 sm:gap-1.5">
                 {monthCells.map((cell) => {
                   const isToday = cell.dayKey === todayKey;
                   const dayItems = itemsByDay.get(cell.dayKey) ?? [];
+                  const hasItems = dayItems.length > 0;
+                  const isSelected = selectedDayKey === cell.dayKey;
                   return (
                     <div
                       key={cell.dayKey}
-                      className={`min-h-[84px] rounded-xl border p-2 text-left transition-colors ${
-                        isToday
-                          ? "border-[var(--theme-border-strong)] bg-[var(--theme-accent-soft)]"
-                          : cell.inMonth
-                            ? "border-[var(--theme-border)] bg-[var(--theme-surface-solid)]"
-                            : "border-[var(--theme-border)]/50 bg-[var(--theme-surface-muted)]/40 opacity-50"
+                      role={hasItems ? "button" : undefined}
+                      tabIndex={hasItems ? 0 : undefined}
+                      onClick={() => {
+                        if (!hasItems) return;
+                        setSelectedDayKey((prev) => (prev === cell.dayKey ? null : cell.dayKey));
+                      }}
+                      onKeyDown={(e) => {
+                        if (!hasItems) return;
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          setSelectedDayKey((prev) => (prev === cell.dayKey ? null : cell.dayKey));
+                        }
+                      }}
+                      className={`min-h-[54px] rounded-xl border p-1.5 text-left transition-colors sm:min-h-[84px] sm:p-2 ${
+                        hasItems ? "cursor-pointer" : ""
+                      } ${
+                        isSelected
+                          ? "border-[var(--theme-accent)] bg-[var(--theme-accent-soft)] ring-1 ring-[var(--theme-accent)]"
+                          : isToday
+                            ? "border-[var(--theme-border-strong)] bg-[var(--theme-accent-soft)]"
+                            : cell.inMonth
+                              ? "border-[var(--theme-border)] bg-[var(--theme-surface-solid)] hover:border-[var(--theme-border-strong)]"
+                              : "border-[var(--theme-border)]/50 bg-[var(--theme-surface-muted)]/40 opacity-50"
                       }`}
                     >
-                      <div className="mb-1.5">
+                      <div className="mb-1 flex items-center justify-center sm:mb-1.5 sm:justify-start">
                         <span
                           className={`inline-flex size-5 items-center justify-center rounded-full font-mono text-[11px] tabular-nums ${
                             isToday
@@ -424,7 +469,35 @@ export function ResetCalendarPage() {
                         </span>
                       </div>
 
-                      <div className="space-y-1">
+                      {/* 移动端（<640px）：色点/短条指示器，避免截成 0… 1… 残字，点击下方展开当日完整明细 */}
+                      {hasItems && (
+                        <div className="flex flex-wrap items-center justify-center gap-1 pt-0.5 sm:hidden">
+                          {dayItems.map((it) => {
+                            const isActual = it.kind === "actual";
+                            const isSuperseded =
+                              it.kind === "natural" && it.supersededByMs !== null;
+                            const dotCls = isActual
+                              ? it.pool === "claude"
+                                ? "bg-violet-600"
+                                : it.pool === "gemini"
+                                  ? "bg-sky-600"
+                                  : "bg-emerald-600"
+                              : isSuperseded
+                                ? "border border-dashed border-[var(--theme-border-strong)] bg-[var(--theme-surface-muted)]"
+                                : "border border-dashed border-amber-500 bg-amber-500/25";
+                            return (
+                              <span
+                                key={it.key}
+                                className={`inline-block h-2 w-2 rounded-full ${dotCls}`}
+                                aria-label={`${it.timeText} ${isActual ? POOL_LABEL[it.pool] : "+7d"}`}
+                              />
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {/* 桌面端（>=640px）：完整时间胶囊 + 悬浮明细 */}
+                      <div className="hidden space-y-1 sm:block">
                         {dayItems.map((it) => {
                           const isActual = it.kind === "actual";
                           const isSuperseded = it.kind === "natural" && it.supersededByMs !== null;
@@ -442,7 +515,7 @@ export function ResetCalendarPage() {
                             <Tooltip key={it.key}>
                               <TooltipTrigger asChild>
                                 <div
-                                  className={`cursor-default truncate rounded-md px-1.5 py-0.5 font-mono text-[10px] leading-tight tabular-nums ${pillCls}`}
+                                  className={`cursor-pointer truncate rounded-md px-1.5 py-0.5 font-mono text-[10px] leading-tight tabular-nums ${pillCls}`}
                                 >
                                   {it.timeText}{" "}
                                   {isActual
@@ -481,6 +554,73 @@ export function ResetCalendarPage() {
                   );
                 })}
               </div>
+
+              {/* 点击月历中有事件的日期后，在下方即刻展示当日重置详情（手机端点击色点秒读具体时刻） */}
+              {selectedDayKey && (itemsByDay.get(selectedDayKey)?.length ?? 0) > 0 && (
+                <div className="mt-3 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-surface-muted)]/45 p-3 text-xs">
+                  <div className="mb-2 flex items-center justify-between gap-2">
+                    <span className="font-mono font-semibold text-[var(--theme-text)] tabular-nums">
+                      {selectedDayKey}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedDayKey(null)}
+                      className="cursor-pointer text-[11px] text-[var(--theme-text-muted)] hover:text-[var(--theme-text)]"
+                    >
+                      关闭
+                    </button>
+                  </div>
+                  <div className="space-y-1.5">
+                    {(itemsByDay.get(selectedDayKey) ?? []).map((it) => {
+                      const isActual = it.kind === "actual";
+                      const isSuperseded = it.kind === "natural" && it.supersededByMs !== null;
+                      return (
+                        <div
+                          key={it.key}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-surface-solid)] px-2.5 py-1.5"
+                        >
+                          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                            <span
+                              className={`inline-block size-2 shrink-0 rounded-full ${
+                                isActual
+                                  ? it.pool === "claude"
+                                    ? "bg-violet-600"
+                                    : it.pool === "gemini"
+                                      ? "bg-sky-600"
+                                      : "bg-emerald-600"
+                                  : isSuperseded
+                                    ? "bg-[var(--theme-border-strong)]"
+                                    : "bg-amber-500"
+                              }`}
+                            />
+                            <span className="font-mono font-semibold text-[var(--theme-text)] tabular-nums">
+                              {it.timeText}
+                            </span>
+                            <Badge variant="secondary" className="h-4.5 px-1.5 text-[10px]">
+                              {isActual ? "实际" : "+7d 自然"} · {POOL_LABEL[it.pool]}
+                            </Badge>
+                            {isSuperseded && it.supersededByMs && (
+                              <span className="text-[10.5px] text-[var(--theme-text-muted)]">
+                                已于{" "}
+                                {formatDateTime(new Date(it.supersededByMs).toISOString()).slice(
+                                  0,
+                                  11
+                                )}{" "}
+                                提前重置
+                              </span>
+                            )}
+                            {it.note && (
+                              <span className="truncate text-[11px] text-[var(--theme-text-muted)]">
+                                {it.note}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </CardContent>
           </Card>
 

@@ -138,9 +138,9 @@ export const ConversationDesktopTable = memo(function ConversationDesktopTable({
               ? resolveLiveCacheWarmth(group.rolledLastModifiedAt, root.primaryModel, rootTtl)
               : null;
             const sharePct =
-              sortBy === "cost"
-                ? computeSharePercent(group.rolledCostUsd, maxCostUsd)
-                : computeSharePercent(group.rolledTotalTokens, maxTokens);
+              sortBy === "tokens"
+                ? computeSharePercent(group.rolledTotalTokens, maxTokens)
+                : computeSharePercent(group.rolledCostUsd, maxCostUsd);
 
             return (
               <Fragment key={root.conversationId}>
@@ -332,16 +332,13 @@ export const ConversationDesktopTable = memo(function ConversationDesktopTable({
                     </Tooltip>
                   </TableCell>
 
-                  {/* 列 4：总 Token + 相对消耗占比细条 */}
-                  <TableCell className="w-28 py-2.5 pr-3 text-right font-mono tabular-nums">
+                  {/* 列 4：总 Token（浅色辅值） */}
+                  <TableCell className="py-2.5 pr-3 text-right font-mono text-[11.5px] text-[var(--theme-text-muted)] tabular-nums">
                     <Tooltip>
                       <TooltipTrigger asChild>
-                        <div className="ml-auto flex w-24 flex-col items-end gap-1">
-                          <span className="font-semibold text-[var(--theme-text)]">
-                            {formatTokens(group.rolledTotalTokens)}
-                          </span>
-                          <UsageShareBar percent={sharePct} color={modelStyle.color} />
-                        </div>
+                        <span className="cursor-default">
+                          {formatTokens(group.rolledTotalTokens)}
+                        </span>
                       </TooltipTrigger>
                       <TooltipContent>
                         精确总计: {formatExactNumber(group.rolledTotalTokens)} tokens
@@ -349,9 +346,14 @@ export const ConversationDesktopTable = memo(function ConversationDesktopTable({
                     </Tooltip>
                   </TableCell>
 
-                  {/* 列 5：成本 */}
-                  <TableCell className="py-2.5 pr-3 text-right font-mono font-medium text-[var(--theme-text-secondary)] tabular-nums">
-                    {formatUsd(group.rolledCostUsd)}
+                  {/* 列 5：成本（深色加粗主值 + 相对消耗占比细条） */}
+                  <TableCell className="w-28 py-2.5 pr-3 text-right font-mono tabular-nums">
+                    <div className="ml-auto flex w-24 flex-col items-end gap-1">
+                      <span className="text-[13px] font-semibold text-[var(--theme-text)]">
+                        {formatUsd(group.rolledCostUsd)}
+                      </span>
+                      <UsageShareBar percent={sharePct} color={modelStyle.color} />
+                    </div>
                   </TableCell>
 
                   {/* 列 6：活跃时间 + 缓存热态指示点 */}
@@ -417,10 +419,10 @@ export const ConversationDesktopTable = memo(function ConversationDesktopTable({
                       >
                         {formatPercent(root.cacheHitRate)}
                       </TableCell>
-                      <TableCell className="py-1.5 pr-3 text-right font-mono font-medium text-[var(--theme-text-secondary)] tabular-nums">
+                      <TableCell className="py-1.5 pr-3 text-right font-mono text-[var(--theme-text-muted)] tabular-nums">
                         {formatTokens(root.totalTokens)}
                       </TableCell>
-                      <TableCell className="py-1.5 pr-3 text-right font-mono text-[var(--theme-text-muted)] tabular-nums">
+                      <TableCell className="py-1.5 pr-3 text-right font-mono font-semibold text-[var(--theme-text)] tabular-nums">
                         {formatUsd(root.estimatedCostUsd)}
                       </TableCell>
                       <TableCell className="py-1.5 pr-3.5 text-right text-[var(--theme-text-muted)] tabular-nums">
@@ -464,10 +466,10 @@ export const ConversationDesktopTable = memo(function ConversationDesktopTable({
                           >
                             {formatPercent(sub.cacheHitRate)}
                           </TableCell>
-                          <TableCell className="py-1.5 pr-3 text-right font-mono font-medium text-[var(--theme-text-secondary)] tabular-nums">
+                          <TableCell className="py-1.5 pr-3 text-right font-mono text-[var(--theme-text-muted)] tabular-nums">
                             {formatTokens(sub.totalTokens)}
                           </TableCell>
-                          <TableCell className="py-1.5 pr-3 text-right font-mono text-[var(--theme-text-muted)] tabular-nums">
+                          <TableCell className="py-1.5 pr-3 text-right font-mono font-semibold text-[var(--theme-text)] tabular-nums">
                             {formatUsd(sub.estimatedCostUsd)}
                           </TableCell>
                           <TableCell className="py-1.5 pr-3.5 text-right text-[var(--theme-text-muted)] tabular-nums">
