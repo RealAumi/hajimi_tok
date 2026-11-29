@@ -1,6 +1,6 @@
 /**
  * Input: React 状态/引用/副作用钩子、@/lib/brandBlessings 30 句吉祥话洗牌抽签与 public/mitok-logo.png。
- * Output: 导出 BrandLogo 可互动品牌徽标组件，支持 1/2/3 连击渐进反馈与三连击极简纯文案吉祥话浮层（3 秒自动关闭）。
+ * Output: 导出 BrandLogo 可互动品牌徽标组件，支持 1/2/3 连击渐进反馈与三连击单行胶囊吉祥话浮层（2 秒自动关闭）。
  * Pos: 全局品牌视觉与轻互动彩蛋入口，复用于主看板与重置日历顶栏（src/components/BrandLogo.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -23,7 +23,7 @@ interface ActiveFortune {
 
 const COMBO_RESET_MS = 1800; // 1 击 / 2 击等待连点的窗口时长
 const SPARK_TTL_MS = 680; // 星花粒子存活时长
-const FORTUNE_AUTO_HIDE_MS = 3000; // 彩蛋祝福语 3 秒自动消失
+const FORTUNE_AUTO_HIDE_MS = 2000; // 彩蛋单行祝福语 2 秒自动消失
 
 const SPARK_SETS: Record<1 | 2 | 3, ReadonlyArray<Omit<SparkParticle, "id">>> = {
   1: [{ sx: 14, sy: -14, color: "#38bdf8", size: 10 }],
@@ -205,9 +205,9 @@ export function BrandLogo({ className }: { className?: string }) {
           role="status"
           aria-live="polite"
           data-slot="mitok-blessing-popover"
-          className="theme-popover-surface mitok-fortune-in pointer-events-none absolute top-full left-0 z-50 mt-2 w-max max-w-[min(280px,calc(100vw-24px))] rounded-xl border px-3 py-2"
+          className="theme-popover-surface mitok-fortune-in pointer-events-none absolute top-full left-0 z-50 mt-2 max-w-[calc(100vw-24px)] rounded-full border px-3 py-1.5"
         >
-          <p className="text-[13px] leading-snug font-medium text-[var(--theme-text)]">
+          <p className="truncate whitespace-nowrap text-[12.5px] leading-none font-medium text-[var(--theme-text)]">
             {fortune.text}
           </p>
         </div>

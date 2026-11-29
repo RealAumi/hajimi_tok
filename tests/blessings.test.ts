@@ -15,6 +15,7 @@ describe("brandBlessings", () => {
     const seen = new Set<string>();
     for (const line of BRAND_BLESSINGS) {
       expect(line.trim().length).toBeGreaterThanOrEqual(8);
+      expect(line.trim().length).toBeLessThanOrEqual(14);
       expect(EMOJI_RE.test(line)).toBe(false);
       seen.add(line);
     }
