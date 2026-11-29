@@ -1,4 +1,8 @@
-# 哈吉米统计
+<p align="left">
+  <img src="public/mitok-logo.png" width="64" height="64" alt="MiTok" />
+</p>
+
+# MiTok
 
 纯本地只读的 AntiGravity Token 消耗看板，零代理、零上传；自动兼容原生 `~/.gemini/antigravity` 与 **T3 Code** 多账号。
 

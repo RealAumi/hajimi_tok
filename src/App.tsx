@@ -5,7 +5,7 @@
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { lazy, startTransition, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Activity, AlertCircle, ArrowUp, CalendarDays, List } from "lucide-react";
+import { AlertCircle, ArrowUp, CalendarDays, List } from "lucide-react";
 import type {
   ConversationUsageSummary,
   DashboardSummaryPayload,
@@ -20,6 +20,7 @@ import {
 } from "@/lib/format";
 import { resolveModelPool, stripModelReasoningSuffix } from "@/lib/models";
 import { useThemeState } from "@/lib/theme";
+import { BrandLogo } from "@/components/BrandLogo";
 import { CacheHitRateCard } from "@/components/CacheHitRateCard";
 import { DailyUsageCard } from "@/components/DailyUsageCard";
 import { KpiCards } from "@/components/KpiCards";
@@ -460,11 +461,9 @@ export function App() {
           <div className="mx-auto flex max-w-[1320px] flex-wrap items-center justify-between gap-2 px-3 py-2 sm:gap-3 sm:px-6 sm:py-2.5">
             <div className="flex min-w-0 flex-wrap items-center gap-2 sm:gap-3">
               <div className="flex shrink-0 items-center gap-2">
-                <div className="theme-brand-badge flex size-6 items-center justify-center rounded-lg sm:size-7">
-                  <Activity className="size-3.5 stroke-[2.2]" />
-                </div>
+                <BrandLogo />
                 <h1 className="text-[14px] font-semibold tracking-tight whitespace-nowrap text-[var(--theme-text)]">
-                  哈吉米统计
+                  MiTok
                 </h1>
               </div>
 

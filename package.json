@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "哈吉米统计 — Standalone local telemetry & token usage analytics dashboard for Google AntiGravity",
+  "description": "MiTok — Standalone local telemetry & token usage analytics dashboard for Google AntiGravity",
   "engines": {
     "node": ">=22.12.0"
   },

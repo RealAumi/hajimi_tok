@@ -6,7 +6,6 @@
  */
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
-  Activity,
   ArrowLeft,
   CalendarDays,
   ChevronLeft,
@@ -23,6 +22,7 @@ import {
   type ResetCalendarItem,
 } from "@/lib/format";
 import { useThemeState } from "@/lib/theme";
+import { BrandLogo } from "@/components/BrandLogo";
 import { ThemeSwitcher } from "@/components/ThemeSwitcher";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -104,7 +104,10 @@ export function ResetCalendarPage({ onNavigateHome }: { onNavigateHome?: () => v
   }, []);
 
   useEffect(() => {
-    document.title = "哈吉米统计 · 重置日历";
+    document.title = "MiTok · 重置日历";
+    return () => {
+      document.title = "MiTok";
+    };
   }, []);
 
   const loadResets = useCallback(async () => {
@@ -231,9 +234,7 @@ export function ResetCalendarPage({ onNavigateHome }: { onNavigateHome?: () => v
         <header className="theme-header sticky top-0 z-30 border-b">
           <div className="mx-auto flex max-w-[1320px] flex-wrap items-center justify-between gap-2 px-3 py-2 sm:px-6 sm:py-2.5">
             <div className="flex min-w-0 items-center gap-2">
-              <div className="theme-brand-badge flex size-6 shrink-0 items-center justify-center rounded-lg sm:size-7">
-                <Activity className="size-3.5" />
-              </div>
+              <BrandLogo />
               <h1 className="shrink-0 text-[13px] font-semibold tracking-tight text-[var(--theme-text)]">
                 重置日历
               </h1>
