@@ -143,6 +143,7 @@ export const KpiCards = memo(function KpiCards({
   const {
     isWeeklyPoolView,
     canWriteWeeklyCalibration,
+    isCalibrationReadOnly,
     calibrationSyncError,
     activeCalibration,
     draftPct,
@@ -533,7 +534,9 @@ export const KpiCards = memo(function KpiCards({
                   ? calibrationSyncError
                   : canWriteWeeklyCalibration
                     ? undefined
-                    : "历史周视图或同步中仅支持只读查看，切回当前 7d 整池可修改校准"
+                    : isCalibrationReadOnly
+                      ? "云端只读镜像，周剩自动跟随官方实时快照（手工修改请前往本机看板）"
+                      : "历史周视图或同步中仅支持只读查看，切回当前 7d 整池可修改校准"
               }
               aria-label="输入官方周剩余百分比以反算周满额"
               placeholder="--"

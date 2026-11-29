@@ -7,7 +7,6 @@
 - `CacheHitRateCard.tsx`｜缓存命中率（今日 / 按日 / TTL 衰减切换，含无冲突模型配色与扁平图例）
 - `CacheTtlPanel.tsx`｜实测缓存 TTL 衰减曲线与各项目速览
 - `ModelCallChart.tsx`｜单次节点折线（消耗 / 缓存率含冷启动去噪 / TPS，含稀疏分段防跨图拉直与模型色彩去重器）
-- `ModelBreakdownCard.tsx`｜模型消耗分布与占比排行榜卡片（与 TPS 曲线组成 8:4 非对称 Bento 行）
 - `ConversationExplorer.tsx`｜响应式主会话列表调度容器（搜索、极简图标筛选、移动端排序条与首屏分页展开）
 - `ConversationDesktopTable.tsx`｜主会话列表桌面端（>=768px）精简 6 列表格（金额深色为主、Token 浅色为辅、消耗占比条与子行限流展开）
 - `ConversationMobileList.tsx`｜主会话列表移动端（<768px）零横滑紧凑双行视图（金额深色加粗为主、Token 浅色为辅）与共享图标原语

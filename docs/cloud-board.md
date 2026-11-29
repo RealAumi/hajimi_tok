@@ -56,7 +56,7 @@ gcloud storage buckets create gs://<YOUR_BUCKET_NAME> \
   - 托管 `dist/` 与 `/api/healthz` 健康检查；
   - 校验登录密码（`VIEW_PASSWORD`）并签发 HttpOnly Cookie（`COOKIE_SECRET`）；
   - 接收带 `Authorization: Bearer <PUSH_TOKEN>` 的 `POST /api/push` 快照写入 GCS（`GCS_BUCKET` / `GCS_OBJECT`）；
-  - 向已登录页面提供 `/api/summary`、`/api/conversations/:id`、`/api/resets` 等只读快照响应。
+  - 向已登录页面提供 `/api/summary`、`/api/conversations/:id`、`/api/resets` 与 `/api/calibrations`（返回 `readOnly: true`，前端自动跟随实时官方周剩余）等只读快照响应。
 - `Dockerfile`：
 
 ```dockerfile

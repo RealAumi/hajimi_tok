@@ -30,6 +30,10 @@ import {
   formatCompactGap,
   resolveLiveCacheWarmth,
 } from "../src/lib/cacheTtl";
+import {
+  resolveLiveWeeklyCalibration,
+  selectActiveWeeklyCalibration,
+} from "../src/lib/useWeeklyCalibration";
 import type { StepUsageRecord } from "../src/types/telemetry";
 import { buildModelShortcuts } from "../src/App";
 
@@ -692,6 +696,60 @@ describe("AntiGravity Token Engine", () => {
     ).toBe("cold");
     expect(
       resolveLiveCacheWarmth("2026-11-24T08:00:00.000Z", "Gemini 4 Neon", undefined, nowMs)
+    ).toBeNull();
+  });
+
+  it("overlays fresher liveQuota over stale calibrations in read-only mirror mode while honoring newer manual anchors", () => {
+    const win = {
+      mode: "7d" as const,
+      label: "当前 7d",
+      windowStart: "2026-11-26T07:04:48.000Z",
+      windowEnd: "2026-12-03T07:04:48.000Z",
+      resetsInMs: 1000,
+      isIdleReset: false,
+      active5hTokens: 0,
+      active5hResetsAt: "",
+      active7dTokens: 868_682_510,
+      active7dResetsAt: "2026-12-03T07:04:48.000Z",
+    };
+    const live = resolveLiveWeeklyCalibration(
+      {
+        remainingPct: 13.74,
+        resetTime: "2026-12-03T07:02:00Z",
+        updatedAt: "2026-11-29T03:23:14.268Z",
+        windowStart: "2026-11-26T07:04:48.000Z",
+        poolCostUsdAtSample: 363.98,
+        poolTokensAtSample: 868_682_510,
+      },
+      win,
+      { estimatedCostUsd: 364.4, totalTokens: 870_000_000 }
+    );
+    expect(live?.remainingPct).toBe(13.7);
+    expect(live?.calibratedCostUsd).toBe(363.98);
+
+    const staleStored = {
+      remainingPct: 18.9,
+      calibratedCostUsd: 326.63,
+      calibratedTokens: 783_117_024,
+      calibratedAt: "2026-11-28T14:43:15.557Z",
+    };
+    expect(selectActiveWeeklyCalibration(staleStored, live, true)?.remainingPct).toBe(13.7);
+    expect(selectActiveWeeklyCalibration(null, live, true)?.remainingPct).toBe(13.7);
+    expect(selectActiveWeeklyCalibration(staleStored, live, false)?.remainingPct).toBe(18.9);
+
+    const newerManual = {
+      remainingPct: 12.5,
+      calibratedCostUsd: 370,
+      calibratedTokens: 880_000_000,
+      calibratedAt: "2026-11-29T04:00:00.000Z",
+    };
+    expect(selectActiveWeeklyCalibration(newerManual, live, true)?.remainingPct).toBe(12.5);
+    expect(
+      resolveLiveWeeklyCalibration(
+        { remainingPct: 100, resetTime: "", updatedAt: "2026-11-29T03:23:14.268Z" },
+        win,
+        { estimatedCostUsd: 0, totalTokens: 10 }
+      )
     ).toBeNull();
   });
 });

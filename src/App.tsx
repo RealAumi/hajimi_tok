@@ -23,7 +23,6 @@ import { useThemeState } from "@/lib/theme";
 import { CacheHitRateCard } from "@/components/CacheHitRateCard";
 import { DailyUsageCard } from "@/components/DailyUsageCard";
 import { KpiCards } from "@/components/KpiCards";
-import { ModelBreakdownCard } from "@/components/ModelBreakdownCard";
 import { ModelCallChart, type NodeWindowKey } from "@/components/ModelCallChart";
 import {
   ConversationExplorer,
@@ -660,10 +659,7 @@ export function App() {
                 <div className="theme-card h-[268px] animate-pulse rounded-2xl border" />
                 <div className="theme-card h-[268px] animate-pulse rounded-2xl border" />
               </div>
-              <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-                <div className="theme-card h-[268px] animate-pulse rounded-2xl border lg:col-span-8" />
-                <div className="theme-card h-[268px] animate-pulse rounded-2xl border lg:col-span-4" />
-              </div>
+              <div className="theme-card h-[268px] animate-pulse rounded-2xl border" />
             </div>
           ) : summary ? (
             <>
@@ -724,30 +720,17 @@ export function App() {
                   onSelectConversationId={setActiveConvId}
                 />
               </div>
-              <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-                <div className="min-w-0 lg:col-span-8">
-                  <ModelCallChart
-                    variant="tps"
-                    nodes={summary.callTimeline}
-                    byModel={summary.byModel}
-                    totalCallCount={summary.totals.callCount}
-                    windowKey={chartWindow}
-                    onWindowKeyChange={setChartWindow}
-                    hoveredSeq={hoveredNodeSeq}
-                    onHoverSeq={setHoveredNodeSeq}
-                    onSelectConversationId={setActiveConvId}
-                  />
-                </div>
-                <div className="min-w-0 lg:col-span-4">
-                  <ModelBreakdownCard
-                    byModel={summary.byModel}
-                    totalCostUsd={summary.totals.estimatedCostUsd}
-                    totalTokens={summary.totals.totalTokens}
-                    selectedModel={selectedModel}
-                    onSelectModel={setSelectedModel}
-                  />
-                </div>
-              </div>
+              <ModelCallChart
+                variant="tps"
+                nodes={summary.callTimeline}
+                byModel={summary.byModel}
+                totalCallCount={summary.totals.callCount}
+                windowKey={chartWindow}
+                onWindowKeyChange={setChartWindow}
+                hoveredSeq={hoveredNodeSeq}
+                onHoverSeq={setHoveredNodeSeq}
+                onSelectConversationId={setActiveConvId}
+              />
               <div id="main-conversations" className="scroll-mt-24">
                 <ConversationExplorer
                   conversations={summary.conversations}

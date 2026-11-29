@@ -1,6 +1,6 @@
 /**
  * Input: React 钩子、GlobalKpiTotals/LivePoolQuotaSnapshot/QuotaCycleInfo 类型与 @/lib/format 周校准计算工具。
- * Output: 导出 useWeeklyCalibration Hook，封装周配额剩余%读取、服务端同步、官方 statusLine 自动回填与防抖写回逻辑。
+ * Output: 导出 useWeeklyCalibration Hook 及 resolveLiveWeeklyCalibration / selectActiveWeeklyCalibration 纯函数，封装周配额剩余%读取、只读云端镜像实时快照跟随与本地防抖写回逻辑。
  * Pos: 看板周配额校准状态逻辑层（src/lib/useWeeklyCalibration.ts），解耦 KpiCards 展示组件与网络同步细节。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -15,6 +15,53 @@ import {
 } from "@/lib/format";
 
 const WEEKLY_CALIBRATION_STORAGE_KEY = "agy_weekly_quota_calibrations_v1";
+
+/** 根据当前 7d 窗口与官方实时快照构造有效周校准对象（跨窗或非法值返回 null） */
+export function resolveLiveWeeklyCalibration(
+  liveQuota: LivePoolQuotaSnapshot | undefined,
+  quotaWindow: QuotaCycleInfo | undefined,
+  totals: Pick<GlobalKpiTotals, "estimatedCostUsd" | "totalTokens">
+): WeeklyQuotaCalibration | null {
+  if (!liveQuota || !quotaWindow?.windowStart || quotaWindow.mode !== "7d") return null;
+  if (!Number.isFinite(liveQuota.remainingPct) || liveQuota.remainingPct < 0 || liveQuota.remainingPct >= 100) {
+    return null;
+  }
+  if (liveQuota.windowStart && liveQuota.windowStart !== quotaWindow.windowStart) return null;
+  const liveMs = Date.parse(liveQuota.updatedAt);
+  const startMs = Date.parse(quotaWindow.windowStart);
+  const endMs = quotaWindow.windowEnd ? Date.parse(quotaWindow.windowEnd) : 0;
+  if (!Number.isFinite(liveMs) || (startMs > 0 && liveMs < startMs) || (endMs > 0 && liveMs >= endMs)) {
+    return null;
+  }
+  const sampleCostUsd =
+    typeof liveQuota.poolCostUsdAtSample === "number" && liveQuota.poolCostUsdAtSample >= 0
+      ? liveQuota.poolCostUsdAtSample
+      : totals.estimatedCostUsd;
+  const sampleTokens =
+    typeof liveQuota.poolTokensAtSample === "number" && liveQuota.poolTokensAtSample >= 0
+      ? liveQuota.poolTokensAtSample
+      : totals.totalTokens;
+  if (sampleTokens <= 0) return null;
+  return {
+    remainingPct: Math.round(liveQuota.remainingPct * 10) / 10,
+    calibratedCostUsd: sampleCostUsd,
+    calibratedTokens: sampleTokens,
+    calibratedAt: liveQuota.updatedAt,
+  };
+}
+
+/** 在已保存校准与官方实时快照之间择优（只读镜像端优先采纳更新的实时快照，确保与顶栏一致） */
+export function selectActiveWeeklyCalibration(
+  stored: WeeklyQuotaCalibration | null,
+  live: WeeklyQuotaCalibration | null,
+  preferLive: boolean
+): WeeklyQuotaCalibration | null {
+  if (!preferLive || !live) return stored;
+  if (!stored) return live;
+  const liveMs = Date.parse(live.calibratedAt || "");
+  const storedMs = Date.parse(stored.calibratedAt || "");
+  return Number.isFinite(liveMs) && (!Number.isFinite(storedMs) || liveMs >= storedMs) ? live : stored;
+}
 
 interface UseWeeklyCalibrationArgs {
   totals: GlobalKpiTotals;
@@ -44,8 +91,11 @@ export function useWeeklyCalibration({
       (quotaWindow.mode === "7d" || quotaWindow.mode.startsWith("window:"))
   );
   const [calibrationsSynced, setCalibrationsSynced] = useState(false);
+  const [serverReadOnly, setServerReadOnly] = useState(false);
   const [calibrationSyncError, setCalibrationSyncError] = useState("");
-  const canWriteWeeklyCalibration = Boolean(calibrationsSynced && isWeeklyPoolView && quotaWindow?.mode === "7d");
+  const canWriteWeeklyCalibration = Boolean(
+    calibrationsSynced && !serverReadOnly && isWeeklyPoolView && quotaWindow?.mode === "7d"
+  );
   const calibrationKey = isWeeklyPoolView ? `${activePoolKey}:${quotaWindow!.windowStart}` : "";
   const [calibrations, setCalibrations] = useState<Record<string, WeeklyQuotaCalibration>>(() =>
     readStoredJson<Record<string, WeeklyQuotaCalibration>>(calStoreKey, {})
@@ -57,7 +107,25 @@ export function useWeeklyCalibration({
         : null,
     [calibrations, isWeeklyPoolView, activePoolKey, quotaWindow?.windowStart, quotaWindow?.windowEnd]
   );
-  const activeCalibration = matchedCalibration?.calibration ?? null;
+  const storedCalibration = matchedCalibration?.calibration ?? null;
+  const liveCalibration = useMemo(
+    () =>
+      isWeeklyPoolView && calibrationKey
+        ? resolveLiveWeeklyCalibration(liveQuota, quotaWindow, totals)
+        : null,
+    [
+      isWeeklyPoolView,
+      calibrationKey,
+      liveQuota,
+      quotaWindow,
+      totals.estimatedCostUsd,
+      totals.totalTokens,
+    ]
+  );
+  const activeCalibration = useMemo(
+    () => selectActiveWeeklyCalibration(storedCalibration, liveCalibration, serverReadOnly),
+    [storedCalibration, liveCalibration, serverReadOnly]
+  );
   const [draftPct, setDraftPct] = useState<string>(() => (activeCalibration ? String(activeCalibration.remainingPct) : ""));
 
   const userTouchedKeysRef = useRef<Set<string>>(new Set());
@@ -91,6 +159,7 @@ export function useWeeklyCalibration({
 
   useEffect(() => {
     let cancelled = false;
+    setServerReadOnly(false);
     (async () => {
       try {
         const res = await fetch(calUrl);
@@ -101,10 +170,16 @@ export function useWeeklyCalibration({
           }
           return;
         }
-        const data = (await res.json()) as { calibrations?: Record<string, WeeklyQuotaCalibration>; initialized?: boolean } | null;
+        const data = (await res.json()) as {
+          calibrations?: Record<string, WeeklyQuotaCalibration>;
+          initialized?: boolean;
+          readOnly?: boolean;
+        } | null;
         if (cancelled || !data?.calibrations) return;
+        const isReadOnly = Boolean(data.readOnly);
+        setServerReadOnly(isReadOnly);
 
-        if (data.initialized) {
+        if (data.initialized || isReadOnly) {
           setCalibrations((prev) => {
             const next = { ...data.calibrations! };
             for (const k of userTouchedKeysRef.current) {
@@ -154,20 +229,13 @@ export function useWeeklyCalibration({
   }, [calUrl, calStoreKey]);
 
   useEffect(() => {
-    if (!calibrationsSynced || !canWriteWeeklyCalibration || !calibrationKey || !liveQuota) return;
-    if (liveQuota.remainingPct < 0 || liveQuota.remainingPct >= 100) return;
-    if (liveQuota.windowStart && liveQuota.windowStart !== quotaWindow?.windowStart) return;
-    const liveMs = Date.parse(liveQuota.updatedAt);
-    const startMs = quotaWindow?.windowStart ? Date.parse(quotaWindow.windowStart) : 0;
-    const endMs = quotaWindow?.windowEnd ? Date.parse(quotaWindow.windowEnd) : 0;
-    if (!Number.isFinite(liveMs) || (startMs > 0 && liveMs < startMs) || (endMs > 0 && liveMs >= endMs)) return;
-    const sampleCostUsd = typeof liveQuota.poolCostUsdAtSample === "number" && liveQuota.poolCostUsdAtSample >= 0 ? liveQuota.poolCostUsdAtSample : totals.estimatedCostUsd;
-    const sampleTokens = typeof liveQuota.poolTokensAtSample === "number" && liveQuota.poolTokensAtSample >= 0 ? liveQuota.poolTokensAtSample : totals.totalTokens;
-    if (sampleTokens <= 0) return;
-    const liveSig = `${calibrationKey}|${liveQuota.updatedAt}|${liveQuota.remainingPct}|${sampleTokens}`;
+    if (!calibrationsSynced || !canWriteWeeklyCalibration || !calibrationKey || !liveCalibration) return;
+    const liveMs = Date.parse(liveCalibration.calibratedAt);
+    if (!Number.isFinite(liveMs)) return;
+    const liveSig = `${calibrationKey}|${liveCalibration.calibratedAt}|${liveCalibration.remainingPct}|${liveCalibration.calibratedTokens}`;
     if (appliedLiveAtRef.current === liveSig) return;
     const deletedMs = deletedAtByKeyRef.current.get(calibrationKey) ?? 0;
-    const activeAtMs = activeCalibration ? Date.parse(activeCalibration.calibratedAt || "") : 0;
+    const activeAtMs = storedCalibration ? Date.parse(storedCalibration.calibratedAt || "") : 0;
     if (Math.max(Number.isFinite(activeAtMs) ? activeAtMs : 0, deletedMs) >= liveMs) {
       appliedLiveAtRef.current = liveSig;
       return;
@@ -175,21 +243,15 @@ export function useWeeklyCalibration({
     appliedLiveAtRef.current = liveSig;
     const reqKey = calibrationKey;
     const reqSeq = bumpKeySeq(reqKey);
-    const entry: WeeklyQuotaCalibration = {
-      remainingPct: liveQuota.remainingPct,
-      calibratedCostUsd: sampleCostUsd,
-      calibratedTokens: sampleTokens,
-      calibratedAt: liveQuota.updatedAt,
-    };
     void fetch(calUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ key: reqKey, source: "auto", ...entry }),
+      body: JSON.stringify({ key: reqKey, source: "auto", ...liveCalibration }),
     })
       .then((res) => (res.ok ? res.json() : null))
       .then((payload) => syncAuthoritativeKey(reqKey, reqSeq, payload))
       .catch(() => undefined);
-  }, [calibrationsSynced, canWriteWeeklyCalibration, calibrationKey, liveQuota, quotaWindow?.windowStart, quotaWindow?.windowEnd, totals.estimatedCostUsd, totals.totalTokens, activeCalibration, calUrl]);
+  }, [calibrationsSynced, canWriteWeeklyCalibration, calibrationKey, liveCalibration, storedCalibration, calUrl]);
 
   useEffect(() => {
     const keyChanged = prevCalibrationKeyRef.current !== calibrationKey;
@@ -278,6 +340,7 @@ export function useWeeklyCalibration({
   return {
     isWeeklyPoolView,
     canWriteWeeklyCalibration,
+    isCalibrationReadOnly: serverReadOnly,
     calibrationSyncError,
     activeCalibration,
     weeklyProjection,
