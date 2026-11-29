@@ -32,6 +32,9 @@
     "remote:push:uninstall": "node scripts/remote-setup.mjs push-uninstall",
     "remote:autodeploy:install": "node scripts/remote-setup.mjs autodeploy-install",
     "remote:autodeploy:uninstall": "node scripts/remote-setup.mjs autodeploy-uninstall",
+    "peer:push:once": "NODE_OPTIONS='--no-warnings' tsx scripts/peer-push.mjs --once",
+    "peer:push:install": "NODE_OPTIONS='--no-warnings' tsx scripts/peer-push.mjs --install",
+    "peer:push:uninstall": "NODE_OPTIONS='--no-warnings' tsx scripts/peer-push.mjs --uninstall",
     "remote:shortcut": "node scripts/remote-setup.mjs shortcut"
   },
   "dependencies": {

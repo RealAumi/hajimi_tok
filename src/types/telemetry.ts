@@ -288,6 +288,7 @@ export interface DataSourceInfo {
   estimatedCostUsd: number; // 当前筛选条件下等效 API 成本（USD）
   cacheHitRate: number; // 当前筛选条件下缓存命中率（0 ~ 1）
   lastActiveAt: string; // 最近活跃时间 ISO-8601
+  accountKey?: string; // 匿名 16 位邮箱单向哈希（供跨机同账号自动归并，不暴露明文邮箱）
   mergedKinds?: DataSourceKind[]; // 若按 Google 账号自动合并了多端目录（如 T3 + 原生），列出所含端类型
   weeklyQuota?: {
     gemini?: SourcePoolQuotaBadge; // Gemini 池当前 7d 周剩余摘要

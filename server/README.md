@@ -10,6 +10,7 @@
 - `quotaCycle.ts`｜按配额池切分 5h / 7d 周期与倒计时（含 `WeakMap` 预解析时间戳与分池升序时间线索引）
 - `resetStore.ts`｜合并仓库 `shared-resets.json` 与本机重置/校准/实时配额读写（支持只读公共视图）
 - `aggregator.ts`｜KPI、模型、项目、TTL（`WeakMap` 缓存）与严格 `nodeLimit` 调用时间线聚合
-- `multiSource.ts`｜多账号共享扫描与 T3 索引、跨源 `conversationId` 去重、同账号多目录合并、多源组合响应缓存、单账号周剩余配额直出与分账号状态隔离编排
+- `multiSource.ts`｜多账号共享扫描与 T3 索引、跨源 `conversationId` 去重、同账号多目录与副机脱敏账本合并、多源组合响应缓存、单账号周剩余配额直出与分账号状态隔离编排
+- `peerLedger.ts`｜跨机脱敏账本模型、匿名邮箱哈希账号匹配、副机文件原子落盘与本机只读扫描适配层
 - `app.ts`｜HTTP API（`/api/*`、`GET /api/sources`、`?source=`、`nodeLimit`、`summary`/`conversations/:id` `WeakMap` 序列化+ETag 304+gzip 缓存）与不可变静态资源内存缓存托管
 - `index.ts`｜本地常驻服务入口（`:4318`）、多账号编排、400K 压缩提醒自动补装、每 10 分钟后台静默自更新、可选仓库外后置远程发版钩子与多账号 `agy` 官方周剩配额定时刷新

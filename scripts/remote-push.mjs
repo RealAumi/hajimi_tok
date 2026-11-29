@@ -133,6 +133,55 @@ function buildViewDelta(prevView, nextView) {
 
 let syncedState = null;
 let lastHistoryScanAt = 0;
+let lastPeerEtag = "";
+const PEERS_DIR = path.join(process.env.AGY_STATE_DIR?.trim() || path.join(os.homedir(), ".hamiji-sta"), "peers");
+
+/** 从共享远程看板拉取其他副机（如公司 Mac）的脱敏账本落盘至 ~/.hamiji-sta/peers，供本机 :4318 合并还原完整一周 */
+async function pullPeerLedgersToLocal() {
+  try {
+    const res = await fetch(`${REMOTE_URL}/api/peer-ledger`, {
+      headers: {
+        "X-Push-Token": PUSH_TOKEN,
+        ...(lastPeerEtag ? { "If-None-Match": lastPeerEtag } : {}),
+      },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (res.status === 304 || res.status === 404) return false;
+    if (!res.ok) return false;
+    const etag = res.headers.get("etag") || "";
+    const data = await res.json();
+    const peers = data?.peers && typeof data.peers === "object" ? data.peers : {};
+    fs.mkdirSync(PEERS_DIR, { recursive: true, mode: 0o700 });
+    const keep = new Set();
+    let changed = false;
+    for (const [rawId, ledger] of Object.entries(peers)) {
+      if (!ledger || !Array.isArray(ledger.accounts)) continue;
+      const safeId = String(ledger.peerId || rawId).trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48) || "peer";
+      const file = `${safeId}.json`;
+      keep.add(file);
+      const abs = path.join(PEERS_DIR, file);
+      let prevRev = "";
+      if (fs.existsSync(abs)) {
+        try { prevRev = JSON.parse(fs.readFileSync(abs, "utf8")).revision || ""; } catch {}
+      }
+      if (prevRev && ledger.revision && prevRev === ledger.revision) continue;
+      const tmp = `${abs}.tmp.${process.pid}.${Date.now()}`;
+      fs.writeFileSync(tmp, JSON.stringify({ ...ledger, peerId: safeId }), { mode: 0o600 });
+      fs.renameSync(tmp, abs);
+      changed = true;
+    }
+    for (const name of fs.readdirSync(PEERS_DIR)) {
+      if (name.endsWith(".json") && !keep.has(name)) {
+        fs.rmSync(path.join(PEERS_DIR, name), { force: true });
+        changed = true;
+      }
+    }
+    if (etag) lastPeerEtag = etag;
+    return changed;
+  } catch {
+    return false;
+  }
+}
 
 async function fetchCurrentLocalState(includeHistorical) {
   const srcResp = await fetchLocalJson("/api/sources");
@@ -264,8 +313,9 @@ async function sendFull(localState) {
 
 async function tick(forceFull = false) {
   try {
+    const peerChanged = await pullPeerLedgersToLocal();
     const now = Date.now();
-    const needHist = forceFull || !syncedState || now - lastHistoryScanAt >= HISTORY_REFRESH_MS;
+    const needHist = forceFull || peerChanged || !syncedState || now - lastHistoryScanAt >= HISTORY_REFRESH_MS;
     const localState = await fetchCurrentLocalState(needHist);
     if (needHist) lastHistoryScanAt = now;
 

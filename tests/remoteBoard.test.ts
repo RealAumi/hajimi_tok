@@ -12,6 +12,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import zlib from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
+import { createPeerLedgerScanner, hashAccountEmail, sanitizeConversationForPeer, writePeerLedgersToDir } from "../server/peerLedger";
 
 const SERVER_SCRIPT = path.resolve(process.cwd(), "deploy", "remote-board", "server.mjs");
 
@@ -218,6 +219,159 @@ describe("deploy/remote-board/server.mjs (VPS disk persistence mode)", () => {
     const summaryData = (await summaryRes.json()) as { totals: { totalTokens: number }; callTimeline: Array<{ seq: number }> };
     expect(summaryData.totals.totalTokens).toBe(2500);
     expect(summaryData.callTimeline.map((n) => n.seq)).toEqual([1, 2]);
+  });
+
+  it("merges peer Mac ledger in cloud live (even when home Mac is offline) and never double-counts after home sync", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mitok-peer-merge-test-"));
+    tempDirs.push(tmp);
+
+    const distDir = path.join(tmp, "dist");
+    fs.mkdirSync(distDir, { recursive: true });
+    fs.writeFileSync(path.join(distDir, "index.html"), "<!doctype html><html><head><title>MiTok</title></head><body>ok</body></html>");
+    const snapshotFile = path.join(tmp, "data", "snapshot.json.gz");
+    const port = await getFreePort();
+    const proc = spawn(process.execPath, [SERVER_SCRIPT], {
+      env: {
+        ...process.env,
+        HOST: "127.0.0.1",
+        PORT: String(port),
+        DIST_DIR: distDir,
+        SNAPSHOT_FILE: snapshotFile,
+        VIEW_PASSWORD: "pass-peer-1",
+        PUSH_TOKEN: "tok-peer-1",
+        COOKIE_SECRET: "sec-peer-1",
+        GCS_BUCKET: "",
+      },
+      stdio: "ignore",
+    });
+    activeProcs.push(proc);
+    const base = `http://127.0.0.1:${port}`;
+    await waitForHealth(base);
+
+    const acctKey = hashAccountEmail("alice@example.com")!;
+    const homeSnap = {
+      mode: "full",
+      schemaVersion: 2,
+      revision: "home-rev-1",
+      syncedAt: "2026-11-29T08:00:00.000Z",
+      sources: [{ id: "t3:main", label: "自用", kind: "t3", accountKey: acctKey, conversationCount: 1, callCount: 1, totalTokens: 1000, estimatedCostUsd: 0.1, todayTotalTokens: 1000, todayEstimatedCostUsd: 0.1, cacheHitRate: 0, lastActiveAt: "2026-11-29T08:00:00.000Z" }],
+      health: { all: { dataDir: "", exists: true }, "t3:main": { dataDir: "", exists: true } },
+      resets: { all: { resets: [] } },
+      calibrations: { all: { calibrations: {}, initialized: true } },
+      summaries: {
+        "all|7d|": {
+          quotaWindow: { mode: "7d", label: "7d", windowStart: "2026-11-25T00:00:00.000Z", windowEnd: "2026-12-02T00:00:00.000Z", resetsInMs: 0, isIdleReset: false, active5hTokens: 0, active5hResetsAt: "", active7dTokens: 1000, active7dResetsAt: "" },
+          totals: { conversationCount: 1, subagentCount: 0, callCount: 1, inputTokens: 800, cacheReadTokens: 0, outputTokens: 200, thinkingTokens: 0, responseTokens: 200, totalTokens: 1000, cacheHitRate: 0, avgLatencyMs: 0, avgTtftMs: 0, avgOutputTps: 0, avgStreamingTps: 0, estimatedCostUsd: 0.1, cacheSavedUsd: 0, todayTotalTokens: 1000, todayEstimatedCostUsd: 0.1 },
+          byModel: [{ modelName: "Gemini 4 Neon", modelId: "gemini-4-neon", conversationCount: 1, callCount: 1, inputTokens: 800, cacheReadTokens: 0, outputTokens: 200, thinkingTokens: 0, responseTokens: 200, totalTokens: 1000, cacheHitRate: 0, avgLatencyMs: 0, avgOutputTps: 0, avgStreamingTps: 0, estimatedCostUsd: 0.1, cacheSavedUsd: 0, shareOfTotalTokens: 1 }],
+          byWorkspace: [{ workspaceName: "home_proj", workspacePath: "", conversationCount: 1, subagentCount: 0, callCount: 1, inputTokens: 800, cacheReadTokens: 0, outputTokens: 200, totalTokens: 1000, cacheHitRate: 0, estimatedCostUsd: 0.1, lastActiveAt: "2026-11-29T08:00:00.000Z", shareOfTotalTokens: 1 }],
+          dailyTrend: [{ bucketKey: "2026-11-29", label: "11-29", callCount: 1, inputTokens: 800, cacheReadTokens: 0, outputTokens: 200, thinkingTokens: 0, totalTokens: 1000, estimatedCostUsd: 0.1, models: [{ modelName: "Gemini 4 Neon", modelId: "gemini-4-neon", callCount: 1, inputTokens: 800, cacheReadTokens: 0, outputTokens: 200, totalTokens: 1000, estimatedCostUsd: 0.1 }] }],
+          conversations: [{ conversationId: "home-c1", title: "家里会话", firstPromptPreview: "", workspaceUri: "", workspaceName: "home_proj", workspacePath: "", parentConversationId: "", nestingDepth: 0, agentName: "", archived: false, status: "idle", createdAt: "2026-11-29T08:00:00.000Z", lastModifiedAt: "2026-11-29T08:00:00.000Z", models: ["Gemini 4 Neon"], primaryModel: "Gemini 4 Neon", callCount: 1, stepCount: 2, inputTokens: 800, cacheReadTokens: 0, outputTokens: 200, thinkingTokens: 0, responseTokens: 200, totalTokens: 1000, cacheHitRate: 0, peakContextUsed: 1000, contextLimit: 0, totalLatencyMs: 0, estimatedCostUsd: 0.1, cacheSavedUsd: 0, subagentCount: 0, sourceId: "t3:main", sourceLabel: "自用" }],
+          callTimeline: [{ seq: 1, conversationId: "home-c1", conversationTitle: "家里会话", callIndex: 0, timestamp: "2026-11-29T08:00:00.000Z", modelName: "Gemini 4 Neon", inputTokens: 800, cacheReadTokens: 0, outputTokens: 200, totalTokens: 1000, cumulativeTokens: 1000, modelCumulativeTokens: 1000, latencyMs: 0, ttftMs: 0, outputTps: 0, estimatedCostUsd: 0.1 }],
+          availableWorkspaces: ["home_proj"],
+          availableModels: ["Gemini 4 Neon"],
+        },
+      },
+    };
+    const pushHome = await fetch(`${base}/api/push`, {
+      method: "POST",
+      headers: { "X-Push-Token": "tok-peer-1", "Content-Type": "application/json" },
+      body: JSON.stringify(homeSnap),
+    });
+    expect(pushHome.status).toBe(200);
+
+    // 1. 公司 Mac 推送脱敏账本（保留标题与项目名，强制剥离正文与本地路径）
+    const officeConv = sanitizeConversationForPeer(
+      {
+        conversationId: "office-c1", title: "公司核心任务", firstPromptPreview: "TOP SECRET PROMPT",
+        workspaceUri: "file:///Users/corp/secret", workspaceName: "corp_app", workspacePath: "/Users/corp/secret",
+        parentConversationId: "", nestingDepth: 0, agentName: "", archived: false, status: "idle",
+        createdAt: "2026-11-29T09:00:00.000Z", lastModifiedAt: "2026-11-29T09:00:00.000Z",
+        models: ["Claude Opus 5.5"], primaryModel: "Claude Opus 5.5", callCount: 1, stepCount: 2,
+        inputTokens: 1500, cacheReadTokens: 500, outputTokens: 300, thinkingTokens: 100, responseTokens: 200, totalTokens: 2300,
+        cacheHitRate: 0.25, peakContextUsed: 2000, contextLimit: 200000, totalLatencyMs: 900, estimatedCostUsd: 0.4, cacheSavedUsd: 0.05,
+        subagentCount: 0, toolUsageCounts: { read_file: 1 },
+        steps: [{ callIndex: 0, stepIndex: 1, timestamp: "2026-11-29T09:00:00.000Z", modelId: "claude-opus-5-5", modelName: "Claude Opus 5.5", inputTokens: 1500, cacheReadTokens: 500, outputTokens: 300, thinkingTokens: 100, responseTokens: 200, totalTokens: 2300, contextUsed: 2000, contextLimit: 200000, latencyMs: 900, ttftMs: 200, toolNames: ["read_file"], estimatedCostUsd: 0.4, cacheSavedUsd: 0.05, dataSource: "hybrid" }],
+      },
+      { peerLabel: "公司 Mac", anonymize: false }
+    );
+    expect(officeConv.firstPromptPreview).toBe("");
+    expect(officeConv.workspacePath).toBe("");
+    expect(officeConv.title).toBe("公司核心任务");
+    expect(officeConv.workspaceName).toBe("corp_app");
+
+    const peerPayload = {
+      schemaVersion: 1 as const,
+      peerId: "office-mac",
+      label: "公司 Mac",
+      revision: "peer-rev-1",
+      syncedAt: "2026-11-29T09:05:00.000Z",
+      accounts: [{ sourceId: "native", label: "公司原生", accountKey: acctKey, conversations: [officeConv] }],
+    };
+    const pushPeer = await fetch(`${base}/api/peer-ledger`, {
+      method: "POST",
+      headers: { "X-Push-Token": "tok-peer-1", "Content-Type": "application/json", "Content-Encoding": "gzip" },
+      body: zlib.gzipSync(JSON.stringify(peerPayload)),
+    });
+    expect(pushPeer.status).toBe(200);
+    expect(await pushPeer.json()).toMatchObject({ ok: true, peerId: "office-mac", peerCount: 1, persisted: true });
+
+    // 2. 家里 Mac 离线状态下，云端直合实时返回合并后的总 Token (1000 + 2300 = 3300) 与账号卡片归并
+    const login = await fetch(`${base}/api/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password: "pass-peer-1" }),
+    });
+    const cookie = (login.headers.get("set-cookie") || "").split(";")[0];
+
+    const liveSum = (await (await fetch(`${base}/api/summary?cycle=7d`, { headers: { Cookie: cookie } })).json()) as {
+      totals: { totalTokens: number; estimatedCostUsd: number; conversationCount: number };
+      conversations: Array<{ conversationId: string; sourceId?: string; title: string }>;
+      sources: Array<{ id: string; totalTokens: number }>;
+    };
+    expect(liveSum.totals.totalTokens).toBe(3300);
+    expect(liveSum.totals.estimatedCostUsd).toBeCloseTo(0.5, 6);
+    expect(liveSum.totals.conversationCount).toBe(2);
+    expect(liveSum.conversations.find((c) => c.conversationId === "office-c1")).toMatchObject({ sourceId: "t3:main", title: "公司核心任务" });
+    expect(liveSum.sources.find((s) => s.id === "t3:main")?.totalTokens).toBe(3300);
+
+    // 3. 详情接口直接返回副机完整 steps
+    const detailRes = await fetch(`${base}/api/conversations/office-c1`, { headers: { Cookie: cookie } });
+    expect(detailRes.status).toBe(200);
+    const detail = (await detailRes.json()) as { steps: Array<{ totalTokens: number }> };
+    expect(detail.steps).toHaveLength(1);
+    expect(detail.steps[0].totalTokens).toBe(2300);
+
+    // 4. 家里 Mac 拉回副机账本落盘至 peersDir，校验 createPeerLedgerScanner 匹配同 accountKey 并验证云端零双算
+    const pullPeer = await fetch(`${base}/api/peer-ledger`, { headers: { "X-Push-Token": "tok-peer-1" } });
+    expect(pullPeer.status).toBe(200);
+    const pulled = (await pullPeer.json()) as { peers: Record<string, typeof peerPayload> };
+    const peersDir = path.join(tmp, "peers");
+    expect(writePeerLedgersToDir(peersDir, pulled.peers)).toEqual({ updated: 1, removed: 0 });
+    const peerScanner = createPeerLedgerScanner(peersDir, { accountKey: acctKey, sourceId: "t3:main" });
+    expect(peerScanner.scan(true).conversations.map((c) => c.conversationId)).toEqual(["office-c1"]);
+
+    // 模拟家里 Mac 合并后推回包含 office-c1 的新主快照，云端必须零双算（仍为 3300 而非 5600）
+    const mergedHomeSnap = structuredClone(homeSnap);
+    mergedHomeSnap.revision = "home-rev-2";
+    mergedHomeSnap.sources[0].totalTokens = 3300;
+    mergedHomeSnap.sources[0].estimatedCostUsd = 0.5;
+    mergedHomeSnap.summaries["all|7d|"].totals.totalTokens = 3300;
+    mergedHomeSnap.summaries["all|7d|"].totals.estimatedCostUsd = 0.5;
+    mergedHomeSnap.summaries["all|7d|"].totals.conversationCount = 2;
+    const { steps: _s, toolUsageCounts: _t, ...officeSummary } = officeConv;
+    mergedHomeSnap.summaries["all|7d|"].conversations.push({ ...officeSummary, sourceId: "t3:main", sourceLabel: "自用" });
+    expect((await fetch(`${base}/api/push`, {
+      method: "POST",
+      headers: { "X-Push-Token": "tok-peer-1", "Content-Type": "application/json" },
+      body: JSON.stringify(mergedHomeSnap),
+    })).status).toBe(200);
+
+    const afterHomeSync = (await (await fetch(`${base}/api/summary?cycle=7d`, { headers: { Cookie: cookie } })).json()) as {
+      totals: { totalTokens: number; estimatedCostUsd: number; conversationCount: number };
+    };
+    expect(afterHomeSync.totals.totalTokens).toBe(3300);
+    expect(afterHomeSync.totals.estimatedCostUsd).toBeCloseTo(0.5, 6);
+    expect(afterHomeSync.totals.conversationCount).toBe(2);
   });
 
   it("builds a valid XML-escaped Show Web Page iOS Shortcut plist and rejects non-HTTP(S) URLs", async () => {

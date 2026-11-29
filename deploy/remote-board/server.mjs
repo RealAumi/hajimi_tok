@@ -10,6 +10,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
+import { buildEmptyPeerViewShell, createPeerLedgerStore, findPeerConversationDetail, handlePeerLedgerRoute, mergePeerLedgersIntoSources, mergePeerLedgersIntoSummary } from "./peerMerge.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 8080);
@@ -216,17 +217,16 @@ let snapshotCache = null;
 let snapshotLoadedAt = 0;
 let storageLoadingPromise = null;
 
+const peerStore = createPeerLedgerStore({
+  gcsBucket: GCS_BUCKET, gcsObject: String(process.env.GCS_PEER_OBJECT || "peer-ledgers.json.gz").trim(),
+  diskFile: path.join(path.dirname(SNAPSHOT_FILE), "peer-ledgers.json.gz"), getGcpToken: getGcpAccessToken,
+});
+
 function refreshSnapshotInBackground() {
   if (!storageLoadingPromise) {
     storageLoadingPromise = readSnapshotFromStorage()
-      .then((loaded) => {
-        if (loaded) snapshotCache = loaded;
-        snapshotLoadedAt = Date.now();
-        return snapshotCache;
-      })
-      .finally(() => {
-        storageLoadingPromise = null;
-      });
+      .then((loaded) => { if (loaded) snapshotCache = loaded; snapshotLoadedAt = Date.now(); return snapshotCache; })
+      .finally(() => { storageLoadingPromise = null; });
   }
   return storageLoadingPromise;
 }
@@ -495,7 +495,7 @@ const server = http.createServer(async (req, res) => {
     const pathname = url.pathname;
 
     if (pathname === "/api/healthz") {
-      const snap = await getSnapshot(false);
+      const [snap, peerState] = await Promise.all([getSnapshot(false), peerStore.get(false)]);
       sendJson(res, 200, {
         ok: true,
         storage: GCS_BUCKET ? "gcs" : "disk",
@@ -503,6 +503,8 @@ const server = http.createServer(async (req, res) => {
         revision: snap?.revision || null,
         syncedAt: snap?.syncedAt || null,
         viewCount: snap?.summaries ? Object.keys(snap.summaries).length : 0,
+        peerCount: Object.keys(peerState?.peers || {}).length,
+        peerRevision: peerState?.revision || null,
       });
       return;
     }
@@ -559,6 +561,10 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 200, { ok: true }, req, { "Set-Cookie": buildAuthCookie(req, true) });
       return;
     }
+
+    if (await handlePeerLedgerRoute(req, res, pathname, peerStore, {
+      extractToken: extractPushToken, isTokenValid: (t) => safeEqual(t, PUSH_TOKEN), readBody, sendJson,
+    })) return;
 
     if (pathname === "/api/push" && req.method === "POST") {
       const token = extractPushToken(req);
@@ -646,8 +652,8 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === "/api/sources" && req.method === "GET") {
-      const snap = await getSnapshot(forceRefresh);
-      sendJson(res, 200, { sources: snap?.sources || [] }, req);
+      const [snap, peerState] = await Promise.all([getSnapshot(forceRefresh), peerStore.get(forceRefresh)]);
+      sendJson(res, 200, { sources: mergePeerLedgersIntoSources(snap?.sources || [], peerState) }, req);
       return;
     }
 
@@ -698,7 +704,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === "/api/summary" && req.method === "GET") {
-      const snap = await getSnapshot(forceRefresh);
+      const [snap, peerState] = await Promise.all([getSnapshot(forceRefresh), peerStore.get(forceRefresh)]);
       if (!snap?.summaries) {
         sendJson(res, 503, { error: "等待本机端首次同步数据，请几秒后刷新" }, req);
         return;
@@ -711,7 +717,7 @@ const server = http.createServer(async (req, res) => {
       const rawLimit = url.searchParams.get("nodeLimit");
       const nodeLimit = rawLimit !== null && rawLimit !== "" ? Number(rawLimit) : NaN;
 
-      const etagKey = `${snap.revision || snap.syncedAt || ""}|${sourceParam}|${cycle}|${model}|${workspace}|${search}|${includeArchived}|${rawLimit || ""}`;
+      const etagKey = `${snap.revision || snap.syncedAt || ""}|${peerState?.revision || ""}|${sourceParam}|${cycle}|${model}|${workspace}|${search}|${includeArchived}|${rawLimit || ""}`;
       const etag = `W/"${crypto.createHash("sha1").update(etagKey).digest("hex").slice(0, 16)}"`;
       if (!forceRefresh && req.headers["if-none-match"] === etag) {
         res.writeHead(304, { ETag: etag, "Cache-Control": "no-store", "X-Hamiji-Build": BUILD_ID });
@@ -719,13 +725,13 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
-      const base =
+      const templateBase =
         snap.summaries[`${sourceParam}|${cycle}|${model}`] ||
         snap.summaries[`${sourceParam}|7d|${model}`] ||
         snap.summaries[`${sourceParam}|7d|`] ||
         snap.summaries[`all|${cycle}|${model}`] ||
         snap.summaries["all|7d|"];
-      if (!base) {
+      if (!templateBase) {
         sendJson(res, 404, { error: "Summary view not found" }, req);
         return;
       }
@@ -734,15 +740,22 @@ const server = http.createServer(async (req, res) => {
         snap.sourcesByFilter?.[`${cycle}|${model}`] ||
         snap.sourcesByFilter?.[`${cycle}|`] ||
         snap.sources ||
-        base.sources ||
+        templateBase.sources ||
         [];
-      const hydrated = { ...base, sources: filterSources, health: { ...(snap.health?.[sourceParam] || base.health || {}), dataDir: syncLabel } };
-      sendJson(res, 200, filterSummaryInMemory(hydrated, workspace, search, includeArchived, nodeLimit), req, { ETag: etag, "X-Hamiji-Build": BUILD_ID });
+      const hydrated = sourceParam.startsWith("peer:")
+        ? buildEmptyPeerViewShell(templateBase, filterSources, syncLabel)
+        : { ...templateBase, sources: filterSources, health: { ...(snap.health?.[sourceParam] || templateBase.health || {}), dataDir: syncLabel } };
+      const merged = mergePeerLedgersIntoSummary(hydrated, peerState, { sourceParam, model });
+      sendJson(res, 200, filterSummaryInMemory(merged, workspace, search, includeArchived, nodeLimit), req, { ETag: etag, "X-Hamiji-Build": BUILD_ID });
       return;
     }
 
     if (pathname.startsWith("/api/conversations/") && req.method === "GET") {
-      const detail = buildSyntheticConversationDetail(await getSnapshot(false), decodeURIComponent(pathname.slice("/api/conversations/".length)), sourceParam);
+      const convId = decodeURIComponent(pathname.slice("/api/conversations/".length));
+      const [snap, peerState] = await Promise.all([getSnapshot(false), peerStore.get(false)]);
+      const peerDetail = findPeerConversationDetail(peerState, convId);
+      const snapDetail = buildSyntheticConversationDetail(snap, convId, sourceParam);
+      const detail = peerDetail && (!snapDetail || (peerDetail.steps?.length || 0) >= (snapDetail.steps?.length || 0)) ? peerDetail : snapDetail;
       if (!detail) sendJson(res, 404, { error: "Conversation not found" }, req);
       else sendJson(res, 200, detail, req);
       return;
@@ -767,4 +780,5 @@ server.listen(PORT, HOST, () => {
   const mode = GCS_BUCKET ? `gcs://${GCS_BUCKET}/${GCS_OBJECT}` : `disk:${SNAPSHOT_FILE}`;
   console.log(`[mitok-remote] listening on http://${HOST}:${PORT} (${mode})`);
   void getSnapshot(false);
+  void peerStore.get(false);
 });

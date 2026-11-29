@@ -21,6 +21,7 @@ import type {
 } from "../src/types/telemetry";
 import { createTelemetryService, type TelemetryServiceOptions } from "./aggregator";
 import { DEFAULT_MODEL_PRICING } from "./pricing";
+import { createPeerLedgerScanner, hashAccountEmail, resolvePeersDir } from "./peerLedger";
 import { readLiveQuotaSnapshots, resolveSharedResetsPath } from "./resetStore";
 import { resolveScanCachePath } from "./scanCache";
 import { createTelemetryScanner, openSqliteSafe } from "./scanner";
@@ -134,26 +135,31 @@ function combineScanners(
   };
 }
 
-/** 为单个逻辑账号合并多个本地数据目录（如 T3 ACP 目录 + 同 Google 账号的原生 ~/.gemini/antigravity 与 antigravity-cli） */
+/** 为单个逻辑账号合并多个本地数据目录（如 T3 ACP 目录 + 同 Google 账号的原生 ~/.gemini/antigravity、antigravity-cli 与副机脱敏账本） */
 function createAccountDirScanner(
   dirs: string[],
   pricing: ModelPriceRate[],
   t3UserdataDir?: string | null,
   sharedT3ThreadIndex?: T3ThreadIndex,
-  scanCacheRootDir?: string | null
+  scanCacheRootDir?: string | null,
+  peerScanner?: TelemetryScannerInstance | null
 ): TelemetryScannerInstance {
   const uniqueDirs = [...new Set(dirs.filter(Boolean))];
   const toCachePath = (dir?: string) =>
     scanCacheRootDir && dir ? resolveScanCachePath(scanCacheRootDir, dir) : undefined;
-  if (uniqueDirs.length <= 1) {
-    return createTelemetryScanner(uniqueDirs[0], pricing, t3UserdataDir, sharedT3ThreadIndex, toCachePath(uniqueDirs[0]));
+  const items: Array<{ key: string; scanner: TelemetryScannerInstance }> = uniqueDirs.map((dir) => ({
+    key: dir,
+    scanner: createTelemetryScanner(dir, pricing, t3UserdataDir, sharedT3ThreadIndex, toCachePath(dir)),
+  }));
+  if (peerScanner) {
+    items.push({ key: "__peers__", scanner: peerScanner });
+  }
+  if (items.length <= 1) {
+    return items[0]?.scanner ?? createTelemetryScanner(uniqueDirs[0], pricing, t3UserdataDir, sharedT3ThreadIndex, toCachePath(uniqueDirs[0]));
   }
   return combineScanners(
-    uniqueDirs.map((dir) => ({
-      key: dir,
-      scanner: createTelemetryScanner(dir, pricing, t3UserdataDir, sharedT3ThreadIndex, toCachePath(dir)),
-    })),
-    `${uniqueDirs[0]} (+${uniqueDirs.length - 1} 目录)`
+    items,
+    uniqueDirs.length > 1 ? `${uniqueDirs[0]} (+${uniqueDirs.length - 1} 目录)` : uniqueDirs[0] || "多源合并"
   );
 }
 
@@ -276,6 +282,7 @@ function buildSourceInfo(
     ""
   );
   const weeklyQuota = resolveSourceWeeklyQuota(entry, explicitNowMs);
+  const accountKey = hashAccountEmail(meta.accountEmail);
   return {
     id: meta.id,
     label: meta.label,
@@ -290,6 +297,7 @@ function buildSourceInfo(
     estimatedCostUsd: summary.totals.estimatedCostUsd,
     cacheHitRate: summary.totals.cacheHitRate,
     lastActiveAt,
+    ...(accountKey ? { accountKey } : {}),
     ...(meta.mergedKinds && meta.mergedKinds.length > 1 ? { mergedKinds: meta.mergedKinds } : {}),
     ...(weeklyQuota ? { weeklyQuota } : {}),
   };
@@ -324,26 +332,32 @@ export function createMultiSourceTelemetryService(
     process.env.AGY_STATE_DIR?.trim() ||
     path.join(options.homeDir ?? os.homedir(), ".hamiji-sta");
   const scanCacheRootDir = !isolatedState && !options.sources ? resolvedStateRoot : null;
+  const peersDir = !isolatedState && !options.sources ? resolvePeersDir(resolvedStateRoot) : null;
   const t3DirForScanner =
     options.t3UserdataDir !== undefined ? options.t3UserdataDir : options.isolated ? null : undefined;
   const sharedT3ThreadIndex =
     t3DirForScanner === null ? undefined : createT3ThreadIndex(openSqliteSafe, t3DirForScanner);
 
-  // 0. 单账号退化路径：与历史单源行为完全一致；若单账号自动归并了多个本地目录（如原生 App + CLI）则注入组合扫描器
+  // 0. 单账号退化路径：与历史单源行为完全一致；若单账号自动归并了多个本地目录（如原生 App + CLI + 副机账本）则注入组合扫描器
   if (discovered.length <= 1) {
     const only = discovered[0];
     const targetDirs = only ? [only.dataDir, ...(only.extraDataDirs ?? [])] : [];
+    const singlePeerScanner =
+      peersDir && only
+        ? createPeerLedgerScanner(peersDir, { accountKey: hashAccountEmail(only.accountEmail), sourceId: only.id, matchAll: !only.accountEmail })
+        : null;
     const singleOpts: TelemetryServiceOptions = {
       ...options,
       t3UserdataDir: t3DirForScanner,
-      ...(targetDirs.length > 0 && (targetDirs.length > 1 || scanCacheRootDir)
+      ...(targetDirs.length > 0 && (targetDirs.length > 1 || scanCacheRootDir || singlePeerScanner)
         ? {
             scanner: createAccountDirScanner(
               targetDirs,
               pricing,
               t3DirForScanner,
               sharedT3ThreadIndex,
-              scanCacheRootDir
+              scanCacheRootDir,
+              singlePeerScanner
             ),
           }
         : {}),
@@ -357,7 +371,10 @@ export function createMultiSourceTelemetryService(
     options.sharedResetsPath ?? (!isolatedState ? (resolveSharedResetsPath() ?? undefined) : undefined);
   const entries: SourceEntry[] = discovered.map((meta) => {
     const dirs = [meta.dataDir, ...(meta.extraDataDirs ?? [])];
-    const rawScanner = createAccountDirScanner(dirs, pricing, t3DirForScanner, sharedT3ThreadIndex, scanCacheRootDir);
+    const peerScanner = peersDir
+      ? createPeerLedgerScanner(peersDir, { accountKey: hashAccountEmail(meta.accountEmail), sourceId: meta.id })
+      : null;
+    const rawScanner = createAccountDirScanner(dirs, pricing, t3DirForScanner, sharedT3ThreadIndex, scanCacheRootDir, peerScanner);
     const taggedScanner = createTaggedScanner(rawScanner, meta);
     const resolvedLiveQuotaPath =
       meta.liveQuotaPath ??
