@@ -1,5 +1,5 @@
 /**
- * Input: UsageTimeBucket 每日趋势序列、CallNodePoint 调用节点序列、WorkspaceUsageBreakdown、CacheTtlSummary、DailyUsageCard 共享日期归并工具、ModelCallChart、CacheTtlPanel 与 @/components/ui 组件。
+ * Input: UsageTimeBucket 每日趋势序列、CallNodePoint 调用节点序列、WorkspaceUsageBreakdown、CacheTtlSummary、DailyUsageCard 共享日期归并工具、ModelCallChart、CacheTtlPanel、SvgChartPrimitives 容器宽度钩子与 @/components/ui 组件。
  * Output: 导出 CacheHitRateCard 缓存命中率趋势折线卡片（默认展示「今日」单次节点缓存率，支持与「近7天」按日分模型及「TTL 衰减」一键切换）。
  * Pos: 看板中部趋势可视化扩展卡片，专门追踪 Prompt 缓存命中率波动与实测缓存 TTL 衰减曲线（src/components/CacheHitRateCard.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
@@ -123,7 +123,7 @@ export const CacheHitRateCard = memo(function CacheHitRateCard({
     () => new Set(readStoredJson<string[]>("agy_chart_hidden_cache_rate_v1", []))
   );
   const [hoveredDayIdx, setHoveredDayIdx] = useState<number | null>(null);
-  const { wrapRef, measureRef, svgWidth } = useContainerWidth(granularity === "7d", 560);
+  const { containerRef, wrapRef, svgWidth } = useContainerWidth(granularity === "7d", 560);
 
   useEffect(() => {
     writeStoredJson("agy_chart_hidden_cache_rate_v1", [...hiddenSeries]);
@@ -416,7 +416,7 @@ export const CacheHitRateCard = memo(function CacheHitRateCard({
             当前周期暂无缓存命中记录
           </div>
         ) : (
-          <div ref={measureRef} className="relative w-full select-none">
+          <div ref={containerRef} className="relative w-full select-none">
             <svg
               width={svgWidth}
               height={CHART_HEIGHT}
@@ -570,7 +570,7 @@ export const CacheHitRateCard = memo(function CacheHitRateCard({
                   left:
                     activeX > svgWidth * 0.62
                       ? `${Math.max(8, activeX - 246)}px`
-                      : `${Math.min(svgWidth - 246, activeX + 12)}px`,
+                      : `${Math.min(Math.max(4, svgWidth - 246), activeX + 12)}px`,
                   top: "4px",
                 }}
                 className="theme-popover-surface pointer-events-none absolute z-20 w-[238px] rounded-xl border p-3 text-[11px]"

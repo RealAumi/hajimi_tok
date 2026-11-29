@@ -68,7 +68,7 @@ function ConversationCacheRateChart({
   overallCacheHitRate: number;
   onSelectCallIndex: (callIndex: number) => void;
 }) {
-  const { measureRef, svgWidth } = useContainerWidth(true, 560);
+  const { containerRef, svgWidth } = useContainerWidth(true, 560);
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
 
   const chart = useMemo(() => {
@@ -169,7 +169,7 @@ function ConversationCacheRateChart({
       </div>
 
       <div
-        ref={measureRef}
+        ref={containerRef}
         className="relative w-full touch-pan-y select-none"
         onPointerMove={(e) => {
           if (e.pointerType === "touch" && e.buttons === 0) return;

@@ -10,3 +10,4 @@
 - `theme.test.ts`｜外观明暗模式规范化、localStorage 持久化回显、跟随系统解析、视觉主题预设与旧预设迁移、虚拟 CSS 变量覆盖及平滑贝塞尔曲线路径单测
 - `blessings.test.ts`｜MiTok Logo 三连击隐藏彩蛋 30 句吉祥话唯一性、无 emoji 校验与洗牌抽签不重复单测
 - `remoteBoard.test.ts`｜通用远程看板服务端（`deploy/remote-board/server.mjs`）静态图标公开访问、口令门禁、全量/增量 gzip 推送与 VPS 磁盘持久化重启恢复集成测试
+- `chartWidth.test.ts`｜图表容器宽度监听（同步测量、`ResizeObserver`、window resize 回退与清理）及 SVG `viewBox` / `max-w-full` 防溢出回归单测

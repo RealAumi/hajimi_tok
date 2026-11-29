@@ -1,5 +1,5 @@
 /**
- * Input: UsageTimeBucket 每日趋势序列、CallNodePoint 调用节点序列、ModelCallChart 单次节点折线组件与 @/components/ui 组件。
+ * Input: UsageTimeBucket 每日趋势序列、CallNodePoint 调用节点序列、ModelCallChart 单次节点折线组件、SvgChartPrimitives 容器宽度钩子与 @/components/ui 组件。
  * Output: 导出 DailyUsageCard 趋势主图组件（「按日」对标 OpenRouter / Anthropic Console 堆叠圆角柱状图并支持 Token/费用一键切换，「今日」复用单次调用节点折线图）。
  * Pos: 看板中部核心双图之一（图 1），呈现按日分模型堆叠消耗柱状图与今日单次节点调用增量折线（src/components/DailyUsageCard.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
@@ -115,7 +115,7 @@ function buildTopRoundedRectPath(
 
 /**
  * 职责：渲染合并后的趋势主图卡片——「按日」模式采用 OpenRouter / Anthropic Console 风格的堆叠圆角柱状图并支持 Token/费用一键切换，「今日」模式呈现当日单次调用节点增量曲线。
- * 思路：1) 用清晰的堆叠圆角柱状图替代容易互相遮挡的实线+虚线双轴面条图，柱顶直出当日总计值，3~14 天均有极佳阅读节奏；
+ * 思路：1) 用清晰的堆叠圆角柱状图代替容易互相遮挡的实线+虚线双轴面条图，柱顶直出当日总计值，3~14 天均有极佳阅读节奏；
  *      2) 顶栏提供紧凑的「Token | 费用」与「按日 | 今日」双分段切换，配合扁平内联模型图例（无冲突配色，点击可显隐模型）；
  *      3) 悬停柱列点亮柔和底轨并聚焦该日，浮窗同步展示 Token 与等效美元拆解。
  * 参数：props — dailyTrend、callTimeline、byModel 及跨图联动状态。
@@ -142,7 +142,7 @@ export const DailyUsageCard = memo(function DailyUsageCard({
     () => new Set(readStoredJson<string[]>("agy_chart_hidden_daily_usage_v1", []))
   );
   const [hoveredDayIdx, setHoveredDayIdx] = useState<number | null>(null);
-  const { wrapRef, measureRef, svgWidth } = useContainerWidth(granularity === "7d", 560);
+  const { containerRef, wrapRef, svgWidth } = useContainerWidth(granularity === "7d", 560);
 
   useEffect(() => {
     writeStoredJson("agy_chart_daily_granularity_v1", granularity);
@@ -422,7 +422,7 @@ export const DailyUsageCard = memo(function DailyUsageCard({
             当前周期暂无按日消耗记录
           </div>
         ) : (
-          <div ref={measureRef} className="relative w-full select-none">
+          <div ref={containerRef} className="relative w-full select-none">
             <svg
               width={svgWidth}
               height={CHART_HEIGHT}
@@ -601,7 +601,7 @@ export const DailyUsageCard = memo(function DailyUsageCard({
                   left:
                     activeX > svgWidth * 0.55
                       ? `${Math.max(8, activeX - 256)}px`
-                      : `${Math.min(svgWidth - 256, activeX + 14)}px`,
+                      : `${Math.min(Math.max(4, svgWidth - 256), activeX + 14)}px`,
                   top: "4px",
                 }}
                 className="theme-popover-surface pointer-events-none absolute z-20 w-[248px] rounded-xl border p-3 text-[11px]"

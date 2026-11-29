@@ -44,7 +44,7 @@ export function CacheTtlPanel({
 }: CacheTtlPanelProps) {
   const [selectedWs, setSelectedWs] = useState<string>("");
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
-  const { wrapRef, measureRef, svgWidth } = useContainerWidth(true, 560);
+  const { containerRef, wrapRef, svgWidth } = useContainerWidth(true, 560);
 
   useEffect(() => {
     if (hoveredIdx === null) return;
@@ -164,7 +164,7 @@ export function CacheTtlPanel({
           <ChartEmptyBox message="暂无有效间隔样本" />
         ) : (
           <div
-            ref={measureRef}
+            ref={containerRef}
             className="relative w-full touch-pan-y select-none"
             onPointerMove={(e) => {
               if (e.pointerType === "touch" && e.buttons === 0) return;

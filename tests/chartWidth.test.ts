@@ -1,0 +1,323 @@
+/**
+ * Input: vitest 断言与 mock 工具、react / react-dom/server、SvgChartPrimitives、ModelCallChart、DailyUsageCard、CacheHitRateCard、CacheTtlPanel 与遥测类型定义。
+ * Output: 校验 observeElementWidth 的同步测量/边界过滤/ResizeObserver 监听/window resize 回退/无 window SSR 安全清理行为，以及核心 SVG 图表防溢出的 viewBox 与 max-w-full 渲染约束。
+ * Pos: 图表容器宽度监听与防 SVG 右侧溢出回归测试套件（tests/chartWidth.test.ts）。
+ * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
+ */
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { observeElementWidth } from "../src/components/SvgChartPrimitives";
+import { ModelCallChart } from "../src/components/ModelCallChart";
+import { DailyUsageCard } from "../src/components/DailyUsageCard";
+import { CacheHitRateCard } from "../src/components/CacheHitRateCard";
+import { CacheTtlPanel } from "../src/components/CacheTtlPanel";
+import type {
+  CacheTtlSummary,
+  CallNodePoint,
+  ModelUsageBreakdown,
+  UsageTimeBucket,
+} from "../src/types/telemetry";
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+describe("observeElementWidth", () => {
+  it("measures valid initial width synchronously, filters <=120/non-finite widths, reacts to ResizeObserver updates, and disconnects on cleanup", () => {
+    let width = 520.2;
+    const callbacks: Array<() => void> = [];
+    const observed: unknown[] = [];
+    const disconnect = vi.fn();
+
+    class FakeResizeObserver {
+      constructor(cb: () => void) {
+        callbacks.push(cb);
+      }
+      observe(target: unknown) {
+        observed.push(target);
+      }
+      disconnect() {
+        disconnect();
+      }
+    }
+
+    vi.stubGlobal("ResizeObserver", FakeResizeObserver);
+
+    const el = {
+      getBoundingClientRect: () => ({ width }),
+    };
+    const seen: number[] = [];
+    const cleanup = observeElementWidth(el, (w) => seen.push(w));
+
+    // 有效初始宽度应在挂载时同步触发，无需等待 ResizeObserver 首次异步回调
+    expect(seen).toEqual([520]);
+    expect(observed).toEqual([el]);
+    expect(callbacks).toHaveLength(1);
+
+    // 边界值（0 / 120 / Infinity / NaN）均应被过滤，不污染坐标系
+    for (const invalid of [0, 120, Number.POSITIVE_INFINITY, Number.NaN]) {
+      width = invalid;
+      callbacks[0]();
+    }
+    expect(seen).toEqual([520]);
+
+    // 容器完成两列桌面端布局（564.4px -> 564）与移动端缩窄（341.6px -> 342）
+    width = 564.4;
+    callbacks[0]();
+    width = 341.6;
+    callbacks[0]();
+    expect(seen).toEqual([520, 564, 342]);
+
+    // 卸载时释放 ResizeObserver
+    cleanup();
+    expect(disconnect).toHaveBeenCalledTimes(1);
+  });
+
+  it("ignores initial 0px hidden layout and updates once ResizeObserver reports real width", () => {
+    let width = 0;
+    const callbacks: Array<() => void> = [];
+
+    class FakeResizeObserver {
+      constructor(cb: () => void) {
+        callbacks.push(cb);
+      }
+      observe() {}
+      disconnect() {}
+    }
+
+    vi.stubGlobal("ResizeObserver", FakeResizeObserver);
+
+    const seen: number[] = [];
+    const cleanup = observeElementWidth({ getBoundingClientRect: () => ({ width }) }, (w) =>
+      seen.push(w)
+    );
+    expect(seen).toEqual([]);
+
+    width = 576;
+    callbacks[0]();
+    expect(seen).toEqual([576]);
+    cleanup();
+  });
+
+  it("falls back to window resize when ResizeObserver is unavailable and safely no-ops without window", () => {
+    vi.stubGlobal("ResizeObserver", undefined);
+    vi.stubGlobal("window", undefined);
+
+    const ssrSeen: number[] = [];
+    const ssrCleanup = observeElementWidth({ getBoundingClientRect: () => ({ width: 500 }) }, (w) =>
+      ssrSeen.push(w)
+    );
+    expect(ssrSeen).toEqual([500]);
+    expect(() => ssrCleanup()).not.toThrow();
+
+    let width = 582;
+    const listeners = new Set<() => void>();
+    const addEventListener = vi.fn((event: string, fn: () => void) => {
+      if (event === "resize") listeners.add(fn);
+    });
+    const removeEventListener = vi.fn((event: string, fn: () => void) => {
+      if (event === "resize") listeners.delete(fn);
+    });
+    vi.stubGlobal("window", { addEventListener, removeEventListener });
+
+    const seen: number[] = [];
+    const cleanup = observeElementWidth({ getBoundingClientRect: () => ({ width }) }, (w) =>
+      seen.push(w)
+    );
+
+    expect(seen).toEqual([582]);
+    expect(addEventListener).toHaveBeenCalledWith("resize", expect.any(Function));
+
+    width = 358;
+    for (const fn of listeners) fn();
+    expect(seen).toEqual([582, 358]);
+
+    cleanup();
+    expect(removeEventListener).toHaveBeenCalledWith("resize", expect.any(Function));
+    expect(listeners.size).toBe(0);
+  });
+});
+
+describe("SVG chart overflow safeguards", () => {
+  const sampleNodes: CallNodePoint[] = [
+    {
+      seq: 1,
+      conversationId: "conv-1",
+      conversationTitle: "Test Conv",
+      callIndex: 0,
+      timestamp: "2026-11-29T08:00:00.000Z",
+      modelName: "Neon High",
+      inputTokens: 1_000,
+      cacheReadTokens: 19_000,
+      outputTokens: 400,
+      totalTokens: 20_400,
+      cumulativeTokens: 20_400,
+      modelCumulativeTokens: 20_400,
+      latencyMs: 2_000,
+      ttftMs: 400,
+      outputTps: 65,
+      estimatedCostUsd: 0.05,
+    },
+    {
+      seq: 2,
+      conversationId: "conv-1",
+      conversationTitle: "Test Conv",
+      callIndex: 1,
+      timestamp: "2026-11-29T08:05:00.000Z",
+      modelName: "Neon High",
+      inputTokens: 800,
+      cacheReadTokens: 24_200,
+      outputTokens: 500,
+      totalTokens: 25_500,
+      cumulativeTokens: 45_900,
+      modelCumulativeTokens: 45_900,
+      latencyMs: 2_100,
+      ttftMs: 380,
+      outputTps: 70,
+      estimatedCostUsd: 0.06,
+    },
+  ];
+
+  const sampleModels: ModelUsageBreakdown[] = [
+    {
+      modelName: "Neon High",
+      modelId: "neon-high",
+      callCount: 2,
+      conversationCount: 1,
+      inputTokens: 1_800,
+      cacheReadTokens: 43_200,
+      outputTokens: 900,
+      thinkingTokens: 220,
+      responseTokens: 680,
+      totalTokens: 45_900,
+      cacheHitRate: 0.96,
+      estimatedCostUsd: 0.11,
+      cacheSavedUsd: 0.25,
+      shareOfTotalTokens: 1,
+      avgOutputTps: 67.5,
+      avgStreamingTps: 82.5,
+      avgLatencyMs: 2_050,
+    },
+  ];
+
+  const sampleDaily: UsageTimeBucket[] = [
+    {
+      bucketKey: "2026-11-28",
+      label: "11-28",
+      callCount: 2,
+      inputTokens: 1_800,
+      cacheReadTokens: 43_200,
+      outputTokens: 900,
+      thinkingTokens: 220,
+      totalTokens: 45_900,
+      estimatedCostUsd: 0.11,
+      models: [
+        {
+          modelName: "Neon High",
+          modelId: "neon-high",
+          callCount: 2,
+          inputTokens: 1_800,
+          cacheReadTokens: 43_200,
+          outputTokens: 900,
+          totalTokens: 45_900,
+          estimatedCostUsd: 0.11,
+        },
+      ],
+    },
+  ];
+
+  const sampleTtl: CacheTtlSummary = {
+    sampleCount: 4,
+    expiredCount: 1,
+    maxKeptGapMs: 240_000,
+    minExpiredGapMs: 420_000,
+    medianExpiredGapMs: 420_000,
+    lastEventKind: "kept",
+    lastEventGapMs: 120_000,
+    lastEventAt: "2026-11-29T08:05:00.000Z",
+    buckets: [
+      { key: "<2m", label: "<2m", sampleCount: 2, keptCount: 2, expiredCount: 0, avgHitRate: 0.96 },
+      { key: "2-5m", label: "2-5m", sampleCount: 1, keptCount: 1, expiredCount: 0, avgHitRate: 0.91 },
+      { key: "5-10m", label: "5-10m", sampleCount: 1, keptCount: 0, expiredCount: 1, avgHitRate: 0.12 },
+    ],
+  };
+
+  it("renders viewBox and max-w-full on ModelCallChart, DailyUsageCard, and CacheTtlPanel", () => {
+    const emptyHtml = renderToStaticMarkup(
+      createElement(ModelCallChart, {
+        variant: "cacheRate",
+        nodes: [],
+        byModel: [],
+        totalCallCount: 0,
+        onSelectConversationId: () => {},
+        emptyMessage: "今日暂无数据",
+      })
+    );
+    expect(emptyHtml).toContain("今日暂无数据");
+    expect(emptyHtml).not.toContain('role="img"');
+
+    const cacheRateHtml = renderToStaticMarkup(
+      createElement(ModelCallChart, {
+        variant: "cacheRate",
+        nodes: sampleNodes,
+        byModel: sampleModels,
+        totalCallCount: 2,
+        onSelectConversationId: () => {},
+      })
+    );
+    expect(cacheRateHtml).toContain('viewBox="0 0 560 188"');
+    expect(cacheRateHtml).toContain("max-w-full");
+
+    const dailyHtml = renderToStaticMarkup(
+      createElement(DailyUsageCard, {
+        dailyTrend: sampleDaily,
+        callTimeline: sampleNodes,
+        byModel: sampleModels,
+        windowKey: "60",
+        onWindowKeyChange: () => {},
+        hoveredSeq: null,
+        onHoverSeq: () => {},
+        onSelectConversationId: () => {},
+      })
+    );
+    expect(dailyHtml).toContain('viewBox="0 0 560 196"');
+    expect(dailyHtml).toContain("max-w-full");
+
+    const ttlHtml = renderToStaticMarkup(
+      createElement(CacheTtlPanel, {
+        cacheTtl: sampleTtl,
+        byWorkspace: [],
+        leadingTabsSlot: null,
+      })
+    );
+    expect(ttlHtml).toContain('viewBox="0 0 560 152"');
+    expect(ttlHtml).toContain("max-w-full");
+  });
+
+  it("renders viewBox and max-w-full on CacheHitRateCard daily mode", () => {
+    vi.stubGlobal("window", {
+      localStorage: {
+        getItem: (key: string) =>
+          key === "agy_chart_cache_granularity_v1" ? JSON.stringify("7d") : null,
+        setItem: () => {},
+      },
+    });
+
+    const dailyCacheHtml = renderToStaticMarkup(
+      createElement(CacheHitRateCard, {
+        dailyTrend: sampleDaily,
+        callTimeline: sampleNodes,
+        byModel: sampleModels,
+        windowKey: "60",
+        onWindowKeyChange: () => {},
+        hoveredSeq: null,
+        onHoverSeq: () => {},
+        onSelectConversationId: () => {},
+      })
+    );
+    expect(dailyCacheHtml).toContain('viewBox="0 0 560 196"');
+    expect(dailyCacheHtml).toContain("max-w-full");
+  });
+});
