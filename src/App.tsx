@@ -710,22 +710,39 @@ export function App() {
                 }
               />
               <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-                <DailyUsageCard
-                  dailyTrend={summary.dailyTrend}
-                  callTimeline={summary.callTimeline}
+                <div id="chart-daily-usage" className="grid min-w-0 scroll-mt-24">
+                  <DailyUsageCard
+                    dailyTrend={summary.dailyTrend}
+                    callTimeline={summary.callTimeline}
+                    byModel={summary.byModel}
+                    windowKey={chartWindow}
+                    onWindowKeyChange={setChartWindow}
+                    hoveredSeq={hoveredNodeSeq}
+                    onHoverSeq={setHoveredNodeSeq}
+                    onSelectConversationId={setActiveConvId}
+                  />
+                </div>
+                <div id="chart-cache-hit" className="grid min-w-0 scroll-mt-24">
+                  <CacheHitRateCard
+                    dailyTrend={summary.dailyTrend}
+                    callTimeline={summary.callTimeline}
+                    byModel={summary.byModel}
+                    byWorkspace={summary.byWorkspace}
+                    cacheTtl={summary.cacheTtl}
+                    windowKey={chartWindow}
+                    onWindowKeyChange={setChartWindow}
+                    hoveredSeq={hoveredNodeSeq}
+                    onHoverSeq={setHoveredNodeSeq}
+                    onSelectConversationId={setActiveConvId}
+                  />
+                </div>
+              </div>
+              <div id="chart-output-tps" className="scroll-mt-24">
+                <ModelCallChart
+                  variant="tps"
+                  nodes={summary.callTimeline}
                   byModel={summary.byModel}
-                  windowKey={chartWindow}
-                  onWindowKeyChange={setChartWindow}
-                  hoveredSeq={hoveredNodeSeq}
-                  onHoverSeq={setHoveredNodeSeq}
-                  onSelectConversationId={setActiveConvId}
-                />
-                <CacheHitRateCard
-                  dailyTrend={summary.dailyTrend}
-                  callTimeline={summary.callTimeline}
-                  byModel={summary.byModel}
-                  byWorkspace={summary.byWorkspace}
-                  cacheTtl={summary.cacheTtl}
+                  totalCallCount={summary.totals.callCount}
                   windowKey={chartWindow}
                   onWindowKeyChange={setChartWindow}
                   hoveredSeq={hoveredNodeSeq}
@@ -733,17 +750,6 @@ export function App() {
                   onSelectConversationId={setActiveConvId}
                 />
               </div>
-              <ModelCallChart
-                variant="tps"
-                nodes={summary.callTimeline}
-                byModel={summary.byModel}
-                totalCallCount={summary.totals.callCount}
-                windowKey={chartWindow}
-                onWindowKeyChange={setChartWindow}
-                hoveredSeq={hoveredNodeSeq}
-                onHoverSeq={setHoveredNodeSeq}
-                onSelectConversationId={setActiveConvId}
-              />
               <div id="main-conversations" className="scroll-mt-24">
                 <ConversationExplorer
                   conversations={summary.conversations}

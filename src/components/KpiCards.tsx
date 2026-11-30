@@ -1,10 +1,10 @@
 /**
  * Input: GlobalKpiTotals、ModelUsageBreakdown、UsageTimeBucket 与 CallNodePoint 类型、@/lib/format 格式化工具、@/lib/chartPath 曲线生成器、@/lib/modelStyle 配色解析器、@/lib/useWeeklyCalibration 周校准钩子与 @/components/ui 基础组件。
- * Output: 导出 KpiCards 顶部一体化四列建筑级核心指标条组件（含真实内联迷你趋势 Sparkline、3px 发丝占比条、按模型拆解等效成本与官方周剩余%反算周满额）。
+ * Output: 导出 KpiCards 顶部一体化四列建筑级核心指标条组件（含真实内联迷你趋势 Sparkline、3px 发丝占比条、前三格点击平滑跳转至下方对应图表、按模型拆解等效成本与官方周剩余%反算周满额）。
  * Pos: 看板首屏统一 KPI 指标条层，对标 Vercel / OpenRouter / Stripe 单容器发丝分隔四列概览（src/components/KpiCards.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
-import { memo, useId, useMemo, useState } from "react";
+import { memo, useId, useMemo, useState, type KeyboardEvent } from "react";
 import { Info } from "lucide-react";
 import type {
   CallNodePoint,
@@ -118,6 +118,26 @@ function MiniSparkline({
     </svg>
   );
 }
+
+const scrollToChart = (id: string) => {
+  document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
+};
+
+const chartJumpProps = (id: string, label: string) => ({
+  role: "button" as const,
+  tabIndex: 0,
+  "aria-label": label,
+  onClick: () => scrollToChart(id),
+  onKeyDown: (e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      scrollToChart(id);
+    }
+  },
+});
+
+const JUMP_CELL_CLASS =
+  "flex min-w-0 cursor-pointer flex-col gap-2.5 bg-[var(--theme-surface)] px-3 py-3 transition-colors hover:bg-[var(--theme-surface-elevated)]/45 active:bg-[var(--theme-surface-elevated)]/75 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--theme-accent)]/50 sm:gap-3 sm:px-5 sm:py-4.5";
 
 /**
  * 职责：以建筑级单容器四列 Metric Strip 呈现顶部核心指标（总消耗 Token、缓存命中率、输出与速率、等效成本与分模型拆解）。
@@ -256,7 +276,10 @@ export const KpiCards = memo(function KpiCards({
     >
       <div className="grid grid-cols-2 gap-px lg:grid-cols-4">
         {/* Cell 1: 总消耗 Token */}
-        <div className="flex min-w-0 flex-col gap-2.5 bg-[var(--theme-surface)] px-3 py-3 transition-colors hover:bg-[var(--theme-surface-elevated)]/45 sm:gap-3 sm:px-5 sm:py-4.5">
+        <div
+          {...chartJumpProps("chart-daily-usage", "跳转到下方消耗趋势图表")}
+          className={JUMP_CELL_CLASS}
+        >
           <div className="flex h-4 items-center justify-between gap-1.5 text-[11px] font-medium text-[var(--theme-text-muted)] sm:text-[12px]">
             <span className="truncate">
               {activeModelLabel ? `${activeModelLabel}消耗` : "总消耗 Token"}
@@ -264,7 +287,7 @@ export const KpiCards = memo(function KpiCards({
             {quotaWindow ? (
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <span className="shrink-0 cursor-default font-mono text-[10.5px] text-[var(--theme-accent-ink)] tabular-nums sm:text-[11px]">
+                  <span className="shrink-0 font-mono text-[10.5px] text-[var(--theme-accent-ink)] tabular-nums sm:text-[11px]">
                     {quotaWindow.mode === "5h" || quotaWindow.mode === "prev-5h"
                       ? `7d ${formatTokens(quotaWindow.active7dTokens)}`
                       : `5h ${formatTokens(quotaWindow.active5hTokens)}`}
@@ -294,7 +317,7 @@ export const KpiCards = memo(function KpiCards({
           <div className="flex min-h-[26px] items-end justify-between gap-2 sm:min-h-[30px] sm:gap-3">
             <Tooltip>
               <TooltipTrigger asChild>
-                <span className="cursor-default text-[22px] leading-none font-semibold tracking-[-0.035em] text-[var(--theme-text)] tabular-nums sm:text-[28px] lg:text-[30px]">
+                <span className="text-[22px] leading-none font-semibold tracking-[-0.035em] text-[var(--theme-text)] tabular-nums sm:text-[28px] lg:text-[30px]">
                   {formatTokens(totals.totalTokens)}
                 </span>
               </TooltipTrigger>
@@ -324,7 +347,10 @@ export const KpiCards = memo(function KpiCards({
         </div>
 
         {/* Cell 2: Prompt 缓存命中率 */}
-        <div className="flex min-w-0 flex-col gap-2.5 bg-[var(--theme-surface)] px-3 py-3 transition-colors hover:bg-[var(--theme-surface-elevated)]/45 sm:gap-3 sm:px-5 sm:py-4.5">
+        <div
+          {...chartJumpProps("chart-cache-hit", "跳转到下方缓存命中率图表")}
+          className={JUMP_CELL_CLASS}
+        >
           <div className="flex h-4 items-center justify-between gap-1.5 text-[11px] font-medium text-[var(--theme-text-muted)] sm:text-[12px]">
             <span className="truncate">缓存命中率</span>
             <span className="shrink-0 font-mono text-[10.5px] font-medium tabular-nums sm:text-[11px]" style={{ color: "var(--theme-chart-2)" }}>
@@ -357,12 +383,15 @@ export const KpiCards = memo(function KpiCards({
         </div>
 
         {/* Cell 3: 输出与速率 */}
-        <div className="flex min-w-0 flex-col gap-2.5 bg-[var(--theme-surface)] px-3 py-3 transition-colors hover:bg-[var(--theme-surface-elevated)]/45 sm:gap-3 sm:px-5 sm:py-4.5">
+        <div
+          {...chartJumpProps("chart-output-tps", "跳转到下方输出速率图表")}
+          className={JUMP_CELL_CLASS}
+        >
           <div className="flex h-4 items-center justify-between gap-1.5 text-[11px] font-medium text-[var(--theme-text-muted)] sm:text-[12px]">
             <span className="truncate">输出与速率</span>
             <Tooltip>
               <TooltipTrigger asChild>
-                <span className="shrink-0 cursor-default font-mono text-[10.5px] font-medium tabular-nums sm:text-[11px]" style={{ color: "var(--theme-chart-3)" }}>
+                <span className="shrink-0 font-mono text-[10.5px] font-medium tabular-nums sm:text-[11px]" style={{ color: "var(--theme-chart-3)" }}>
                   {totals.avgOutputTps > 0
                     ? `${totals.avgOutputTps.toFixed(1)} tok/s`
                     : `思考 ${totals.outputTokens > 0 ? `${thinkingPct.toFixed(0)}%` : "0%"}`}
