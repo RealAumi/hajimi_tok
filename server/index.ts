@@ -14,7 +14,7 @@ import type { DataSourceInfo, TelemetryProvider } from "../src/types/telemetry";
 import { createTelemetryHttpServer } from "./app";
 import { createMultiSourceTelemetryService } from "./multiSource";
 import { readLiveQuotaSnapshots } from "./resetStore";
-import { discoverLocalDataSources } from "./sources";
+import { discoverLocalDataSources, sanitizeSourceSlug } from "./sources";
 
 const PORT = Number(process.env.PORT || 4318); // 主 HTTP 监听端口
 const HOST = process.env.HOST || "127.0.0.1"; // 默认绑定本地回环保障隐私安全
@@ -22,6 +22,9 @@ const REPO_ROOT = path.resolve(import.meta.dirname, ".."); // 仓库根目录
 const STATIC_DIR = path.resolve(REPO_ROOT, "dist"); // 生产构建前端产物目录
 const UPDATE_SCRIPT = path.join(REPO_ROOT, "scripts", "update.mjs"); // 后台静默自更新脚本路径
 const SERVICE_SCRIPT = path.join(REPO_ROOT, "scripts", "service.mjs"); // 常驻重启脚本路径
+const DEFAULT_STATUSLINE_BRIDGE_SCRIPT = path.join(REPO_ROOT, "scripts", "statusline-bridge.mjs");
+const OWNED_STATUSLINE_KEYS = new Set(["type", "command", "enabled", "stack_with_default"]);
+const SHELL_META_RE = /&&|\|\||[;|`<>\r\n]|\$\(/;
 const AGY_SETTINGS_PATH = path.join(os.homedir(), ".gemini", "antigravity-cli", "settings.json");
 const DEFAULT_QUOTA_SYNC_INTERVAL_MS = 30 * 60_000; // 默认每 30 分钟按需检查一次（仅在有新消耗或跨越重置时刻时执行 agy models）
 const MIN_QUOTA_SYNC_INTERVAL_MS = 10 * 60_000;
@@ -216,24 +219,183 @@ function ensureIsolatedAgyHome(stateDir: string, profileDir: string): string {
   return virtualHome;
 }
 
-/** 收集全部已启用 statusline-bridge 的同步目标（原生钥匙串 + 隔离 CLI 登录的 T3 账号）。 */
-function resolveAgyQuotaSyncTargets(): Array<{ env: NodeJS.ProcessEnv; liveQuotaPath: string }> {
+/** 按空白拆分简单命令行（支持单/双引号包裹路径，未闭合引号返回 null）。 */
+function splitSimpleCommand(cmd: string): string[] | null {
+  const tokens: string[] = [];
+  let cur = "";
+  let quote = "";
+  for (let i = 0; i < cmd.length; i += 1) {
+    const ch = cmd[i];
+    if (quote) {
+      if (ch === quote) quote = "";
+      else cur += ch;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (cur) {
+        tokens.push(cur);
+        cur = "";
+      }
+    } else {
+      cur += ch;
+    }
+  }
+  if (quote) return null;
+  if (cur) tokens.push(cur);
+  return tokens;
+}
+
+/** 沿最近存在的祖先目录解析符号链接，确保尚未创建的路径也能与真实路径稳定比对。 */
+function canonicalPath(p: string): string {
+  const abs = path.resolve(p);
+  const parts: string[] = [];
+  let cur = abs;
+  while (true) {
+    try {
+      const real = fs.realpathSync(cur);
+      return parts.length > 0 ? path.join(real, ...parts.reverse()) : real;
+    } catch {
+      const parent = path.dirname(cur);
+      if (parent === cur) return abs;
+      parts.push(path.basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+/** 严格解析由本项目托管的纯 statusline-bridge.mjs 调用；非本仓脚本、含 Shell 元字符或额外参数一律返回 null。 */
+function parseOwnedBridgeCommand(cmd: string, expectedBridgeScriptPath: string): { outputPath: string | null } | null {
+  if (!cmd || SHELL_META_RE.test(cmd)) return null;
+  const tokens = splitSimpleCommand(cmd);
+  if (!tokens || tokens.length < 2) return null;
+  const binName = path.basename(tokens[0].replaceAll("\\", "/"));
+  if (!/^node(\.exe)?$/i.test(binName)) return null;
+  if (canonicalPath(tokens[1]) !== canonicalPath(expectedBridgeScriptPath)) return null;
+  const rest = tokens.slice(2);
+  if (rest.length === 0) return { outputPath: null };
+  if (rest.length === 1 && rest[0].startsWith("--output=") && rest[0].length > "--output=".length) {
+    return { outputPath: rest[0].slice("--output=".length) };
+  }
+  if (rest.length === 2 && rest[0] === "--output" && Boolean(rest[1])) {
+    return { outputPath: rest[1] };
+  }
+  return null;
+}
+
+/** 若 T3 隔离账号的 statusLine 严格为本项目托管且 --output 为该账号已知旧路径或缺失，原子刷新并保留原文件权限；绝不触碰外部脚本或自定义输出。 */
+export function syncOwnedT3StatuslineCommand(
+  settingsPath: string,
+  liveQuotaPath: string,
+  bridgeScriptPath = DEFAULT_STATUSLINE_BRIDGE_SCRIPT,
+  knownLegacyOutputPaths?: string[]
+): boolean {
+  let settings: Record<string, unknown>;
+  let origMode = 0o600;
+  try {
+    origMode = fs.statSync(settingsPath).mode & 0o777;
+    const parsed: unknown = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+    settings = parsed as Record<string, unknown>;
+  } catch {
+    return false;
+  }
+  const sl = settings.statusLine;
+  if (!sl || typeof sl !== "object" || Array.isArray(sl)) return false;
+  const slObj = sl as Record<string, unknown>;
+  if (Object.keys(slObj).some((k) => !OWNED_STATUSLINE_KEYS.has(k))) return false;
+  if (slObj.enabled === false || (slObj.type !== undefined && slObj.type !== "command")) return false;
+  if (typeof slObj.command !== "string") return false;
+  const parsedCmd = parseOwnedBridgeCommand(slObj.command.trim(), bridgeScriptPath);
+  if (!parsedCmd) return false;
+
+  const targetOutput = path.resolve(liveQuotaPath);
+  const canonicalTarget = canonicalPath(targetOutput);
+  const explicitEnvOut = process.env.AGY_LIVE_QUOTA_FILE?.trim();
+  if (parsedCmd.outputPath) {
+    const canonicalOut = canonicalPath(parsedCmd.outputPath);
+    if (canonicalOut === canonicalTarget) return false;
+    if (explicitEnvOut && canonicalOut === canonicalPath(explicitEnvOut)) return false;
+    const allowedLegacy = new Set((knownLegacyOutputPaths ?? []).map((p) => canonicalPath(p)));
+    if (!allowedLegacy.has(canonicalOut)) return false;
+  } else if (explicitEnvOut && canonicalPath(explicitEnvOut) === canonicalTarget) {
+    // 旧命令无 --output 且目标本身就是 AGY_LIVE_QUOTA_FILE，无需改写命令硬编码路径
+    return false;
+  }
+
+  settings.statusLine = {
+    ...slObj,
+    command: `"${process.execPath}" "${bridgeScriptPath}" --output "${targetOutput}"`,
+  };
+  const tmpPath = `${settingsPath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, `${JSON.stringify(settings, null, 2)}\n`, { encoding: "utf8", mode: origMode });
+    fs.chmodSync(tmpPath, origMode);
+    fs.renameSync(tmpPath, settingsPath);
+    return true;
+  } catch {
+    try { fs.rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
+    return false;
+  }
+}
+
+/** resolveAgyQuotaSyncTargets 可选路径覆盖项（供单测隔离沙箱验证）。 */
+export interface ResolveAgyQuotaSyncTargetsOptions {
+  homeDir?: string;
+  customDataDir?: string;
+  t3UserdataDir?: string;
+  stateRootDir?: string;
+  agySettingsPath?: string;
+  bridgeScriptPath?: string;
+}
+
+/** 收集全部已启用 statusline-bridge 的同步目标（原生钥匙串 + 隔离 CLI 登录的 T3 账号），并自动升级已迁移 T3 账号的旧 --output 路径。 */
+export function resolveAgyQuotaSyncTargets(
+  options: ResolveAgyQuotaSyncTargetsOptions = {}
+): Array<{ env: NodeJS.ProcessEnv; liveQuotaPath: string }> {
   const targets: Array<{ env: NodeJS.ProcessEnv; liveQuotaPath: string }> = [];
+  const agySettingsPath =
+    options.agySettingsPath ??
+    (options.homeDir ? path.join(options.homeDir, ".gemini", "antigravity-cli", "settings.json") : AGY_SETTINGS_PATH);
   const rootLiveQuotaPath =
-    process.env.AGY_LIVE_QUOTA_FILE?.trim() || path.join(os.homedir(), ".hamiji-sta", "live-quota.json");
-  if (isAgyBridgeEnabled(AGY_SETTINGS_PATH)) {
+    process.env.AGY_LIVE_QUOTA_FILE?.trim() ||
+    path.join(options.stateRootDir ?? path.join(options.homeDir ?? os.homedir(), ".hamiji-sta"), "live-quota.json");
+  if (isAgyBridgeEnabled(agySettingsPath)) {
     const env: NodeJS.ProcessEnv = { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" };
     delete env.GEMINI_HOME;
     delete env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE;
     delete env.AGY_ACP_FORCE_FILE_STORAGE;
     targets.push({ env, liveQuotaPath: rootLiveQuotaPath });
   }
-  for (const src of discoverLocalDataSources({ customDataDir: process.env.AGY_DATA_DIR })) {
+  const discoveredSources = discoverLocalDataSources({
+    customDataDir: options.customDataDir ?? process.env.AGY_DATA_DIR,
+    homeDir: options.homeDir,
+    t3UserdataDir: options.t3UserdataDir,
+    stateRootDir: options.stateRootDir,
+  });
+  const explicitEnvLiveQuota = process.env.AGY_LIVE_QUOTA_FILE?.trim()
+    ? path.resolve(process.env.AGY_LIVE_QUOTA_FILE.trim())
+    : "";
+  for (const src of discoveredSources) {
     if (src.kind !== "t3" || !src.profileDir || !src.stateDir) continue;
-    if (!isAgyBridgeEnabled(path.join(src.profileDir, "antigravity-cli", "settings.json"))) continue;
+    const cliSettingsPath = path.join(src.profileDir, "antigravity-cli", "settings.json");
+    if (!isAgyBridgeEnabled(cliSettingsPath)) continue;
+    // 与 server/multiSource.ts 单 T3 读端保持一致：单账号且显式配置 AGY_LIVE_QUOTA_FILE 时复用同一路径
+    const liveQuotaPath =
+      discoveredSources.length === 1 && explicitEnvLiveQuota
+        ? explicitEnvLiveQuota
+        : path.join(src.stateDir, "live-quota.json");
+    const rawSlug = sanitizeSourceSlug(src.id);
+    const activeStateRoot = path.dirname(path.dirname(src.stateDir));
+    const homeStateRoot = path.join(options.homeDir ?? os.homedir(), ".hamiji-sta");
+    const knownLegacyOutputs = [
+      ...(src.legacyStateDir ? [path.join(src.legacyStateDir, "live-quota.json")] : []),
+      path.join(src.stateDir, "live-quota.json"),
+      path.join(activeStateRoot, "sources", rawSlug, "live-quota.json"),
+      path.join(homeStateRoot, "sources", rawSlug, "live-quota.json"),
+    ];
+    syncOwnedT3StatuslineCommand(cliSettingsPath, liveQuotaPath, options.bridgeScriptPath, knownLegacyOutputs);
     let isolatedHome: string;
     try { isolatedHome = ensureIsolatedAgyHome(src.stateDir, src.profileDir); } catch { continue; }
-    const liveQuotaPath = path.join(src.stateDir, "live-quota.json");
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       HOME: isolatedHome,

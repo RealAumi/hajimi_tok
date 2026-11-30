@@ -19,6 +19,7 @@ export interface DiscoveredDataSource {
   profileDir?: string; // T3 Code 实例隔离根目录（GEMINI_HOME，包含 antigravity-acp 与 antigravity-cli）
   extraDataDirs?: string[]; // 按同 Google 账号自动归并进来的额外本地数据目录（如原生 App / CLI）
   stateDir?: string; // 该数据源独立状态目录（用于隔离周校准与重置记录）
+  legacyStateDir?: string; // 升级前旧 slug 唯一对应的遗留状态目录（仅无碰撞时提供，供非破坏继承）
   liveQuotaPath?: string; // 明确绑定的官方 live-quota.json 路径（仅绑给与 agy 钥匙串同账号的源，绝不串号）
   accountEmail?: string; // 内部归并用的小写账号邮箱（仅服务端本地匹配，不暴露前端）
   mergedKinds?: DataSourceKind[]; // 归并包含的客户端类型列表（如 ["t3", "native"]）
@@ -317,6 +318,17 @@ export function discoverLocalDataSources(
         .readdirSync(t3ProvidersDir, { withFileTypes: true })
         .filter((e) => e.isDirectory())
         .sort((a, b) => a.name.localeCompare(b.name));
+      const candidates: Array<{
+        entName: string;
+        id: string;
+        label: string;
+        acpDir: string;
+        profileDir: string;
+        accountEmail?: string;
+        rawSlug: string;
+        lowerRawSlug: string;
+      }> = [];
+      const rawSlugCounts = new Map<string, number>();
       for (const ent of entries) {
         const acpDir = path.join(t3ProvidersDir, ent.name, "antigravity-acp");
         if (!fs.existsSync(acpDir) || !fs.statSync(acpDir).isDirectory()) continue;
@@ -325,15 +337,49 @@ export function discoverLocalDataSources(
         const id = `t3:${instanceKey}`;
         const label = meta?.label || `T3 (${ent.name.slice(0, 8)})`;
         const accountEmail = detectAccountEmailFromLogs([acpDir]);
-
-        results.push({
+        const rawSlug = sanitizeSourceSlug(id);
+        const lowerRawSlug = rawSlug.toLowerCase();
+        rawSlugCounts.set(lowerRawSlug, (rawSlugCounts.get(lowerRawSlug) ?? 0) + 1);
+        candidates.push({
+          entName: ent.name,
           id,
           label,
-          kind: "t3",
-          dataDir: acpDir,
+          acpDir,
           profileDir: path.join(t3ProvidersDir, ent.name),
-          stateDir: path.join(stateRoot, "sources", sanitizeSourceSlug(id)),
-          ...(accountEmail ? { accountEmail } : {}),
+          accountEmail,
+          rawSlug,
+          lowerRawSlug,
+        });
+      }
+      const warnedAmbiguousLegacy = new Set<string>();
+      for (const c of candidates) {
+        const count = rawSlugCounts.get(c.lowerRawSlug) ?? 0;
+        const needsSuffix = count > 1 || c.rawSlug !== c.id.replace(":", "_");
+        const finalSlug = needsSuffix ? `${c.rawSlug}_${c.entName.slice(0, 8)}` : c.rawSlug;
+        const legacyDir = path.join(stateRoot, "sources", c.rawSlug);
+        let legacyStateDir: string | undefined;
+        if (needsSuffix && count === 1) {
+          legacyStateDir = legacyDir;
+        } else if (count > 1 && !warnedAmbiguousLegacy.has(c.lowerRawSlug)) {
+          const hasLegacyFiles = ["resets.json", "calibrations.json", "live-quota.json"].some((f) =>
+            fs.existsSync(path.join(legacyDir, f))
+          );
+          if (hasLegacyFiles) {
+            warnedAmbiguousLegacy.add(c.lowerRawSlug);
+            console.warn(
+              `[sources] 多个 T3 实例共享旧状态目录 ${legacyDir}，为避免串号已保留原文件不自动迁移`
+            );
+          }
+        }
+        results.push({
+          id: c.id,
+          label: c.label,
+          kind: "t3",
+          dataDir: c.acpDir,
+          profileDir: c.profileDir,
+          stateDir: path.join(stateRoot, "sources", finalSlug),
+          ...(legacyStateDir ? { legacyStateDir } : {}),
+          ...(c.accountEmail ? { accountEmail: c.accountEmail } : {}),
         });
       }
     } catch {

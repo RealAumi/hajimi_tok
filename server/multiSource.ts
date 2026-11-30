@@ -19,9 +19,15 @@ import type {
   TelemetryFilterOptions,
   TelemetryProvider,
 } from "../src/types/telemetry";
-import { createTelemetryService, type TelemetryServiceOptions } from "./aggregator";
+import {
+  createTelemetryService,
+  type InternalTelemetryProvider,
+  type SummaryQueryOptions,
+  type TelemetryServiceOptions,
+} from "./aggregator";
 import { DEFAULT_MODEL_PRICING } from "./pricing";
 import { createPeerLedgerScanner, hashAccountEmail, resolvePeersDir } from "./peerLedger";
+import { computePerPoolQuotaRanges } from "./quotaCycle";
 import { readLiveQuotaSnapshots, resolveSharedResetsPath } from "./resetStore";
 import { resolveScanCachePath } from "./scanCache";
 import { createTelemetryScanner, openSqliteSafe } from "./scanner";
@@ -43,8 +49,29 @@ type TelemetryScannerInstance = ReturnType<typeof createTelemetryScanner>;
 interface SourceEntry {
   meta: DiscoveredDataSource;
   scanner: TelemetryScannerInstance;
-  provider: TelemetryProvider;
+  provider: InternalTelemetryProvider;
   liveQuotaPath?: string;
+}
+
+/** 升级兼容：目标状态文件缺失时按优先级从旧目录非破坏复制到新目录（保留原件不动） */
+function inheritStateFileIfMissing(
+  targetFile: string,
+  legacyDirs: Array<string | undefined>,
+  fileName: string
+): void {
+  if (fs.existsSync(targetFile)) return;
+  for (const dir of legacyDirs) {
+    if (!dir) continue;
+    const srcFile = path.join(dir, fileName);
+    if (srcFile === targetFile || !fs.existsSync(srcFile)) continue;
+    try {
+      fs.mkdirSync(path.dirname(targetFile), { recursive: true });
+      fs.copyFileSync(srcFile, targetFile, fs.constants.COPYFILE_EXCL);
+      return;
+    } catch {
+      /* 并发已创建或无权限时静默跳过，原件始终保留 */
+    }
+  }
 }
 
 /** 判定跨目录/跨源同 conversationId 的两条快照哪条更完整（优先步数更多、Token 更多、状态明确与更新时间更新） */
@@ -198,6 +225,17 @@ function createMergedScanner(entries: SourceEntry[]): TelemetryScannerInstance {
   );
 }
 
+/** 读取文件轻量指纹（mtimeMs:size:ino），路径缺失或文件不存在返回空串/"0" */
+function getFileStatSig(filePath?: string): string {
+  if (!filePath) return "";
+  try {
+    const st = fs.statSync(filePath);
+    return `${st.mtimeMs}:${st.size}:${st.ino}`;
+  } catch {
+    return "0";
+  }
+}
+
 /**
  * 职责：计算单个账号当前 7d 周周期下 Gemini / Claude 两池的周剩余百分比摘要（优先采用较新的 agy 官方实时值，其次采用手工校准实时推算值）。
  * 参数：entry — 数据源条目；explicitNowMs — 可选确定性基准时间戳（仅单测传入，避免击穿 15s 聚合缓存）。
@@ -207,9 +245,15 @@ function resolveSourceWeeklyQuota(
   entry: SourceEntry,
   explicitNowMs?: number
 ): DataSourceInfo["weeklyQuota"] {
-  const rawLive = entry.liveQuotaPath
-    ? readLiveQuotaSnapshots(entry.liveQuotaPath, explicitNowMs ?? Date.now(), entry.meta.accountEmail)
-    : {};
+  let rawLiveCache: ReturnType<typeof readLiveQuotaSnapshots> | null = null;
+  const getRawLive = () => {
+    if (rawLiveCache === null) {
+      rawLiveCache = entry.liveQuotaPath
+        ? readLiveQuotaSnapshots(entry.liveQuotaPath, explicitNowMs ?? Date.now(), entry.meta.accountEmail)
+        : {};
+    }
+    return rawLiveCache;
+  };
   const calibrations = entry.provider.getCalibrations?.() ?? {};
   const out: NonNullable<DataSourceInfo["weeklyQuota"]> = {};
 
@@ -223,7 +267,7 @@ function resolveSourceWeeklyQuota(
       nodeLimit: 0,
       ...(explicitNowMs !== undefined ? { nowMs: explicitNowMs } : {}),
     });
-    const live = poolSummary.liveQuota?.[poolKey] ?? rawLive[poolKey];
+    const live = poolSummary.liveQuota?.[poolKey] ?? getRawLive()[poolKey];
     const matchedCal = resolveWeeklyCalibration(
       calibrations,
       poolKey,
@@ -274,14 +318,13 @@ function resolveSourceWeeklyQuota(
 function buildSourceInfo(
   entry: SourceEntry,
   summary: DashboardSummaryPayload,
-  explicitNowMs?: number
+  weeklyQuota?: DataSourceInfo["weeklyQuota"]
 ): DataSourceInfo {
   const { meta } = entry;
   const lastActiveAt = summary.conversations.reduce(
     (latest, conv) => (conv.lastModifiedAt > latest ? conv.lastModifiedAt : latest),
     ""
   );
-  const weeklyQuota = resolveSourceWeeklyQuota(entry, explicitNowMs);
   const accountKey = hashAccountEmail(meta.accountEmail);
   return {
     id: meta.id,
@@ -332,13 +375,19 @@ export function createMultiSourceTelemetryService(
     process.env.AGY_STATE_DIR?.trim() ||
     path.join(options.homeDir ?? os.homedir(), ".hamiji-sta");
   const scanCacheRootDir = !isolatedState && !options.sources ? resolvedStateRoot : null;
-  const peersDir = !isolatedState && !options.sources ? resolvePeersDir(resolvedStateRoot) : null;
+  const peersDir =
+    !isolatedState && (!options.sources || Boolean(options.stateRootDir))
+      ? resolvePeersDir(resolvedStateRoot)
+      : null;
   const t3DirForScanner =
     options.t3UserdataDir !== undefined ? options.t3UserdataDir : options.isolated ? null : undefined;
   const sharedT3ThreadIndex =
     t3DirForScanner === null ? undefined : createT3ThreadIndex(openSqliteSafe, t3DirForScanner);
 
-  // 0. 单账号退化路径：与历史单源行为完全一致；若单账号自动归并了多个本地目录（如原生 App + CLI + 副机账本）则注入组合扫描器
+  const sharedResetsPath =
+    options.sharedResetsPath ?? (!isolatedState ? (resolveSharedResetsPath() ?? undefined) : undefined);
+
+  // 0. 单账号退化路径：与历史单源行为完全一致；单 T3 账号绑定 stateDir（不覆盖显式配置/环境变量，并无损继承旧状态）
   if (discovered.length <= 1) {
     const only = discovered[0];
     const targetDirs = only ? [only.dataDir, ...(only.extraDataDirs ?? [])] : [];
@@ -346,6 +395,33 @@ export function createMultiSourceTelemetryService(
       peersDir && only
         ? createPeerLedgerScanner(peersDir, { accountKey: hashAccountEmail(only.accountEmail), sourceId: only.id, matchAll: !only.accountEmail })
         : null;
+    const envResets = !isolatedState ? process.env.AGY_RESETS_FILE?.trim() : "";
+    const envCalibrations = !isolatedState ? process.env.AGY_CALIBRATIONS_FILE?.trim() : "";
+    const envLiveQuota = !isolatedState ? process.env.AGY_LIVE_QUOTA_FILE?.trim() : "";
+    const bindT3State = Boolean(only?.kind === "t3" && only.stateDir && !isolatedState);
+    const homeLegacyDir =
+      options.homeDir || !options.stateRootDir
+        ? path.join(options.homeDir ?? os.homedir(), ".hamiji-sta")
+        : undefined;
+    const singleLegacyDirs = [only?.legacyStateDir, resolvedStateRoot, homeLegacyDir];
+    let singleResetsPath: string | null | undefined;
+    if (options.resetsPath === undefined && !envResets && bindT3State && only?.stateDir) {
+      singleResetsPath = path.join(only.stateDir, "resets.json");
+      inheritStateFileIfMissing(singleResetsPath, singleLegacyDirs, "resets.json");
+    }
+    let singleCalibrationsPath: string | undefined;
+    if (options.calibrationsPath === undefined && !envCalibrations && bindT3State && only?.stateDir) {
+      singleCalibrationsPath = path.join(only.stateDir, "calibrations.json");
+      inheritStateFileIfMissing(singleCalibrationsPath, singleLegacyDirs, "calibrations.json");
+    }
+    let singleLiveQuotaPath =
+      options.liveQuotaPath ??
+      (envLiveQuota ? path.resolve(envLiveQuota) : undefined) ??
+      only?.liveQuotaPath;
+    if (!singleLiveQuotaPath && only?.stateDir && !isolatedState) {
+      singleLiveQuotaPath = path.join(only.stateDir, "live-quota.json");
+      inheritStateFileIfMissing(singleLiveQuotaPath, singleLegacyDirs, "live-quota.json");
+    }
     const singleOpts: TelemetryServiceOptions = {
       ...options,
       t3UserdataDir: t3DirForScanner,
@@ -361,18 +437,38 @@ export function createMultiSourceTelemetryService(
             ),
           }
         : {}),
-      ...(only?.liveQuotaPath && !options.liveQuotaPath ? { liveQuotaPath: only.liveQuotaPath } : {}),
+      ...(bindT3State && sharedResetsPath ? { sharedResetsPath } : {}),
+      ...(singleResetsPath !== undefined ? { resetsPath: singleResetsPath } : {}),
+      ...(singleCalibrationsPath !== undefined ? { calibrationsPath: singleCalibrationsPath } : {}),
+      ...(singleLiveQuotaPath ? { liveQuotaPath: singleLiveQuotaPath } : {}),
+      ...(only?.accountEmail && !options.expectedAccountEmail ? { expectedAccountEmail: only.accountEmail } : {}),
     };
     return createTelemetryService(only?.dataDir ?? customDataDir, pricing, singleOpts);
   }
 
   // 1.1. 为每个逻辑账号创建组合扫描器与独立校准/重置存储的单源服务（同时继承仓库公共强制重置日历 shared-resets.json）
-  const sharedResetsPath =
-    options.sharedResetsPath ?? (!isolatedState ? (resolveSharedResetsPath() ?? undefined) : undefined);
+  const primaryOwnerByAccountKey = new Map<string, string>();
+  const compareCanonicalSourceId = (a: string, b: string): number =>
+    a === b ? 0 : a === "native" ? -1 : b === "native" ? 1 : a.localeCompare(b);
+  for (const meta of discovered) {
+    const acctKey = hashAccountEmail(meta.accountEmail);
+    if (!acctKey) continue;
+    const prev = primaryOwnerByAccountKey.get(acctKey);
+    if (!prev || compareCanonicalSourceId(meta.id, prev) < 0) {
+      primaryOwnerByAccountKey.set(acctKey, meta.id);
+    }
+  }
   const entries: SourceEntry[] = discovered.map((meta) => {
     const dirs = [meta.dataDir, ...(meta.extraDataDirs ?? [])];
+    if (meta.stateDir && !isolatedState && meta.legacyStateDir) {
+      for (const f of ["resets.json", "calibrations.json", "live-quota.json"]) {
+        inheritStateFileIfMissing(path.join(meta.stateDir, f), [meta.legacyStateDir], f);
+      }
+    }
+    const acctKey = hashAccountEmail(meta.accountEmail);
+    const isPrimaryOwner = !acctKey || primaryOwnerByAccountKey.get(acctKey) === meta.id;
     const peerScanner = peersDir
-      ? createPeerLedgerScanner(peersDir, { accountKey: hashAccountEmail(meta.accountEmail), sourceId: meta.id })
+      ? createPeerLedgerScanner(peersDir, { accountKey: isPrimaryOwner ? acctKey : "", sourceId: meta.id })
       : null;
     const rawScanner = createAccountDirScanner(dirs, pricing, t3DirForScanner, sharedT3ThreadIndex, scanCacheRootDir, peerScanner);
     const taggedScanner = createTaggedScanner(rawScanner, meta);
@@ -420,35 +516,41 @@ export function createMultiSourceTelemetryService(
     return entryById.get("native") ?? entries[0];
   };
 
-  const buildSourcesList = (filterOpts: TelemetryFilterOptions = {}): DataSourceInfo[] => {
-    const perSourceOpts: TelemetryFilterOptions = { ...filterOpts, source: undefined, nodeLimit: 0 };
-    return entries
-      .map((entry) => buildSourceInfo(entry, entry.provider.getSummary(perSourceOpts), filterOpts.nowMs))
-      .sort((a, b) => b.estimatedCostUsd - a.estimatedCostUsd || b.totalTokens - a.totalTokens);
-  };
-
   // 多源组合响应缓存：数据版本、重置/校准代际与 live-quota 文件指纹均未变时直接复用同一对象引用（让 HTTP 层 ETag/gzip 零序列化命中）
   const MULTI_CACHE_TTL_MS = 15_000;
   const MULTI_CACHE_MAX = 24;
   let stateMutationGen = 0;
   const multiSummaryCache = new Map<string, { payload: DashboardSummaryPayload; expiresAt: number }>();
+  const weeklyQuotaMemo = new Map<string, DataSourceInfo["weeklyQuota"]>();
+
+  const getCachedWeeklyQuota = (entry: SourceEntry, explicitNowMs?: number): DataSourceInfo["weeklyQuota"] => {
+    const scanVersion = entry.scanner.scan(false).version;
+    const liveSig = getFileStatSig(entry.liveQuotaPath);
+    const timeBucket = explicitNowMs !== undefined ? explicitNowMs : Math.floor(Date.now() / 60_000);
+    const memoKey = `${entry.meta.id}|${scanVersion}|${liveSig}|${stateMutationGen}|${timeBucket}`;
+    if (weeklyQuotaMemo.has(memoKey)) return weeklyQuotaMemo.get(memoKey);
+    const computed = resolveSourceWeeklyQuota(entry, explicitNowMs);
+    if (weeklyQuotaMemo.size >= 64) weeklyQuotaMemo.clear();
+    weeklyQuotaMemo.set(memoKey, computed);
+    return computed;
+  };
+
+  const buildSourcesList = (filterOpts: SummaryQueryOptions = {}): DataSourceInfo[] => {
+    const perSourceOpts: SummaryQueryOptions = { ...filterOpts, source: undefined, nodeLimit: 0 };
+    return entries
+      .map((entry) =>
+        buildSourceInfo(entry, entry.provider.getSummary(perSourceOpts), getCachedWeeklyQuota(entry, filterOpts.nowMs))
+      )
+      .sort((a, b) => b.estimatedCostUsd - a.estimatedCostUsd || b.totalTokens - a.totalTokens);
+  };
 
   const getLiveQuotaFilesSig = (): string =>
-    entries
-      .map((e) => {
-        if (!e.liveQuotaPath) return "";
-        try {
-          const st = fs.statSync(e.liveQuotaPath);
-          return `${st.mtimeMs}:${st.size}`;
-        } catch {
-          return "0";
-        }
-      })
-      .join("|");
+    entries.map((e) => getFileStatSig(e.liveQuotaPath)).join("|");
 
   const invalidateMultiCache = () => {
     stateMutationGen += 1;
     multiSummaryCache.clear();
+    weeklyQuotaMemo.clear();
   };
 
   return {
@@ -463,6 +565,7 @@ export function createMultiSourceTelemetryService(
       if (filterOpts.forceRefresh) {
         for (const entry of entries) entry.scanner.scan(true);
         multiSummaryCache.clear();
+        weeklyQuotaMemo.clear();
       }
       const baseOpts: TelemetryFilterOptions = { ...filterOpts, source: undefined, forceRefresh: false };
       const scanSig = entries.map((e) => e.scanner.scan(false).version).join(",");
@@ -491,21 +594,32 @@ export function createMultiSourceTelemetryService(
       const payload = targetEntry
         ? targetEntry.provider.getSummary(baseOpts)
         : mergedProvider.getSummary(baseOpts);
-      // 合并视图下按主视图同一时间窗口切分各账号分摊，确保「全部账号」卡片金额/Token 与下方 KPI 完全一致
-      const startMs = payload.quotaWindow?.windowStart ? Date.parse(payload.quotaWindow.windowStart) : NaN;
-      const endMs = payload.quotaWindow?.windowEnd ? Date.parse(payload.quotaWindow.windowEnd) : NaN;
-      const alignedCycle: QuotaCycleMode | undefined =
+      // 合并视图下：5h/prev-5h 复用全局分池窗口（避免各账号重算独立 5h 窗导致加总偏差），其余单一窗口按 window:start:end 切分
+      const cycle = baseOpts.cycle;
+      let perSourceFilter: SummaryQueryOptions = baseOpts;
+      if (activeSource === "all" && (cycle === "5h" || cycle === "prev-5h")) {
+        const poolWindowsOverride = computePerPoolQuotaRanges(
+          mergedScanner.scan(false).conversations,
+          baseOpts.model ?? "",
+          cycle,
+          nowMs,
+          false,
+          mergedProvider.getResets?.() ?? []
+        );
+        perSourceFilter = { ...baseOpts, poolWindowsOverride };
+      } else if (
         activeSource === "all" &&
-        baseOpts.cycle &&
-        baseOpts.cycle !== "all" &&
-        Number.isFinite(startMs) &&
-        Number.isFinite(endMs) &&
-        endMs > startMs
-          ? (`window:${startMs}:${endMs}` as QuotaCycleMode)
-          : undefined;
-      const sources = buildSourcesList(
-        alignedCycle ? { ...baseOpts, cycle: alignedCycle } : baseOpts
-      );
+        cycle &&
+        cycle !== "all" &&
+        (cycle === "7d" || cycle === "prev-7d" || cycle === "today" || cycle.startsWith("window:"))
+      ) {
+        const startMs = payload.quotaWindow?.windowStart ? Date.parse(payload.quotaWindow.windowStart) : NaN;
+        const endMs = payload.quotaWindow?.windowEnd ? Date.parse(payload.quotaWindow.windowEnd) : NaN;
+        if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs) {
+          perSourceFilter = { ...baseOpts, cycle: `window:${startMs}:${endMs}` as QuotaCycleMode };
+        }
+      }
+      const sources = buildSourcesList(perSourceFilter);
       const assembled: DashboardSummaryPayload = {
         ...payload,
         activeSource,

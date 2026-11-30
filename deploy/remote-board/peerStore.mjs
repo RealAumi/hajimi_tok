@@ -1,6 +1,6 @@
 /**
  * Input: Node 22 内置 crypto/fs/path/zlib 模块与副机上报的脱敏 PeerLedgerPayload / Delta 载荷。
- * Output: 导出 sanitizePeerId、createPeerLedgerStore、handlePeerLedgerRoute 与 findPeerConversationDetail，支持副机账本双存储持久化、强制匿名/天数硬护栏、上传 Delta Upsert 与下载按会话 Delta Pull。
+ * Output: 导出 sanitizePeerId、createPeerLedgerStore、handlePeerLedgerRoute、findPeerConversationDetail、getClientIp、encodeStorageJson 与共享 GCS/磁盘原子存储及安全解压/解码工具。
  * Pos: 远程看板副机账本存储与双向增量同步协议层（deploy/remote-board/peerStore.mjs）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -10,6 +10,190 @@ import path from "node:path";
 import zlib from "node:zlib";
 
 const PEER_TTL_MS = 60_000;
+export const MAX_NETWORK_GUNZIP_BYTES = 64 * 1024 * 1024;
+export const MAX_STORAGE_JSON_BYTES = 128 * 1024 * 1024;
+
+export function gunzipSafe(buf, maxBytes = MAX_STORAGE_JSON_BYTES) {
+  return buf[0] === 0x1f && buf[1] === 0x8b ? zlib.gunzipSync(buf, { maxOutputLength: maxBytes }) : buf;
+}
+
+export function decodeJsonBody(buf, enc = "") {
+  const raw = enc === "gzip" ? zlib.gunzipSync(buf, { maxOutputLength: MAX_NETWORK_GUNZIP_BYTES }) : buf;
+  return JSON.parse(raw.toString("utf8"));
+}
+
+export function encodeStorageJson(value, maxBytes = MAX_STORAGE_JSON_BYTES) {
+  const json = JSON.stringify(value);
+  if (Buffer.byteLength(json, "utf8") > maxBytes) {
+    return { ok: false, status: 413, persisted: false, error: "Merged state exceeds storage size limit" };
+  }
+  return { ok: true, gzBuf: zlib.gzipSync(json, { level: 6 }) };
+}
+
+export function safeDecodeSegment(raw) {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
+export function parseCookies(req) {
+  const out = {};
+  for (const part of String(req.headers.cookie || "").split(";")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    try { out[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim()); } catch {}
+  }
+  return out;
+}
+
+function normalizeIp(raw) {
+  const ip = String(raw || "").trim();
+  if (!ip) return "";
+  return ip.toLowerCase().startsWith("::ffff:") ? ip.slice(7) : ip;
+}
+
+export function getClientIp(req, { trustProxy = Boolean(process.env.K_SERVICE) || process.env.TRUST_PROXY === "1" } = {}) {
+  if (trustProxy) {
+    const xff = req?.headers?.["x-forwarded-for"];
+    const raw = Array.isArray(xff) ? xff.join(",") : String(xff || "");
+    const parts = raw.split(",").map(normalizeIp).filter(Boolean);
+    if (parts.length > 0) return parts[parts.length - 1];
+  }
+  return normalizeIp(req?.socket?.remoteAddress) || "unknown";
+}
+
+export function createAuthLimiter({ maxFails = 5, cooldownMs = 30_000, maxIps = 500 } = {}) {
+  const fails = new Map();
+  return {
+    getIp(req) {
+      return getClientIp(req);
+    },
+    isLimited(ip) {
+      const rec = fails.get(ip);
+      if (!rec) return false;
+      if (rec.lockedUntil > Date.now()) return true;
+      if (rec.lockedUntil > 0) fails.delete(ip);
+      return false;
+    },
+    fail(ip) {
+      const now = Date.now();
+      const prev = fails.get(ip);
+      const count = (prev && prev.lockedUntil <= now ? prev.count : 0) + 1;
+      if (fails.size >= maxIps && !fails.has(ip)) fails.delete(fails.keys().next().value);
+      fails.set(ip, { count, lockedUntil: count >= maxFails ? now + cooldownMs : 0 });
+    },
+    clear(ip) {
+      fails.delete(ip);
+    },
+  };
+}
+
+export function readBody(req, maxBytes = 12 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+    req.on("data", (chunk) => {
+      if (settled) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        settled = true;
+        chunks.length = 0;
+        req.pause();
+        reject(new Error("BODY_TOO_LARGE"));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => { if (!settled) { settled = true; resolve(Buffer.concat(chunks)); } });
+    req.on("error", (err) => { if (!settled) { settled = true; reject(err); } });
+  });
+}
+
+export function createWriteQueue() {
+  let chain = Promise.resolve();
+  return (fn) => {
+    const next = chain.then(fn, fn);
+    chain = next.catch(() => {});
+    return next;
+  };
+}
+
+export function writeDiskAtomic(filePath, buf) {
+  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString("hex")}`;
+  try {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(tmp, buf, { mode: 0o600 });
+    fs.renameSync(tmp, filePath);
+    return { ok: true, persisted: true, preconditionFailed: false, generation: null };
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch {}
+    console.error("[mitok-storage] Disk write error:", err.message);
+    return { ok: false, persisted: false, preconditionFailed: false, generation: null };
+  }
+}
+
+export async function readGcsObject({ bucket, object, getGcpToken, timeoutMs = 15_000 }) {
+  try {
+    const token = await getGcpToken();
+    const url = `https://storage.googleapis.com/storage/v1/b/${encodeURIComponent(bucket)}/o/${encodeURIComponent(object)}?alt=media`;
+    const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(timeoutMs) });
+    if (res.status === 404) return { ok: true, empty: true, data: null, generation: "0" };
+    if (!res.ok) throw new Error(`GCS read HTTP ${res.status}`);
+    const gen = res.headers?.get?.("x-goog-generation") ?? null;
+    const buf = Buffer.from(await res.arrayBuffer());
+    return { ok: true, empty: false, data: JSON.parse(gunzipSafe(buf).toString("utf8")), generation: gen };
+  } catch (err) {
+    console.error("[mitok-storage] GCS read error:", err.message);
+    return { ok: false, empty: false, data: null, generation: null };
+  }
+}
+
+export async function fetchGcsGeneration({ bucket, object, getGcpToken, timeoutMs = 10_000 }) {
+  try {
+    const token = await getGcpToken();
+    const url = `https://storage.googleapis.com/storage/v1/b/${encodeURIComponent(bucket)}/o/${encodeURIComponent(object)}?fields=generation`;
+    const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(timeoutMs) });
+    if (res.status === 404) return { ok: true, generation: "0" };
+    if (!res.ok) throw new Error(`GCS meta HTTP ${res.status}`);
+    const meta = await res.json();
+    return { ok: true, generation: meta?.generation != null ? String(meta.generation) : null };
+  } catch (err) {
+    console.error("[mitok-storage] GCS meta error:", err.message);
+    return { ok: false, generation: null };
+  }
+}
+
+export async function writeGcsObject({ bucket, object, gzBuf, getGcpToken, expectedGeneration, timeoutMs = 15_000 }) {
+  try {
+    const token = await getGcpToken();
+    const genQuery = expectedGeneration !== null && expectedGeneration !== undefined && expectedGeneration !== ""
+      ? `&ifGenerationMatch=${encodeURIComponent(String(expectedGeneration))}`
+      : "";
+    const url = `https://storage.googleapis.com/upload/storage/v1/b/${encodeURIComponent(bucket)}/o?uploadType=media&name=${encodeURIComponent(object)}${genQuery}`;
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/gzip" },
+      body: gzBuf,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (res.status === 412) return { ok: false, persisted: false, preconditionFailed: true, generation: null };
+    if (!res.ok) throw new Error(`GCS write HTTP ${res.status}`);
+    let nextGen = res.headers?.get?.("x-goog-generation") || null;
+    if (!nextGen) {
+      try {
+        const meta = await res.json();
+        if (meta?.generation != null) nextGen = String(meta.generation);
+      } catch {}
+    }
+    return { ok: true, persisted: true, preconditionFailed: false, generation: nextGen };
+  } catch (err) {
+    console.error("[mitok-storage] GCS write error:", err.message);
+    return { ok: false, persisted: false, preconditionFailed: false, generation: null };
+  }
+}
 
 export function sanitizePeerId(raw) {
   const cleaned = String(raw || "")
@@ -210,7 +394,7 @@ export async function handlePeerLedgerRoute(req, res, pathname, peerStore, { ext
     const enc = String(req.headers["content-encoding"] || "").toLowerCase();
     let payload;
     try {
-      payload = JSON.parse((enc === "gzip" ? zlib.gunzipSync(rawBuf) : rawBuf).toString("utf8"));
+      payload = decodeJsonBody(rawBuf, enc);
     } catch {
       sendJson(res, 400, { error: "Invalid peer ledger JSON" });
       return true;
@@ -224,12 +408,33 @@ export async function handlePeerLedgerRoute(req, res, pathname, peerStore, { ext
     return true;
   }
   if (pathname.startsWith("/api/peer-ledger/") && req.method === "DELETE") {
-    const peerId = decodeURIComponent(pathname.slice("/api/peer-ledger/".length));
+    const peerId = safeDecodeSegment(pathname.slice("/api/peer-ledger/".length));
+    if (peerId === null) {
+      sendJson(res, 400, { error: "Invalid peer id" }, req);
+      return true;
+    }
     const result = await peerStore.remove(peerId);
     sendJson(res, result.ok ? 200 : result.status || 503, result, req);
     return true;
   }
   sendJson(res, 405, { error: "Method not allowed" });
+  return true;
+}
+
+function isPlainObject(v) {
+  return Boolean(v && typeof v === "object" && !Array.isArray(v));
+}
+
+function isValidPeerStoreData(parsed) {
+  if (!isPlainObject(parsed) || !isPlainObject(parsed.peers)) return false;
+  for (const [, peer] of Object.entries(parsed.peers)) {
+    if (!isPlainObject(peer)) return false;
+    if (typeof peer.peerId !== "string" || !peer.peerId.trim()) return false;
+    if (!Array.isArray(peer.accounts)) return false;
+    for (const acc of peer.accounts) {
+      if (!isPlainObject(acc) || !Array.isArray(acc.conversations)) return false;
+    }
+  }
   return true;
 }
 
@@ -241,88 +446,119 @@ export function createPeerLedgerStore({
   getGcpToken,
   forceAnonymize = false,
   maxDays = 0,
+  maxStorageBytes = MAX_STORAGE_JSON_BYTES,
 }) {
   let cache = ensureStateShape({});
   let loadedAt = 0;
   let ready = !gcsBucket && !diskFile;
   let loadingPromise = null;
+  let gcsGeneration = null;
+  let writeVersion = 0;
+  const withWriteLock = createWriteQueue();
 
   async function readFromStorage() {
     if (gcsBucket && getGcpToken) {
-      try {
-        const token = await getGcpToken();
-        const url = `https://storage.googleapis.com/storage/v1/b/${encodeURIComponent(gcsBucket)}/o/${encodeURIComponent(gcsObject)}?alt=media`;
-        const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(15_000) });
-        if (res.status === 404) return { ok: true, data: null };
-        if (!res.ok) throw new Error(`GCS peer read HTTP ${res.status}`);
-        const buf = Buffer.from(await res.arrayBuffer());
-        const raw = buf[0] === 0x1f && buf[1] === 0x8b ? zlib.gunzipSync(buf) : buf;
-        return { ok: true, data: JSON.parse(raw.toString("utf8")) };
-      } catch (err) {
-        console.error("[mitok-peer] GCS read error:", err.message);
-        return { ok: false, data: null };
+      const res = await readGcsObject({ bucket: gcsBucket, object: gcsObject, getGcpToken });
+      if (!res.ok) return res;
+      if (res.empty) return { ok: true, empty: true, data: null, generation: res.generation ?? "0" };
+      if (!isValidPeerStoreData(res.data)) {
+        console.error("[mitok-peer] Invalid peer store schema from GCS");
+        return { ok: false, empty: false, data: null, generation: null, error: "Invalid peer store schema" };
       }
+      return res;
     }
-    if (!diskFile) return { ok: true, data: null };
+    if (!diskFile) return { ok: true, empty: true, data: null, generation: null };
     try {
-      if (!fs.existsSync(diskFile)) return { ok: true, data: null };
       const buf = fs.readFileSync(diskFile);
-      const raw = buf[0] === 0x1f && buf[1] === 0x8b ? zlib.gunzipSync(buf) : buf;
-      return { ok: true, data: JSON.parse(raw.toString("utf8")) };
-    } catch (err) {
-      console.error("[mitok-peer] Disk read error:", err.message);
-      return { ok: false, data: null };
-    }
-  }
-
-  async function writeToStorage(state) {
-    const gz = zlib.gzipSync(JSON.stringify(state), { level: 6 });
-    if (gcsBucket && getGcpToken) {
-      try {
-        const token = await getGcpToken();
-        const url = `https://storage.googleapis.com/upload/storage/v1/b/${encodeURIComponent(gcsBucket)}/o?uploadType=media&name=${encodeURIComponent(gcsObject)}`;
-        const res = await fetch(url, {
-          method: "POST",
-          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/gzip" },
-          body: gz,
-          signal: AbortSignal.timeout(15_000),
-        });
-        if (!res.ok) throw new Error(`GCS peer write HTTP ${res.status}`);
-        return true;
-      } catch (err) {
-        console.error("[mitok-peer] GCS write error:", err.message);
-        return false;
+      const parsed = JSON.parse(gunzipSafe(buf).toString("utf8"));
+      if (!isValidPeerStoreData(parsed)) {
+        console.error("[mitok-peer] Invalid peer store schema on disk");
+        return { ok: false, empty: false, data: null, generation: null, error: "Invalid peer store schema" };
       }
-    }
-    if (!diskFile) return false;
-    try {
-      fs.mkdirSync(path.dirname(diskFile), { recursive: true });
-      const tmp = `${diskFile}.tmp.${process.pid}.${Date.now()}`;
-      fs.writeFileSync(tmp, gz, { mode: 0o600 });
-      fs.renameSync(tmp, diskFile);
-      return true;
+      return { ok: true, empty: false, data: parsed, generation: null };
     } catch (err) {
-      console.error("[mitok-peer] Disk write error:", err.message);
-      return false;
+      if (err?.code === "ENOENT") return { ok: true, empty: true, data: null, generation: "0" };
+      console.error("[mitok-peer] Disk read error:", err.message);
+      return { ok: false, empty: false, data: null, generation: null };
     }
   }
 
-  function refreshFromStorage() {
-    if (!loadingPromise) {
-      loadingPromise = readFromStorage()
-        .then((res) => {
-          if (res.ok) {
-            if (res.data && typeof res.data === "object" && res.data.peers) {
-              cache = ensureStateShape(res.data, cache.epoch);
-            }
+  async function writeToStorage(state, expectedGeneration) {
+    const encoded = encodeStorageJson(state, maxStorageBytes);
+    if (!encoded.ok) return { ...encoded, preconditionFailed: false, generation: null };
+    if (gcsBucket && getGcpToken) {
+      return writeGcsObject({ bucket: gcsBucket, object: gcsObject, gzBuf: encoded.gzBuf, getGcpToken, expectedGeneration });
+    }
+    if (!diskFile) return { ok: true, persisted: false, preconditionFailed: false, generation: null };
+    return writeDiskAtomic(diskFile, encoded.gzBuf);
+  }
+
+  function refreshFromStorage(bypassInFlight = false) {
+    if (!bypassInFlight && loadingPromise) return loadingPromise;
+    const startVer = writeVersion;
+    const p = readFromStorage()
+      .then((res) => {
+        if (res.ok && startVer === writeVersion) {
+          if (res.empty) {
+            cache = ensureStateShape({}, cache.epoch);
+            if (res.generation != null) gcsGeneration = res.generation;
+            ready = true;
+            loadedAt = Date.now();
+          } else if (isValidPeerStoreData(res.data)) {
+            cache = ensureStateShape(res.data, cache.epoch);
+            if (res.generation != null) gcsGeneration = res.generation;
             ready = true;
             loadedAt = Date.now();
           }
-          return cache;
-        })
-        .finally(() => { loadingPromise = null; });
+        }
+        return { ok: res.ok, state: cache };
+      })
+      .finally(() => { if (loadingPromise === p) loadingPromise = null; });
+    if (!bypassInFlight) loadingPromise = p;
+    return p;
+  }
+
+  async function getUnlocked(forceRefresh = false) {
+    // Cloud Run 按请求计费会在响应结束后冻结 CPU，必须在请求内 await GCS 读取，避免悬空后台 Promise 超时污染空缓存
+    if (!ready || forceRefresh || (gcsBucket && Date.now() - loadedAt > PEER_TTL_MS)) {
+      return (await refreshFromStorage(false)).state;
     }
-    return loadingPromise;
+    return cache;
+  }
+
+  function runMutation(buildNext) {
+    return withWriteLock(async () => {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        let curRaw;
+        if (attempt > 0) {
+          const refreshed = await refreshFromStorage(true);
+          if (!refreshed.ok) {
+            return { ok: false, status: 503, persisted: false, error: "Storage write failed" };
+          }
+          curRaw = refreshed.state;
+        } else {
+          curRaw = await getUnlocked(false);
+        }
+        if ((gcsBucket || diskFile) && !ready) {
+          return { ok: false, status: 503, persisted: false, error: "Peer store temporarily unavailable" };
+        }
+        const cur = ensureStateShape(curRaw, cache.epoch);
+        const built = buildNext(cur);
+        if (built.errorResult) return built.errorResult;
+        const writeRes = await writeToStorage(built.nextState, gcsGeneration);
+        if (writeRes.preconditionFailed && attempt < 2) continue;
+        if (!writeRes.ok) {
+          return { ok: false, status: writeRes.status || 503, persisted: false, error: writeRes.error || "Storage write failed" };
+        }
+        writeVersion += 1;
+        cache = built.nextState;
+        if (writeRes.generation != null) gcsGeneration = writeRes.generation;
+        ready = true;
+        loadedAt = Date.now();
+        return { ...built.response, persisted: writeRes.persisted };
+      }
+      return { ok: false, status: 503, persisted: false, error: "Storage write failed" };
+    });
   }
 
   return {
@@ -330,127 +566,218 @@ export function createPeerLedgerStore({
       return ready;
     },
     async get(forceRefresh = false) {
-      // Cloud Run 按请求计费会在响应结束后冻结 CPU，必须在请求内 await GCS 读取，避免悬空后台 Promise 超时污染空缓存
-      if (!ready || forceRefresh || (gcsBucket && Date.now() - loadedAt > PEER_TTL_MS)) {
-        return refreshFromStorage();
-      }
-      return cache;
+      return getUnlocked(forceRefresh);
     },
-    async upsert(payload) {
+    upsert(payload) {
       const peerId = sanitizePeerId(payload.peerId);
       const label = String(payload.label || peerId).trim().slice(0, 64);
-      const cur = ensureStateShape(await this.get(false), cache.epoch);
-      if (gcsBucket && !ready) {
-        return { ok: false, status: 503, error: "Peer store temporarily unavailable" };
-      }
-      const nextSeq = cur.seq + 1;
-      const baseSeq = cur.seq > 0 ? cur.seq : 1;
-      const prevAccounts = cur.peers?.[peerId]?.accounts || [];
-      const cleanAccounts = stampNormalizedAccounts(payload.accounts, label, { forceAnonymize, maxDays, prevAccounts, seq: nextSeq, baseSeq });
-      const nextPeers = {
-        ...cur.peers,
-        [peerId]: {
-          schemaVersion: 1,
-          peerId,
-          label,
-          revision: String(payload.revision || crypto.randomBytes(6).toString("hex")),
-          syncedAt: payload.syncedAt || new Date().toISOString(),
-          receivedAt: new Date().toISOString(),
-          accounts: cleanAccounts,
-        },
-      };
-      const nextRev = computePeersRevision(nextPeers);
-      cache = { epoch: cur.epoch, seq: nextSeq, revision: nextRev, peers: nextPeers };
-      ready = true;
-      loadedAt = Date.now();
-      const persisted = await writeToStorage(cache);
-      return { ok: true, mode: "full", peerId, epoch: cur.epoch, seq: nextSeq, revision: nextRev, peerRevision: nextPeers[peerId].revision, peerCount: Object.keys(nextPeers).length, persisted };
-    },
-    async applyDelta(payload) {
-      const peerId = sanitizePeerId(payload.peerId);
-      const cur = ensureStateShape(await this.get(false), cache.epoch);
-      if (gcsBucket && !ready) {
-        return { ok: false, status: 503, error: "Peer store temporarily unavailable" };
-      }
-      const prevPeer = cur.peers?.[peerId];
-      if (!prevPeer || !payload.baseRevision || prevPeer.revision !== payload.baseRevision) {
-        return { ok: false, status: 409, needFull: true, reason: prevPeer ? "revision_mismatch" : "no_base", serverPeerRevision: prevPeer?.revision || null };
-      }
-      const label = String(payload.label || prevPeer.label || peerId).trim().slice(0, 64);
-      const prevAccBySource = new Map((prevPeer.accounts || []).map((a) => [a.sourceId, a]));
-      const removedAccSet = new Set(Array.isArray(payload.removedAccountSources) ? payload.removedAccountSources : []);
-      let upserted = 0;
-      let removed = 0;
-
-      for (const patch of Array.isArray(payload.accounts) ? payload.accounts : []) {
-        if (!patch || !patch.sourceId) continue;
-        const prevAcc = prevAccBySource.get(patch.sourceId);
-        const convMap = new Map((prevAcc?.conversations || []).map((c) => [c.conversationId, c]));
-        for (const id of Array.isArray(patch.removeIds) ? patch.removeIds : []) {
-          if (convMap.delete(id)) removed += 1;
-        }
-        for (const c of Array.isArray(patch.upsert) ? patch.upsert : []) {
-          if (!c || !c.conversationId) continue;
-          convMap.set(c.conversationId, c);
-          upserted += 1;
-        }
-        prevAccBySource.set(patch.sourceId, {
-          ...(prevAcc || {}),
-          sourceId: patch.sourceId,
-          label: patch.label ?? prevAcc?.label ?? patch.sourceId,
-          ...(patch.accountKey !== undefined ? { accountKey: patch.accountKey } : {}),
-          ...(patch.targetSourceId !== undefined ? { targetSourceId: patch.targetSourceId } : {}),
-          ...(patch.weeklyQuota !== undefined ? { weeklyQuota: patch.weeklyQuota } : {}),
-          ...(patch.liveQuota !== undefined ? { liveQuota: patch.liveQuota } : {}),
-          conversations: [...convMap.values()],
-        });
-      }
-      for (const sid of removedAccSet) prevAccBySource.delete(sid);
-
-      const nextSeq = cur.seq + 1;
-      const baseSeq = cur.seq > 0 ? cur.seq : 1;
-      const cleanAccounts = stampNormalizedAccounts([...prevAccBySource.values()], label, {
-        forceAnonymize,
-        maxDays,
-        prevAccounts: prevPeer.accounts || [],
-        seq: nextSeq,
-        baseSeq,
+      return runMutation((cur) => {
+        const nextSeq = cur.seq + 1;
+        const baseSeq = cur.seq > 0 ? cur.seq : 1;
+        const prevAccounts = cur.peers?.[peerId]?.accounts || [];
+        const cleanAccounts = stampNormalizedAccounts(payload.accounts, label, { forceAnonymize, maxDays, prevAccounts, seq: nextSeq, baseSeq });
+        const nextPeers = {
+          ...cur.peers,
+          [peerId]: {
+            schemaVersion: 1,
+            peerId,
+            label,
+            revision: String(payload.revision || crypto.randomBytes(6).toString("hex")),
+            syncedAt: payload.syncedAt || new Date().toISOString(),
+            receivedAt: new Date().toISOString(),
+            accounts: cleanAccounts,
+          },
+        };
+        const nextRev = computePeersRevision(nextPeers);
+        return {
+          nextState: { epoch: cur.epoch, seq: nextSeq, revision: nextRev, peers: nextPeers },
+          response: { ok: true, mode: "full", peerId, epoch: cur.epoch, seq: nextSeq, revision: nextRev, peerRevision: nextPeers[peerId].revision, peerCount: Object.keys(nextPeers).length },
+        };
       });
-      const peerRevision = String(payload.nextRevision || crypto.randomBytes(6).toString("hex"));
-      const nextPeers = {
-        ...cur.peers,
-        [peerId]: {
-          schemaVersion: 1,
-          peerId,
-          label,
-          revision: peerRevision,
-          syncedAt: payload.syncedAt || new Date().toISOString(),
-          receivedAt: new Date().toISOString(),
-          accounts: cleanAccounts,
-        },
-      };
-      const nextRev = computePeersRevision(nextPeers);
-      cache = { epoch: cur.epoch, seq: nextSeq, revision: nextRev, peers: nextPeers };
-      loadedAt = Date.now();
-      const persisted = await writeToStorage(cache);
-      return { ok: true, mode: "delta", peerId, epoch: cur.epoch, seq: nextSeq, revision: nextRev, peerRevision, upserted, removed, peerCount: Object.keys(nextPeers).length, persisted };
     },
-    async remove(rawPeerId) {
+    applyDelta(payload) {
+      const peerId = sanitizePeerId(payload.peerId);
+      return runMutation((cur) => {
+        const prevPeer = cur.peers?.[peerId];
+        if (!prevPeer || !payload.baseRevision || prevPeer.revision !== payload.baseRevision) {
+          return {
+            errorResult: { ok: false, status: 409, needFull: true, reason: prevPeer ? "revision_mismatch" : "no_base", serverPeerRevision: prevPeer?.revision || null },
+          };
+        }
+        const label = String(payload.label || prevPeer.label || peerId).trim().slice(0, 64);
+        const prevAccBySource = new Map((prevPeer.accounts || []).map((a) => [a.sourceId, a]));
+        const removedAccSet = new Set(Array.isArray(payload.removedAccountSources) ? payload.removedAccountSources : []);
+        let upserted = 0;
+        let removed = 0;
+
+        for (const patch of Array.isArray(payload.accounts) ? payload.accounts : []) {
+          if (!patch || !patch.sourceId) continue;
+          const prevAcc = prevAccBySource.get(patch.sourceId);
+          const convMap = new Map((prevAcc?.conversations || []).map((c) => [c.conversationId, c]));
+          for (const id of Array.isArray(patch.removeIds) ? patch.removeIds : []) {
+            if (convMap.delete(id)) removed += 1;
+          }
+          for (const c of Array.isArray(patch.upsert) ? patch.upsert : []) {
+            if (!c || !c.conversationId) continue;
+            convMap.set(c.conversationId, c);
+            upserted += 1;
+          }
+          const mergedAcc = {
+            ...(prevAcc || {}),
+            sourceId: patch.sourceId,
+            label: patch.label ?? prevAcc?.label ?? patch.sourceId,
+            ...(patch.accountKey !== undefined ? { accountKey: patch.accountKey } : {}),
+            ...(patch.targetSourceId !== undefined ? { targetSourceId: patch.targetSourceId } : {}),
+            ...(patch.weeklyQuota !== undefined && patch.weeklyQuota !== null ? { weeklyQuota: patch.weeklyQuota } : {}),
+            ...(patch.liveQuota !== undefined && patch.liveQuota !== null ? { liveQuota: patch.liveQuota } : {}),
+            conversations: [...convMap.values()],
+          };
+          if (patch.liveQuota === null) delete mergedAcc.liveQuota;
+          if (patch.weeklyQuota === null) delete mergedAcc.weeklyQuota;
+          prevAccBySource.set(patch.sourceId, mergedAcc);
+        }
+        for (const sid of removedAccSet) prevAccBySource.delete(sid);
+
+        const nextSeq = cur.seq + 1;
+        const baseSeq = cur.seq > 0 ? cur.seq : 1;
+        const cleanAccounts = stampNormalizedAccounts([...prevAccBySource.values()], label, {
+          forceAnonymize,
+          maxDays,
+          prevAccounts: prevPeer.accounts || [],
+          seq: nextSeq,
+          baseSeq,
+        });
+        const peerRevision = String(payload.nextRevision || crypto.randomBytes(6).toString("hex"));
+        const nextPeers = {
+          ...cur.peers,
+          [peerId]: {
+            schemaVersion: 1,
+            peerId,
+            label,
+            revision: peerRevision,
+            syncedAt: payload.syncedAt || new Date().toISOString(),
+            receivedAt: new Date().toISOString(),
+            accounts: cleanAccounts,
+          },
+        };
+        const nextRev = computePeersRevision(nextPeers);
+        return {
+          nextState: { epoch: cur.epoch, seq: nextSeq, revision: nextRev, peers: nextPeers },
+          response: { ok: true, mode: "delta", peerId, epoch: cur.epoch, seq: nextSeq, revision: nextRev, peerRevision, upserted, removed, peerCount: Object.keys(nextPeers).length },
+        };
+      });
+    },
+    remove(rawPeerId) {
       const peerId = sanitizePeerId(rawPeerId);
-      const cur = ensureStateShape(await this.get(false), cache.epoch);
-      if (gcsBucket && !ready) {
-        return { ok: false, status: 503, error: "Peer store temporarily unavailable" };
-      }
-      const nextPeers = { ...cur.peers };
-      const existed = peerId in nextPeers;
-      delete nextPeers[peerId];
-      const nextSeq = existed ? cur.seq + 1 : cur.seq;
-      const nextRev = computePeersRevision(nextPeers);
-      cache = { epoch: cur.epoch, seq: nextSeq, revision: nextRev, peers: nextPeers };
-      ready = true;
-      loadedAt = Date.now();
-      const persisted = await writeToStorage(cache);
-      return { ok: true, peerId, existed, epoch: cur.epoch, seq: nextSeq, peerCount: Object.keys(nextPeers).length, persisted };
+      return runMutation((cur) => {
+        const nextPeers = { ...cur.peers };
+        const existed = peerId in nextPeers;
+        delete nextPeers[peerId];
+        const nextSeq = existed ? cur.seq + 1 : cur.seq;
+        const nextRev = computePeersRevision(nextPeers);
+        return {
+          nextState: { epoch: cur.epoch, seq: nextSeq, revision: nextRev, peers: nextPeers },
+          response: { ok: true, peerId, existed, epoch: cur.epoch, seq: nextSeq, peerCount: Object.keys(nextPeers).length },
+        };
+      });
     },
   };
+}
+
+const FIVE_HOURS_MS_HELPER = 5 * 3600_000;
+
+/** 在截断时间线的历史候选步中查找分项金额唯一的长度为 k 子集；若多个组合在各(日期,模型)桶 Token/费用不同或为负差额，返回 null。 */
+export function findUniquePreSubset(pre, k, expectedTokens, expectedCost, toDayKey, getStepTokens) {
+  if (k <= 0 || k > pre.length || expectedTokens < 0) return null;
+  const checkCost = expectedCost !== null && Number.isFinite(expectedCost);
+  let matched = null, matchedSig = "", ambiguous = false, budget = 4096;
+  const chosen = [];
+  const subsetSig = (arr) => {
+    const b = new Map();
+    for (const x of arr) {
+      const key = `${toDayKey(x._ts)}|${x.modelName || ""}`;
+      const cur = b.get(key) || { tok: 0, cost: 0 };
+      cur.tok += getStepTokens(x); cur.cost += Number(x.estimatedCostUsd) || 0;
+      b.set(key, cur);
+    }
+    return [...b.entries()].sort((a, c) => a[0].localeCompare(c[0])).map(([k2, v]) => `${k2}:${v.tok}:${v.cost.toFixed(6)}`).join(";");
+  };
+  const dfs = (idx, remK, remTok, curCost) => {
+    if (ambiguous || budget <= 0 || remTok < 0) return;
+    if (remK === 0) {
+      if (remTok === 0 && (!checkCost || Math.abs(curCost - expectedCost) <= 1e-3)) {
+        const sig = subsetSig(chosen);
+        if (!matched) { matched = [...chosen]; matchedSig = sig; }
+        else if (sig !== matchedSig) ambiguous = true;
+      }
+      return;
+    }
+    if (idx + remK > pre.length) return;
+    budget -= 1;
+    const step = pre[idx];
+    chosen.push(step);
+    dfs(idx + 1, remK - 1, remTok - getStepTokens(step), curCost + (Number(step.estimatedCostUsd) || 0));
+    chosen.pop();
+    dfs(idx + 1, remK, remTok, curCost);
+  };
+  dfs(0, k, expectedTokens, 0);
+  return !ambiguous && budget > 0 ? matched : null;
+}
+
+/** 与本地 server/quotaCycle.ts 一致的锚定周期切分（首步起算、遇窗外步开启新窗，返回全部周期）。 */
+export function computePeerAnchoredWindow(sortedTimestamps, durationMs, nowMs) {
+  if (sortedTimestamps.length === 0) return { active: null, prev: null, cycles: [] };
+  const cycles = [];
+  let start = sortedTimestamps[0], end = start + durationMs;
+  for (let i = 1; i < sortedTimestamps.length; i++) {
+    const t = sortedTimestamps[i];
+    if (t < end) continue;
+    cycles.push({ start, end });
+    start = t; end = t + durationMs;
+  }
+  cycles.push({ start, end });
+  const last = cycles[cycles.length - 1];
+  const prev = cycles.length >= 2 ? cycles[cycles.length - 2] : null;
+  return nowMs < last.end ? { active: last, prev, cycles } : { active: null, prev: last, cycles };
+}
+
+/** 按池（Claude/Gemini/其他）分别计算副机当前活跃 5h 用量与最早重置时刻（对齐 server/quotaCycle.ts）。 */
+export function computePeerPerPool5h(steps, modelQuery, nowMs) {
+  const q = (modelQuery || "").trim().toLowerCase();
+  const groups = q ? [steps] : [
+    steps.filter((s) => s.pool === "claude"),
+    steps.filter((s) => s.pool === "gemini"),
+    steps.filter((s) => s.pool === "other"),
+  ];
+  let activeTok = 0, earliestEnd = Infinity;
+  let singleActive = null, singlePrev = null;
+  for (const g of groups) {
+    if (g.length === 0) continue;
+    const w = computePeerAnchoredWindow(g.map((s) => s.ts), FIVE_HOURS_MS_HELPER, nowMs);
+    if (q) { singleActive = w.active; singlePrev = w.prev; }
+    if (w.active) {
+      if (w.active.end < earliestEnd) earliestEnd = w.active.end;
+      for (const s of g) if (s.ts >= w.active.start && s.ts < w.active.end) activeTok += s.tok;
+    }
+  }
+  return {
+    activeTokens: activeTok,
+    resetsAtIso: Number.isFinite(earliestEnd) ? new Date(earliestEnd).toISOString() : "",
+    active: singleActive || (Number.isFinite(earliestEnd) ? { start: earliestEnd - FIVE_HOURS_MS_HELPER, end: earliestEnd } : null),
+    prev: singlePrev,
+  };
+}
+
+export function resolveLiveQuotaResetMs(liveQuota, modelQuery, nowMs) {
+  if (!liveQuota || typeof liveQuota !== "object") return NaN;
+  const q = (modelQuery || "").trim().toLowerCase();
+  let snap = null;
+  if (q === "pool:claude" || q === "pool:gemini") {
+    snap = liveQuota[q] || liveQuota[q.slice(5)] || null;
+  } else {
+    const entries = Object.values(liveQuota).filter((v) => v && typeof v === "object" && v.resetTime);
+    if (entries.length === 1) snap = entries[0];
+  }
+  const ms = snap?.resetTime ? Date.parse(snap.resetTime) : NaN;
+  return Number.isFinite(ms) && ms > nowMs ? ms : NaN;
 }

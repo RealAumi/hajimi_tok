@@ -11,9 +11,10 @@ import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createTelemetryHttpServer } from "../server/app";
 import { createMultiSourceTelemetryService } from "../server/multiSource";
+import { createPeerLedgerScanner, hashAccountEmail, writePeerLedgersToDir } from "../server/peerLedger";
 import { concatBytes, encodeBytesField, encodeStringField, encodeVarintField } from "../server/protobuf";
 import { discoverLocalDataSources, sanitizeSourceSlug } from "../server/sources";
 import type { DashboardSummaryPayload, DataSourceInfo } from "../src/types/telemetry";
@@ -633,5 +634,161 @@ describe("Multi-Source Service, HTTP API & CLI (server/multiSource.ts)", () => {
     );
     const matchedWork = service.getSummary({ source: "t3:work_t3", cycle: "7d", model: "pool:gemini", forceRefresh: true, nowMs });
     expect(matchedWork.liveQuota?.["pool:gemini"]?.remainingPct).toBe(81.5);
+  });
+
+  it("disambiguates colliding T3 stateDirs, inherits legacy state non-destructively, and honors explicit env vars", () => {
+    const homeDir = mkTempDir("agy-t3-slug-");
+    const t3Root = path.join(homeDir, ".t3", "userdata");
+    const stateRoot = path.join(homeDir, ".hamiji-sta");
+    const keys = ["工作账号一", "工作账号二", "work.1", "work_1", "dot.only", "antigravity"];
+    const hashes = Object.fromEntries(keys.map((k) => [k, crypto.createHash("sha256").update(k).digest("hex")]));
+    fs.mkdirSync(t3Root, { recursive: true });
+    fs.writeFileSync(
+      path.join(t3Root, "settings.json"),
+      JSON.stringify({ providerInstances: Object.fromEntries(keys.map((k) => [k, { driver: "antigravity", displayName: k }])) })
+    );
+    for (const k of keys) {
+      fs.mkdirSync(path.join(t3Root, "providers", "antigravity", hashes[k], "antigravity-acp"), { recursive: true });
+    }
+    const legacyT3Dir = path.join(stateRoot, "sources", "t3");
+    const legacyDotDir = path.join(stateRoot, "sources", "t3_dot_only");
+    fs.mkdirSync(legacyT3Dir, { recursive: true });
+    fs.mkdirSync(legacyDotDir, { recursive: true });
+    fs.writeFileSync(path.join(legacyT3Dir, "resets.json"), JSON.stringify([{ id: "amb", timestamp: "2026-11-26T00:00:00.000Z", pool: "all", note: "amb" }]));
+    fs.writeFileSync(path.join(legacyDotDir, "resets.json"), JSON.stringify([{ id: "u1", timestamp: "2026-11-26T00:00:00.000Z", pool: "gemini", note: "dot" }]));
+    fs.writeFileSync(path.join(legacyDotDir, "calibrations.json"), JSON.stringify({ "pool:gemini:2026-11-26T00:00:00.000Z": { remainingPct: 80, calibratedCostUsd: 1, calibratedTokens: 1000, calibratedAt: "2026-11-27T00:00:00.000Z" } }));
+
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const discovered = discoverLocalDataSources({ homeDir, t3UserdataDir: t3Root, stateRootDir: stateRoot });
+      const byId = new Map(discovered.map((s) => [s.id, s]));
+      expect(byId.get("t3:antigravity")?.stateDir).toBe(path.join(stateRoot, "sources", "t3_antigravity"));
+      expect(byId.get("t3:work_1")?.stateDir).toBe(path.join(stateRoot, "sources", `t3_work_1_${hashes["work_1"].slice(0, 8)}`));
+      expect(byId.get("t3:work.1")?.stateDir).toBe(path.join(stateRoot, "sources", `t3_work_1_${hashes["work.1"].slice(0, 8)}`));
+      expect(byId.get("t3:dot.only")?.stateDir).toBe(path.join(stateRoot, "sources", `t3_dot_only_${hashes["dot.only"].slice(0, 8)}`));
+      expect(byId.get("t3:dot.only")?.legacyStateDir).toBe(legacyDotDir);
+      expect(byId.get("t3:工作账号一")?.legacyStateDir).toBeUndefined();
+      expect(byId.get("t3:工作账号一")?.stateDir).toBe(path.join(stateRoot, "sources", `t3_${hashes["工作账号一"].slice(0, 8)}`));
+      expect(byId.get("t3:工作账号二")?.stateDir).toBe(path.join(stateRoot, "sources", `t3_${hashes["工作账号二"].slice(0, 8)}`));
+      expect(new Set(discovered.map((s) => s.stateDir)).size).toBe(6);
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      const svc = createMultiSourceTelemetryService("", undefined, { homeDir, t3UserdataDir: t3Root, stateRootDir: stateRoot });
+      expect(svc.getResets?.("t3:dot.only").some((r) => r.note === "dot")).toBe(true);
+      expect(svc.getCalibrations?.("t3:dot.only")["pool:gemini:2026-11-26T00:00:00.000Z"]?.remainingPct).toBe(80);
+      expect(fs.existsSync(path.join(legacyDotDir, "resets.json"))).toBe(true);
+      expect(fs.existsSync(path.join(byId.get("t3:工作账号一")!.stateDir!, "resets.json"))).toBe(false);
+      expect(fs.existsSync(path.join(legacyT3Dir, "resets.json"))).toBe(true);
+    } finally { warnSpy.mockRestore(); }
+
+    // 单 T3 升级继承 homeDir/.hamiji-sta 与 stateRootDir 的旧 resets/calibrations（即便 stateRootDir 独立），且绝不覆盖显式 AGY_*_FILE
+    const singleHome = mkTempDir("agy-single-t3-");
+    const singleT3 = path.join(singleHome, ".t3", "userdata");
+    const homeLegacyState = path.join(singleHome, ".hamiji-sta");
+    const customState = mkTempDir("agy-single-custom-state-");
+    const soloDir = path.join(singleT3, "providers", "antigravity", crypto.createHash("sha256").update("solo_t3").digest("hex"), "antigravity-acp");
+    const nowMs = Date.parse("2026-11-28T06:00:00.000Z");
+    fs.mkdirSync(path.join(soloDir, "log"), { recursive: true });
+    fs.mkdirSync(homeLegacyState, { recursive: true });
+    fs.writeFileSync(path.join(singleT3, "settings.json"), JSON.stringify({ providerInstances: { solo_t3: { driver: "antigravity", displayName: "Solo" } } }));
+    fs.writeFileSync(path.join(soloDir, "log", "acp.log"), "applyAuthResult: email=solo@example.com, authMethod=consumer\n");
+    seedAntigravityDataDir(soloDir, { conversationId: "conv-solo-1", title: "Solo", workspace: "ws-solo", modelId: "gemini-4-neon-high", modelName: "Gemini 4 Neon (High)", input: 10_000, cache: 0, output: 1_000, timestampMs: nowMs - 600_000 });
+    fs.writeFileSync(path.join(homeLegacyState, "resets.json"), JSON.stringify([{ id: "root-r1", timestamp: "2026-11-26T00:00:00.000Z", pool: "gemini", note: "from-root" }]));
+    fs.writeFileSync(path.join(homeLegacyState, "calibrations.json"), JSON.stringify({ "pool:gemini:2026-11-26T00:00:00.000Z": { remainingPct: 66, calibratedCostUsd: 2, calibratedTokens: 2000, calibratedAt: "2026-11-27T00:00:00.000Z" } }));
+    const soloSvc = createMultiSourceTelemetryService("", undefined, { homeDir: singleHome, t3UserdataDir: singleT3, stateRootDir: customState });
+    expect(soloSvc.getResets?.().some((r) => r.note === "from-root")).toBe(true);
+    expect(soloSvc.getCalibrations?.()["pool:gemini:2026-11-26T00:00:00.000Z"]?.remainingPct).toBe(66);
+    expect(fs.existsSync(path.join(customState, "sources", "t3_solo_t3", "resets.json"))).toBe(true);
+    expect(fs.existsSync(path.join(homeLegacyState, "resets.json"))).toBe(true);
+
+    const envResets = path.join(singleHome, "env-resets.json"), envCals = path.join(singleHome, "env-cals.json"), envLive = path.join(singleHome, "env-live.json");
+    fs.writeFileSync(envResets, JSON.stringify([{ id: "env-r1", timestamp: "2026-11-27T00:00:00.000Z", pool: "gemini", note: "env-only" }]));
+    fs.writeFileSync(envCals, JSON.stringify({ "pool:gemini:2026-11-27T00:00:00.000Z": { remainingPct: 55, calibratedCostUsd: 1, calibratedTokens: 1000, calibratedAt: "2026-11-27T12:00:00.000Z" } }));
+    fs.writeFileSync(envLive, JSON.stringify({ updatedAt: new Date(nowMs - 30_000).toISOString(), accountEmail: "solo@example.com", pools: { "pool:gemini": { remainingPct: 77.7, resetTime: "2026-12-05T06:00:00Z", updatedAt: new Date(nowMs - 30_000).toISOString() } } }));
+    const prevEnv = [process.env.AGY_RESETS_FILE, process.env.AGY_CALIBRATIONS_FILE, process.env.AGY_LIVE_QUOTA_FILE];
+    [process.env.AGY_RESETS_FILE, process.env.AGY_CALIBRATIONS_FILE, process.env.AGY_LIVE_QUOTA_FILE] = [envResets, envCals, envLive];
+    try {
+      const envSvc = createMultiSourceTelemetryService("", undefined, { homeDir: singleHome, t3UserdataDir: singleT3, stateRootDir: customState });
+      expect(envSvc.getResets?.().some((r) => r.note === "env-only")).toBe(true);
+      expect(envSvc.getResets?.().some((r) => r.note === "from-root")).toBe(false);
+      expect(envSvc.getCalibrations?.()["pool:gemini:2026-11-27T00:00:00.000Z"]?.remainingPct).toBe(55);
+      expect(envSvc.getSummary({ cycle: "7d", model: "pool:gemini", nowMs }).liveQuota?.["pool:gemini"]?.remainingPct).toBe(77.7);
+    } finally {
+      if (prevEnv[0] === undefined) delete process.env.AGY_RESETS_FILE; else process.env.AGY_RESETS_FILE = prevEnv[0];
+      if (prevEnv[1] === undefined) delete process.env.AGY_CALIBRATIONS_FILE; else process.env.AGY_CALIBRATIONS_FILE = prevEnv[1];
+      if (prevEnv[2] === undefined) delete process.env.AGY_LIVE_QUOTA_FILE; else process.env.AGY_LIVE_QUOTA_FILE = prevEnv[2];
+    }
+  });
+
+  it("aligns multi-account 5h/prev-5h per-pool windows with global KPI and routes same-email vs explicit targetSourceId peers", () => {
+    const homeDir = mkTempDir("agy-peer-5h-"), t3Root = path.join(homeDir, ".t3", "userdata"), stateRoot = path.join(homeDir, ".hamiji-sta");
+    const dirA = path.join(t3Root, "providers", "antigravity", crypto.createHash("sha256").update("acct_a").digest("hex"), "antigravity-acp");
+    const dirB = path.join(t3Root, "providers", "antigravity", crypto.createHash("sha256").update("acct_b").digest("hex"), "antigravity-acp");
+    fs.mkdirSync(path.join(dirA, "log"), { recursive: true });
+    fs.mkdirSync(path.join(dirB, "log"), { recursive: true });
+    fs.writeFileSync(path.join(t3Root, "settings.json"), JSON.stringify({ providerInstances: { acct_a: { driver: "antigravity", displayName: "Dup A" }, acct_b: { driver: "antigravity", displayName: "Dup B" } } }));
+    fs.writeFileSync(path.join(dirA, "log", "a.log"), "applyAuthResult: email=dup@example.com\n");
+    fs.writeFileSync(path.join(dirB, "log", "b.log"), "applyAuthResult: email=dup@example.com\n");
+
+    const t0 = Date.parse("2026-11-28T00:00:00.000Z"), h = 3_600_000;
+    // P2 #4 反例：A 在 00:00、B 在 04:00 与 05:30 调 Claude，06:00 观测；并叠加错位 Gemini 池（t0-24h 与 02:00）
+    seedAntigravityDataDir(dirA, { conversationId: "c-00", title: "C00", workspace: "ws", modelId: "claude-opus-5-5-medium", modelName: "Claude Opus 5.5 (Medium)", input: 1000, cache: 0, output: 100, timestampMs: t0 });
+    seedAntigravityDataDir(dirB, { conversationId: "c-04", title: "C04", workspace: "ws", modelId: "claude-opus-5-5-medium", modelName: "Claude Opus 5.5 (Medium)", input: 2000, cache: 0, output: 200, timestampMs: t0 + 4 * h });
+    seedAntigravityDataDir(dirB, { conversationId: "c-0530", title: "C0530", workspace: "ws", modelId: "claude-opus-5-5-medium", modelName: "Claude Opus 5.5 (Medium)", input: 3000, cache: 0, output: 300, timestampMs: t0 + 5.5 * h });
+    seedAntigravityDataDir(dirB, { conversationId: "g-02", title: "G02", workspace: "ws", modelId: "gemini-4-neon-high", modelName: "Gemini 4 Neon (High)", input: 400, cache: 0, output: 40, timestampMs: t0 + 2 * h });
+
+    const makePeerConv = (id: string, tsMs: number, inp: number) => ({
+      conversationId: id, title: id, firstPromptPreview: "", workspaceUri: "", workspaceName: "Office", workspacePath: "",
+      parentConversationId: "", nestingDepth: 0, agentName: "", archived: false, status: "done",
+      createdAt: new Date(tsMs).toISOString(), lastModifiedAt: new Date(tsMs).toISOString(),
+      models: ["Gemini 4 Neon (High)"], primaryModel: "Gemini 4 Neon (High)", callCount: 1, stepCount: 1,
+      inputTokens: inp, cacheReadTokens: 0, outputTokens: 0, thinkingTokens: 0, responseTokens: 0, totalTokens: inp,
+      cacheHitRate: 0, peakContextUsed: inp, latestContextUsed: inp, contextLimit: 0, totalLatencyMs: 0,
+      estimatedCostUsd: 0.01, cacheSavedUsd: 0, subagentCount: 0, toolUsageCounts: {},
+      steps: [{ callIndex: 0, stepIndex: 0, timestamp: new Date(tsMs).toISOString(), modelId: "gemini-4-neon-high", modelName: "Gemini 4 Neon (High)", inputTokens: inp, cacheReadTokens: 0, outputTokens: 0, thinkingTokens: 0, responseTokens: 0, totalTokens: inp, contextUsed: inp, contextLimit: 0, latencyMs: 0, ttftMs: 0, toolNames: [], estimatedCostUsd: 0.01, cacheSavedUsd: 0, dataSource: "db" as const }],
+    });
+    const dupKey = hashAccountEmail("dup@example.com")!, peersDir = path.join(stateRoot, "peers");
+    const discoveredDup = discoverLocalDataSources({ homeDir, t3UserdataDir: t3Root, stateRootDir: stateRoot });
+    const primarySrc = discoveredDup.find((s) => s.id === "t3:acct_a")!, secondarySrc = discoveredDup.find((s) => s.id === "t3:acct_b")!;
+    writePeerLedgersToDir(peersDir, {
+      "office-mac": {
+        schemaVersion: 1, peerId: "office-mac", label: "Office", revision: "r1", syncedAt: new Date(t0 + 6 * h).toISOString(),
+        accounts: [
+          { sourceId: secondarySrc.id, targetSourceId: secondarySrc.id, label: "Keyed", accountKey: dupKey, conversations: [makePeerConv("peer-keyed", t0 - 24 * h, 700)] },
+          { sourceId: "t3:remote", targetSourceId: secondarySrc.id, label: "Target2nd", conversations: [makePeerConv("peer-target-2nd", t0 - 24 * h, 500)] },
+        ],
+      },
+    });
+
+    const svc = createMultiSourceTelemetryService("", undefined, { homeDir, t3UserdataDir: t3Root, stateRootDir: stateRoot });
+    // 1. 06:00 视角：Claude 5h=[05:30,10:30) 仅 B(05:30)，Gemini 5h=[02:00,07:00) 含 B(02:00)
+    const cur5h = svc.getSummary({ source: "all", cycle: "5h", nowMs: t0 + 6 * h });
+    expect([cur5h.totals.callCount, cur5h.sources?.find((s) => s.id === "t3:acct_a")?.callCount, cur5h.sources?.find((s) => s.id === "t3:acct_b")?.callCount]).toEqual([2, 0, 2]);
+    const claude5h = svc.getSummary({ source: "all", cycle: "5h", model: "pool:claude", nowMs: t0 + 6 * h });
+    expect([claude5h.totals.callCount, claude5h.sources?.find((s) => s.id === "t3:acct_a")?.callCount, claude5h.sources?.find((s) => s.id === "t3:acct_b")?.callCount]).toEqual([1, 0, 1]);
+    // 1.1. 06:00 视角 prev-5h：Claude=[00:00,05:00) 含 A(00:00)+B(04:00)；Gemini=[t0-24h,t0-19h) 含两笔副机调用（primary 与 secondary 各 1 笔）
+    const claudePrev = svc.getSummary({ source: "all", cycle: "prev-5h", model: "pool:claude", nowMs: t0 + 6 * h });
+    expect([claudePrev.totals.callCount, claudePrev.sources?.find((s) => s.id === "t3:acct_a")?.callCount, claudePrev.sources?.find((s) => s.id === "t3:acct_b")?.callCount]).toEqual([2, 1, 1]);
+    const allPrev = svc.getSummary({ source: "all", cycle: "prev-5h", nowMs: t0 + 6 * h });
+    expect([allPrev.totals.callCount, allPrev.sources?.find((s) => s.id === "t3:acct_a")?.callCount, allPrev.sources?.find((s) => s.id === "t3:acct_b")?.callCount]).toEqual([4, 2, 2]);
+
+    // 2. P2 #5：同邮箱按规范序（native 优先，其余按 id.localeCompare）认领 accountKey 账本，与发现/传参顺序无关，2nd 仍收显式 targetSourceId 账本且零双算
+    const allView = svc.getSummary({ source: "all", cycle: "all", nowMs: t0 + 6 * h });
+    const cardPrimary = allView.sources?.find((s) => s.id === primarySrc.id)!, cardSecondary = allView.sources?.find((s) => s.id === secondarySrc.id)!;
+    const baseTokens = (id: string) => (id === "t3:acct_a" ? 1100 : 2200 + 3300 + 440);
+    expect([cardPrimary.totalTokens, cardSecondary.totalTokens, cardPrimary.totalTokens + cardSecondary.totalTokens]).toEqual([
+      baseTokens(primarySrc.id) + 700, baseTokens(secondarySrc.id) + 500, allView.totals.totalTokens,
+    ]);
+    const revSvc = createMultiSourceTelemetryService("", undefined, { sources: [secondarySrc, primarySrc], stateRootDir: stateRoot });
+    const revView = revSvc.getSummary({ source: "all", cycle: "all", nowMs: t0 + 6 * h });
+    expect([revView.sources?.find((s) => s.id === primarySrc.id)?.totalTokens, revView.sources?.find((s) => s.id === secondarySrc.id)?.totalTokens]).toEqual([
+      baseTokens(primarySrc.id) + 700, baseTokens(secondarySrc.id) + 500,
+    ]);
+    const natSvc = createMultiSourceTelemetryService("", undefined, { sources: [{ ...primarySrc, id: "a_first" }, { ...secondarySrc, id: "native" }], stateRootDir: stateRoot });
+    const natView = natSvc.getSummary({ source: "all", cycle: "all", nowMs: t0 + 6 * h });
+    expect([natView.sources?.find((s) => s.id === "native")?.totalTokens, natView.sources?.find((s) => s.id === "a_first")?.totalTokens]).toEqual([
+      baseTokens(secondarySrc.id) + 700, baseTokens(primarySrc.id),
+    ]);
+    expect(createPeerLedgerScanner(peersDir, { accountKey: hashAccountEmail("other@example.com"), sourceId: secondarySrc.id }).scan(true).conversations.map((c) => c.conversationId)).toEqual(["peer-target-2nd"]);
+    expect(createPeerLedgerScanner(peersDir, { accountKey: "", sourceId: secondarySrc.id }).scan(true).conversations.map((c) => c.conversationId)).toEqual(["peer-target-2nd"]);
   });
 });

@@ -5,6 +5,7 @@
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
@@ -20,8 +21,10 @@ import {
   extractQuotaSyncSignal,
   isDirectEntryModule,
   MAX_CONSECUTIVE_QUOTA_SYNC_FAILURES,
+  resolveAgyQuotaSyncTargets,
   resolveQuotaSyncIntervalMs,
   shouldRunQuotaSync,
+  syncOwnedT3StatuslineCommand,
 } from "../server/index";
 import { createCalibrationStore } from "../server/resetStore";
 import type { ConversationDetail, ConversationUsageSummary, DashboardSummaryPayload, DataSourceHealth, TelemetryFilterOptions, TelemetryProvider } from "../src/types/telemetry";
@@ -729,27 +732,64 @@ describe("HTTP Telemetry Server (server/app.ts)", () => {
       });
       // 超过最大连续失败次数：提交游标，避免未登录时夜间无限循环
       const settledAfterFailures = advanceQuotaSyncState(state, { succeededCount: 0, usageSig: "single:9:199000", nowMs: tAfterReset });
-      expect(settledAfterFailures).toEqual({
-        hasSyncedOnce: true,
-        lastSyncedAtMs: tAfterReset,
-        lastUsageSig: "single:9:199000",
-        consecutiveFailures: 0,
-      });
-
-      // 4. isDirectEntryModule 在符号链接路径与真实路径下均准确判定
-      const realEntry = path.join(tmpDir, "real-entry.ts");
-      const otherEntry = path.join(tmpDir, "other-entry.ts");
-      const symlinkEntry = path.join(tmpDir, "link-entry.ts");
-      fs.writeFileSync(realEntry, "// entry", "utf8");
-      fs.writeFileSync(otherEntry, "// other", "utf8");
-      fs.symlinkSync(realEntry, symlinkEntry);
+      expect(settledAfterFailures).toEqual({ hasSyncedOnce: true, lastSyncedAtMs: tAfterReset, lastUsageSig: "single:9:199000", consecutiveFailures: 0 });
+      const realEntry = path.join(tmpDir, "real-entry.ts"), otherEntry = path.join(tmpDir, "other-entry.ts"), symlinkEntry = path.join(tmpDir, "link-entry.ts");
+      fs.writeFileSync(realEntry, "// entry", "utf8"); fs.writeFileSync(otherEntry, "// other", "utf8"); fs.symlinkSync(realEntry, symlinkEntry);
       const realUrl = pathToFileURL(fs.realpathSync(realEntry)).href;
       expect(isDirectEntryModule(realEntry, realUrl)).toBe(true);
       expect(isDirectEntryModule(symlinkEntry, realUrl)).toBe(true);
       expect(isDirectEntryModule(otherEntry, realUrl)).toBe(false);
       expect(isDirectEntryModule(undefined, realUrl)).toBe(false);
-    } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
+    } finally { fs.rmSync(tmpDir, { recursive: true, force: true }); }
+  });
+
+  it("upgrades stale owned T3 statusLine --output paths during target resolution while preserving custom wrappers", () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "mitok-t3-hook-"));
+    try {
+      const t3Root = path.join(tmpHome, ".t3", "userdata"), realStateRoot = path.join(tmpHome, ".hamiji-sta-real"), stateRoot = path.join(tmpHome, ".hamiji-sta-link");
+      fs.mkdirSync(realStateRoot, { recursive: true }); fs.symlinkSync(realStateRoot, stateRoot, "dir");
+      const hUnder = crypto.createHash("sha256").update("work_1").digest("hex"), hDot = crypto.createHash("sha256").update("work.1").digest("hex");
+      const pUnder = path.join(t3Root, "providers", "antigravity", hUnder), pDot = path.join(t3Root, "providers", "antigravity", hDot);
+      for (const d of [pUnder, pDot]) { fs.mkdirSync(path.join(d, "antigravity-acp"), { recursive: true }); fs.mkdirSync(path.join(d, "antigravity-cli"), { recursive: true }); }
+      fs.writeFileSync(path.join(t3Root, "settings.json"), JSON.stringify({ providerInstances: { work_1: { driver: "antigravity", displayName: "W_" }, "work.1": { driver: "antigravity", displayName: "W." } } }));
+      const dotSettings = path.join(pDot, "antigravity-cli", "settings.json"), customSettings = path.join(pUnder, "antigravity-cli", "settings.json");
+      const legacyOut = path.join(stateRoot, "sources", "t3_work_1", "live-quota.json"), bridge = path.join(tmpHome, "repo", "scripts", "statusline-bridge.mjs");
+      const foreignCmd = `"/usr/local/bin/node" "${path.join(tmpHome, "my-team", "statusline-bridge.mjs")}" --output "${path.join(tmpHome, "custom-out.json")}"`;
+      const exportsOutCmd = `"/usr/local/bin/node" "${bridge}" --output "${path.join(stateRoot, "exports", "live-quota.json")}"`;
+      fs.writeFileSync(dotSettings, JSON.stringify({ theme: "dark", statusLine: { type: "command", command: `"/usr/local/bin/node" "${bridge}" --output "${legacyOut}"`, enabled: true, stack_with_default: true } }), { mode: 0o600 });
+      fs.chmodSync(dotSettings, 0o600);
+      fs.writeFileSync(customSettings, JSON.stringify({ statusLine: { type: "command", command: foreignCmd, enabled: true, stack_with_default: true } }), { mode: 0o600 });
+      const expectedDotOut = path.join(stateRoot, "sources", `t3_work_1_${hDot.slice(0, 8)}`, "live-quota.json");
+      const targets = resolveAgyQuotaSyncTargets({ homeDir: tmpHome, customDataDir: "", t3UserdataDir: t3Root, stateRootDir: stateRoot, bridgeScriptPath: bridge });
+      expect(targets.map((t) => t.liveQuotaPath)).toContain(expectedDotOut);
+      const upgraded = JSON.parse(fs.readFileSync(dotSettings, "utf8")) as { theme?: string; statusLine?: { command?: string } };
+      expect(upgraded.theme).toBe("dark");
+      expect(upgraded.statusLine?.command).toBe(`"${process.execPath}" "${bridge}" --output "${path.resolve(expectedDotOut)}"`);
+      expect(fs.statSync(dotSettings).mode & 0o777).toBe(0o600);
+      expect(syncOwnedT3StatuslineCommand(dotSettings, expectedDotOut, bridge, [legacyOut])).toBe(false);
+      // 外部同名脚本与状态根内非旧规范路径（如 exports/live-quota.json）均严禁改写
+      expect((JSON.parse(fs.readFileSync(customSettings, "utf8")) as { statusLine?: { command?: string } }).statusLine?.command).toBe(foreignCmd);
+      fs.writeFileSync(customSettings, JSON.stringify({ statusLine: { type: "command", command: exportsOutCmd, enabled: true, stack_with_default: true } }));
+      expect(syncOwnedT3StatuslineCommand(customSettings, expectedDotOut, bridge, [legacyOut])).toBe(false);
+      // 单 T3 仅用 AGY_LIVE_QUOTA_FILE 且命令无 --output 时，目标解析与迁移均保持同一路径不覆写命令
+      const prevEnv = process.env.AGY_LIVE_QUOTA_FILE, singleHome = fs.mkdtempSync(path.join(os.tmpdir(), "mitok-t3-env-"));
+      try {
+        const sT3 = path.join(singleHome, ".t3", "userdata"), sHash = crypto.createHash("sha256").update("work.1").digest("hex"), sDir = path.join(sT3, "providers", "antigravity", sHash);
+        fs.mkdirSync(path.join(sDir, "antigravity-acp"), { recursive: true }); fs.mkdirSync(path.join(sDir, "antigravity-cli"), { recursive: true });
+        fs.writeFileSync(path.join(sT3, "settings.json"), JSON.stringify({ providerInstances: { "work.1": { driver: "antigravity", displayName: "Only" } } }));
+        const sSet = path.join(sDir, "antigravity-cli", "settings.json"), envQuota = path.join(singleHome, "custom-env-quota.json"), bareCmd = `"${process.execPath}" "${bridge}"`;
+        const sStateRoot = path.join(singleHome, ".hamiji-sta"), installedOut = path.join(sStateRoot, "sources", `t3_work_1_${sHash.slice(0, 8)}`, "live-quota.json");
+        fs.writeFileSync(sSet, JSON.stringify({ statusLine: { type: "command", command: bareCmd, enabled: true, stack_with_default: true } }));
+        process.env.AGY_LIVE_QUOTA_FILE = envQuota;
+        const sTargets = resolveAgyQuotaSyncTargets({ homeDir: singleHome, customDataDir: "", t3UserdataDir: sT3, stateRootDir: sStateRoot, bridgeScriptPath: bridge });
+        expect(sTargets).toHaveLength(1);
+        expect(sTargets[0].liveQuotaPath).toBe(path.resolve(envQuota));
+        expect((JSON.parse(fs.readFileSync(sSet, "utf8")) as { statusLine?: { command?: string } }).statusLine?.command).toBe(bareCmd);
+        // 正式安装器写入现行托管 --output 后再启用 AGY_LIVE_QUOTA_FILE，后台刷新自动切向该自定义文件
+        fs.writeFileSync(sSet, JSON.stringify({ statusLine: { type: "command", command: `"${process.execPath}" "${bridge}" --output "${installedOut}"`, enabled: true, stack_with_default: true } }));
+        resolveAgyQuotaSyncTargets({ homeDir: singleHome, customDataDir: "", t3UserdataDir: sT3, stateRootDir: sStateRoot, bridgeScriptPath: bridge });
+        expect((JSON.parse(fs.readFileSync(sSet, "utf8")) as { statusLine?: { command?: string } }).statusLine?.command).toBe(`"${process.execPath}" "${bridge}" --output "${path.resolve(envQuota)}"`);
+      } finally { if (prevEnv === undefined) delete process.env.AGY_LIVE_QUOTA_FILE; else process.env.AGY_LIVE_QUOTA_FILE = prevEnv; fs.rmSync(singleHome, { recursive: true, force: true }); }
+    } finally { fs.rmSync(tmpHome, { recursive: true, force: true }); }
   });
 });

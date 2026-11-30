@@ -1,6 +1,6 @@
 /**
- * Input: vitest 断言工具、node:fs/os/path/sqlite/child_process，以及 scanner、aggregator、resetStore、update 与 statusline-bridge 模块。
- * Output: 覆盖独立 CR 发现的全部 P1/P2 边界回归测试（源目录零写入+活跃 WAL、双源步号冲突与真零值、读取失败可重试、跨池 7d 一致性、损坏文件防覆盖、自更新脏树与断点续建、桥接安全与并发合并、子代理节点与未过滤 TTL）。
+ * Input: vitest 断言工具、node:fs/os/path/sqlite/child_process，以及 scanner、aggregator、resetStore、useWeeklyCalibration 与 statusline-bridge 模块。
+ * Output: 覆盖独立 CR 发现的全部 P1/P2/P3 边界回归测试（源目录零写入+活跃 WAL、双源步号冲突与真零值、读取失败可重试、跨池 7d 一致性、损坏文件防覆盖、桥接安全与并发合并、子代理节点与未过滤 TTL、周校准跨卸载失败写回重放、慢 GET 防回滚与非法草稿防误取消）。
  * Pos: 关键正确性与安全合同回归测试套件（tests/regressions.test.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -14,6 +14,25 @@ import { createTelemetryService } from "../server/aggregator";
 import { concatBytes, encodeBytesField, encodeStringField, encodeVarintField } from "../server/protobuf";
 import { createCalibrationStore, createResetStore } from "../server/resetStore";
 import { createTelemetryScanner, openSqliteSafe } from "../server/scanner";
+import { formatCompactGap } from "../src/lib/cacheTtl";
+import { formatDurationMs } from "../src/lib/format";
+import { formatCompactModelName, matchesModelQuery, resolveModelPool } from "../src/lib/models";
+import { resolveModelStyle } from "../src/lib/modelStyle";
+import {
+  applyRemainingPctInputGate,
+  bumpCalibrationKeyMutation,
+  clearDurableCalibrationQueueForTest,
+  collectProtectedCalibrationKeys,
+  createInitialTouchedKeys,
+  executeDurableCalibrationWrite,
+  getCalibrationKeyVersion,
+  getDurableFailedOps,
+  mergeServerCalibrations,
+  reconcileDurableCalibrationMutation,
+  replayDurableFailedCalibrations,
+  snapshotScopeKeyVersions,
+  type DurableCalibrationWrite,
+} from "../src/lib/useWeeklyCalibration";
 
 const tempDirs: string[] = [];
 
@@ -52,6 +71,7 @@ function buildBlob(opts: {
 }
 
 afterEach(() => {
+  clearDurableCalibrationQueueForTest();
   while (tempDirs.length > 0) {
     const d = tempDirs.pop()!;
     if (fs.existsSync(d)) fs.rmSync(d, { recursive: true, force: true });
@@ -485,5 +505,161 @@ describe("Independent CR P1 & P2 Regressions", () => {
     expect(bridge.matchT3AntigravityProfile(dupLabels, "Antigravity").match).toBeNull();
     expect(bridge.matchT3AntigravityProfile(dupLabels, "t3:antigravity").match?.id).toBe("t3:antigravity");
     expect(bridge.matchT3AntigravityProfile(profiles, "missing")).toEqual({ match: null, ambiguous: [] });
+  });
+
+  it("UI formatting & model alignment: promotes rounded duration/gap boundaries and aligns Claude/Gemini tokens", () => {
+    // 耗时与间隔边界四舍五入进位（绝不出现 1m 60s / 60s / 60m）
+    expect(formatDurationMs(119_600)).toBe("2m 0s");
+    expect(formatDurationMs(59_960)).toBe("1m 0s");
+    expect(formatCompactGap(59_600)).toBe("1m");
+    expect(formatCompactGap(3_599_000)).toBe("1h");
+
+    // 模型池与短名对齐（Fable -> pool:claude，连字符 ID -> Neon High，Flash/Lithium -> Gemini）
+    expect(resolveModelPool("Claude Fable 5")).toBe("claude");
+    expect(matchesModelQuery("Fable 5", "fable-5", "pool:claude")).toBe(true);
+    expect(resolveModelPool("gemini-4-lithium")).toBe("gemini");
+    expect(formatCompactModelName("gemini-4-neon-high")).toBe("Neon High");
+    expect(resolveModelStyle("Flash", 0).shortLabel).toBe("Flash");
+  });
+
+  it("P2-12a/b & P3-1: survives unmount/remount for failed writes, blocks stale slow GET after confirmation, and keeps pending timer on invalid draft", async () => {
+    const scopeA = "agy_weekly_quota_calibrations_v1:acctA";
+    const scopeB = "agy_weekly_quota_calibrations_v1:acctB";
+    const key1 = "pool:gemini:2026-11-24T00:00:00.000Z";
+    const key2 = "pool:claude:2026-11-24T00:00:00.000Z";
+    const serverOld1 = { remainingPct: 75, calibratedCostUsd: 10, calibratedTokens: 100, calibratedAt: "2026-11-25T08:00:00.000Z" };
+    const serverOld2 = { remainingPct: 60, calibratedCostUsd: 8, calibratedTokens: 80, calibratedAt: "2026-11-25T08:00:00.000Z" };
+    const localEdit1 = { remainingPct: 42, calibratedCostUsd: 12, calibratedTokens: 120, calibratedAt: "2026-11-25T09:00:00.000Z" };
+    const serverNewer1 = { remainingPct: 30, calibratedCostUsd: 15, calibratedTokens: 150, calibratedAt: "2026-11-25T10:00:00.000Z" };
+
+    // P2-12a: Account A 编辑 key1 遇 503 失败；随后卸载切去 Account B，卸载前刷出的 key2 DELETE 也在卸载后网络失败
+    const touchedA1 = createInitialTouchedKeys(scopeA);
+    touchedA1.add(key1);
+    const seq1 = bumpCalibrationKeyMutation(scopeA, key1);
+    const op1: DurableCalibrationWrite = { seq: seq1, kind: "upsert", entry: localEdit1, srcQ: "source=acctA", calStoreKey: scopeA };
+    const fetch503 = (async () => ({ ok: false, status: 503, json: async () => ({ error: "unavailable" }) })) as unknown as typeof fetch;
+    expect(await executeDurableCalibrationWrite(key1, op1, fetch503, touchedA1)).toEqual({ status: "failed" });
+    expect(touchedA1.has(key1)).toBe(true);
+    expect(getDurableFailedOps(scopeA).has(key1)).toBe(true);
+
+    // 卸载 Account A 时刷出 key2 删除且网络中断（无挂载组件 touched Set）
+    const seq2 = bumpCalibrationKeyMutation(scopeA, key2);
+    const op2: DurableCalibrationWrite = {
+      seq: seq2,
+      kind: "delete",
+      deletedAtIso: "2026-11-25T09:05:00.000Z",
+      srcQ: "source=acctA",
+      calStoreKey: scopeA,
+    };
+    const fetchNetErr = (async () => {
+      throw new Error("network down");
+    }) as unknown as typeof fetch;
+    expect(await executeDurableCalibrationWrite(key2, op2, fetchNetErr)).toEqual({ status: "failed" });
+
+    // 切到 Account B 时作用域隔离，且绝不清空 Account A 的持久化失败队列
+    expect(getDurableFailedOps(scopeB).size).toBe(0);
+    expect(createInitialTouchedKeys(scopeB).size).toBe(0);
+    expect(getDurableFailedOps(scopeA).size).toBe(2);
+
+    // 切回 Account A（重新挂载）：新实例从持久化队列恢复受保护键，首次 GET 不得覆盖未确认编辑或复活已删除键
+    const touchedA2 = createInitialTouchedKeys(scopeA);
+    expect(touchedA2.has(key1)).toBe(true);
+    expect(touchedA2.has(key2)).toBe(true);
+    const startVerOnRemount = snapshotScopeKeyVersions(scopeA);
+    const protectedOnRemount = collectProtectedCalibrationKeys(scopeA, touchedA2, startVerOnRemount);
+    expect(
+      mergeServerCalibrations({ [key1]: serverOld1, [key2]: serverOld2 }, { [key1]: localEdit1 }, protectedOnRemount)
+    ).toEqual({ [key1]: localEdit1 });
+
+    // 重放若仍 503：队列与保护键保持不清除
+    await replayDurableFailedCalibrations(scopeA, fetch503, touchedA2);
+    expect(getDurableFailedOps(scopeA).size).toBe(2);
+    expect(touchedA2.has(key1)).toBe(true);
+
+    // 服务端恢复后按 seq 顺序重放：先 POST key1，再 DELETE key2；确认后清空失败队列与 touched
+    const replayed: string[] = [];
+    const fetchRecover = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method || "GET";
+      replayed.push(`${method}:${url}`);
+      if (method === "POST") {
+        return { ok: true, status: 200, json: async () => ({ calibrations: { [key1]: localEdit1 } }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ calibrations: {} }) };
+    }) as unknown as typeof fetch;
+    await replayDurableFailedCalibrations(scopeA, fetchRecover, touchedA2);
+    expect(replayed).toHaveLength(2);
+    expect(replayed[0]).toMatch(/^POST:\/api\/calibrations\?source=acctA$/);
+    expect(replayed[1]).toMatch(/^DELETE:\/api\/calibrations\?source=acctA&key=pool%3Aclaude/);
+    expect(getDurableFailedOps(scopeA).size).toBe(0);
+    expect(touchedA2.size).toBe(0);
+
+    // P2-12b (POST 慢 GET 竞态): t=0 编辑(ver=1) -> t=1 GET 启动(startVer=1) -> t=2 POST 确认(ver=2, 清空 touched) -> t=3 旧 GET 返回不得回滚
+    clearDurableCalibrationQueueForTest();
+    const raceScope = "agy_weekly_quota_calibrations_v1:race";
+    const raceTouched = new Set<string>([key1]);
+    const postSeq = bumpCalibrationKeyMutation(raceScope, key1);
+    expect(getCalibrationKeyVersion(raceScope, key1)).toBe(1);
+    const slowGetStartVer = snapshotScopeKeyVersions(raceScope);
+    expect(slowGetStartVer.get(key1)).toBe(1);
+
+    const confirmedPost = reconcileDurableCalibrationMutation(
+      raceScope,
+      key1,
+      postSeq,
+      { calibrations: { [key1]: localEdit1 } },
+      { seq: postSeq, kind: "upsert", entry: localEdit1, srcQ: "", calStoreKey: raceScope },
+      raceTouched
+    );
+    expect(confirmedPost).toEqual({ status: "confirmed", authoritative: localEdit1 });
+    expect(raceTouched.has(key1)).toBe(false);
+    expect(getDurableFailedOps(raceScope).has(key1)).toBe(false);
+    expect(getCalibrationKeyVersion(raceScope, key1)).toBe(2);
+
+    const protectedForSlowGet = collectProtectedCalibrationKeys(raceScope, raceTouched, slowGetStartVer);
+    expect(protectedForSlowGet.has(key1)).toBe(true);
+    expect(mergeServerCalibrations({ [key1]: serverOld1 }, { [key1]: localEdit1 }, protectedForSlowGet)[key1]).toEqual(localEdit1);
+
+    // t=4 确认后发起的新 GET（startVer=2）可正常接收服务端新值
+    const freshGetStartVer = snapshotScopeKeyVersions(raceScope);
+    const protectedForFreshGet = collectProtectedCalibrationKeys(raceScope, raceTouched, freshGetStartVer);
+    expect(protectedForFreshGet.has(key1)).toBe(false);
+    expect(mergeServerCalibrations({ [key1]: serverNewer1 }, { [key1]: localEdit1 }, protectedForFreshGet)[key1]).toEqual(serverNewer1);
+
+    // P2-12b (DELETE 慢 GET 竞态): 确认删除后，删除前启动的慢 GET 不得复活旧校准
+    raceTouched.add(key1);
+    const delSeq = bumpCalibrationKeyMutation(raceScope, key1);
+    const slowDelGetStartVer = snapshotScopeKeyVersions(raceScope);
+    expect(
+      reconcileDurableCalibrationMutation(
+        raceScope,
+        key1,
+        delSeq,
+        { calibrations: {} },
+        { seq: delSeq, kind: "delete", deletedAtIso: "2026-11-25T11:00:00.000Z", srcQ: "", calStoreKey: raceScope },
+        raceTouched
+      )
+    ).toEqual({ status: "confirmed", authoritative: undefined });
+    expect(raceTouched.has(key1)).toBe(false);
+    const protectedForSlowDelGet = collectProtectedCalibrationKeys(raceScope, raceTouched, slowDelGetStartVer);
+    expect(mergeServerCalibrations({ [key1]: serverOld1 }, {}, protectedForSlowDelGet)).toEqual({});
+
+    // P3-1: 输入 "1" -> "10" -> "100" 时，非法草稿 "100" 绝不取消 "10" 的待发防抖写回；直接粘贴 "100" 也不污染 touched
+    const touched = new Set<string>();
+    const cancelledKeys: string[] = [];
+    const cancel = (k: string) => cancelledKeys.push(k);
+
+    expect(applyRemainingPctInputGate("100", key1, touched, cancel)).toEqual({ kind: "invalid" });
+    expect(touched.size).toBe(0);
+    expect(cancelledKeys).toEqual([]);
+
+    expect(applyRemainingPctInputGate("1", key1, touched, cancel)).toEqual({ kind: "valid", value: 1 });
+    expect(applyRemainingPctInputGate("10", key1, touched, cancel)).toEqual({ kind: "valid", value: 10 });
+    expect(cancelledKeys).toEqual([key1, key1]);
+
+    expect(applyRemainingPctInputGate("100", key1, touched, cancel)).toEqual({ kind: "invalid" });
+    expect(cancelledKeys).toEqual([key1, key1]);
+    expect(applyRemainingPctInputGate("", key1, touched, cancel)).toEqual({ kind: "clear" });
+    expect(cancelledKeys).toEqual([key1, key1, key1]);
   });
 });

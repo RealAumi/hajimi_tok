@@ -4,33 +4,29 @@
  * Pos: GCP Cloud Run 与自有 VPS 远程看板的跨机云端实时合并引擎（deploy/remote-board/peerMerge.mjs）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
-export {
-  sanitizePeerId,
-  createPeerLedgerStore,
-  handlePeerLedgerRoute,
-  findPeerConversationDetail,
-} from "./peerStore.mjs";
+import { findUniquePreSubset, computePeerAnchoredWindow, computePeerPerPool5h, resolveLiveQuotaResetMs } from "./peerStore.mjs";
+export { sanitizePeerId, createPeerLedgerStore, handlePeerLedgerRoute, findPeerConversationDetail } from "./peerStore.mjs";
 
 const BJ_OFFSET_MS = 8 * 3600_000;
+const FIVE_HOURS_MS = 5 * 3600_000;
+const SEVEN_DAYS_MS = 7 * 86_400_000;
+const CLAUDE_TOKENS = ["claude", "anthropic", "opus", "sonnet", "haiku", "fable"];
+const GEMINI_TOKENS = ["gemini", "argon", "carbon", "neon", "hydrogen", "lithium", "pro", "flash"];
 
-function isClaudeModel(name, id = "") {
-  return /claude|opus|sonnet|haiku/i.test(`${name || ""} ${id || ""}`);
-}
+const isClaudeModel = (name, id = "") => CLAUDE_TOKENS.some((t) => `${name || ""} ${id || ""}`.toLowerCase().includes(t));
+const isGeminiModel = (name, id = "") => !isClaudeModel(name, id) && GEMINI_TOKENS.some((t) => `${name || ""} ${id || ""}`.toLowerCase().includes(t));
 
 function matchesModelFilter(step, modelQuery) {
-  if (!modelQuery) return true;
-  if (modelQuery === "pool:claude") return isClaudeModel(step.modelName, step.modelId);
-  if (modelQuery === "pool:gemini") return !isClaudeModel(step.modelName, step.modelId);
-  const q = modelQuery.toLowerCase();
+  const q = (modelQuery || "").trim().toLowerCase();
+  if (!q) return true;
+  if (q === "pool:claude") return isClaudeModel(step.modelName, step.modelId);
+  if (q === "pool:gemini") return isGeminiModel(step.modelName, step.modelId);
   return `${step.modelName || ""} ${step.modelId || ""}`.toLowerCase().includes(q);
 }
 
 function toBjDayKey(ms) {
   const d = new Date(ms + BJ_OFFSET_MS);
-  const y = d.getUTCFullYear();
-  const m = String(d.getUTCMonth() + 1).padStart(2, "0");
-  const day = String(d.getUTCDate()).padStart(2, "0");
-  return `${y}-${m}-${day}`;
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}`;
 }
 
 function formatBjClock(iso) {
@@ -40,28 +36,37 @@ function formatBjClock(iso) {
   return `${p(bj.getUTCHours())}:${p(bj.getUTCMinutes())}:${p(bj.getUTCSeconds())}`;
 }
 
+const compareCanonicalSource = (a, b) => (a.id === b.id ? 0 : a.id === "native" ? -1 : b.id === "native" ? 1 : a.id.localeCompare(b.id));
+
 function buildAccountKeyIndex(sources = []) {
   const keyToSource = new Map();
   const sourceById = new Map();
   for (const s of sources || []) {
     if (!s || !s.id) continue;
     sourceById.set(s.id, s);
-    if (typeof s.accountKey === "string" && s.accountKey.trim()) {
-      keyToSource.set(s.accountKey.trim(), s);
+    const ak = typeof s.accountKey === "string" ? s.accountKey.trim() : "";
+    if (!ak) continue;
+    const prev = keyToSource.get(ak);
+    if (!prev || compareCanonicalSource(s, prev) < 0) {
+      keyToSource.set(ak, s);
     }
   }
   return { keyToSource, sourceById };
 }
 
 function resolveTargetSource(acc, peer, { keyToSource, sourceById }) {
-  if (acc.accountKey && keyToSource.has(acc.accountKey)) return keyToSource.get(acc.accountKey);
-  if (acc.targetSourceId && sourceById.has(acc.targetSourceId)) return sourceById.get(acc.targetSourceId);
-  if (!acc.accountKey && acc.sourceId && sourceById.has(acc.sourceId)) return sourceById.get(acc.sourceId);
+  const ak = typeof acc.accountKey === "string" ? acc.accountKey.trim() : "";
+  if (ak) {
+    if (keyToSource.has(ak)) return keyToSource.get(ak);
+  } else {
+    if (acc.targetSourceId && sourceById.has(acc.targetSourceId)) return sourceById.get(acc.targetSourceId);
+    if (acc.sourceId && sourceById.has(acc.sourceId)) return sourceById.get(acc.sourceId);
+  }
   return {
     id: `peer:${peer.peerId}:${acc.sourceId || "default"}`,
     label: acc.label ? `${acc.label} (${peer.label || peer.peerId})` : peer.label || peer.peerId,
     kind: "custom",
-    accountKey: acc.accountKey || undefined,
+    accountKey: ak || undefined,
     isSyntheticPeer: true,
   };
 }
@@ -73,11 +78,12 @@ function projectPeerConv(conv, startMs, endMs, modelQuery) {
     const ts = Date.parse(s.timestamp || "");
     if (!Number.isFinite(ts)) continue;
     if (Number.isFinite(startMs) && ts < startMs) continue;
-    if (Number.isFinite(endMs) && ts > endMs) continue;
+    if (Number.isFinite(endMs) && ts >= endMs) continue;
     if (!matchesModelFilter(s, modelQuery)) continue;
     kept.push({ ...s, _ts: ts });
   }
   if (kept.length === 0) return null;
+  kept.sort((a, b) => a._ts - b._ts || (Number(a.callIndex) || 0) - (Number(b.callIndex) || 0));
 
   let inputTokens = 0, cacheReadTokens = 0, outputTokens = 0, thinkingTokens = 0, responseTokens = 0;
   let totalLatencyMs = 0, estimatedCostUsd = 0, cacheSavedUsd = 0, peakContextUsed = 0, contextLimit = 0;
@@ -104,13 +110,8 @@ function projectPeerConv(conv, startMs, endMs, modelQuery) {
   return {
     summary: {
       ...conv,
-      _seq: undefined,
-      _sig: undefined,
-      steps: undefined,
-      toolUsageCounts: undefined,
-      firstPromptPreview: "",
-      workspacePath: "",
-      workspaceUri: "",
+      _seq: undefined, _sig: undefined, steps: undefined, toolUsageCounts: undefined,
+      firstPromptPreview: "", workspacePath: "", workspaceUri: "",
       models,
       primaryModel: models[0] || conv.primaryModel || "Unknown Model",
       callCount: kept.length,
@@ -121,6 +122,7 @@ function projectPeerConv(conv, startMs, endMs, modelQuery) {
       contextLimit: contextLimit || Number(conv.contextLimit) || 0,
       totalLatencyMs, estimatedCostUsd, cacheSavedUsd,
       lastModifiedAt: lastStep?.timestamp || conv.lastModifiedAt,
+      sourceUpdatedAt: conv.lastModifiedAt || lastStep?.timestamp || "",
     },
     steps: kept,
   };
@@ -132,6 +134,18 @@ function pickFresherQuotaBadge(a, b) {
   const ta = Date.parse(a.updatedAt || "") || 0;
   const tb = Date.parse(b.updatedAt || "") || 0;
   return tb > ta ? b : a;
+}
+
+function stepTotalTokens(s) {
+  return Number(s.totalTokens) || (Number(s.inputTokens) || 0) + (Number(s.cacheReadTokens) || 0) + (Number(s.outputTokens) || 0);
+}
+
+// 用内容指纹而非位置 callIndex 匹配时间线步；有完整分项字段时一并纳入 input/cacheRead/cost 以识别同总量的重分修订
+function stepFingerprint(s, fallbackModel = "", withDetail = false) {
+  const mn = s.modelName || fallbackModel || "";
+  const base = `${s.timestamp || ""}|${mn}|${stepTotalTokens(s)}|${Number(s.outputTokens) || 0}`;
+  if (!withDetail) return base;
+  return `${base}|${Number(s.inputTokens) || 0}|${Number(s.cacheReadTokens) || 0}|${(Number(s.estimatedCostUsd) || 0).toFixed(6)}`;
 }
 
 /** 将全部副机中尚未合入主快照的增量实时直合到单个视图（按 conversationId 严格去重，零双算） */
@@ -146,14 +160,12 @@ export function mergePeerLedgersIntoSummary(baseView, peerState, opts = {}) {
   const baseSources = Array.isArray(baseView.sources) ? baseView.sources : [];
   const keyIdx = buildAccountKeyIndex(baseSources);
 
-  const winStartMs = baseView.quotaWindow?.windowStart ? Date.parse(baseView.quotaWindow.windowStart) : NaN;
-  const winEndMs = baseView.quotaWindow?.windowEnd ? Date.parse(baseView.quotaWindow.windowEnd) : NaN;
-
-  const existingById = new Map((baseView.conversations || []).map((c) => [c.conversationId, c]));
-  const additions = []; // { target, prev, projected, deltaSteps, isNew }
-  const mergedLiveQuota = baseView.liveQuota ? { ...baseView.liveQuota } : undefined;
+  // 预扫描匹配副机的配额快照，以便在过滤步明细前就确定唯一权威 7d 窗口边界
+  let mergedLiveQuota = baseView.liveQuota ? { ...baseView.liveQuota } : undefined;
+  let hasLiveQuotaUpdates = false;
   const peerQuotaBySource = new Map();
   let latestPeerSync = "";
+  const matchedAccounts = [];
 
   for (const peer of peers) {
     if (!peer || !Array.isArray(peer.accounts)) continue;
@@ -162,6 +174,7 @@ export function mergePeerLedgersIntoSummary(baseView, peerState, opts = {}) {
       if (!acc || !Array.isArray(acc.conversations)) continue;
       const target = resolveTargetSource(acc, peer, keyIdx);
       if (sourceParam !== "all" && target.id !== sourceParam) continue;
+      matchedAccounts.push({ acc, target, peer });
 
       if (acc.weeklyQuota) {
         const curQ = peerQuotaBySource.get(target.id) || {};
@@ -170,40 +183,255 @@ export function mergePeerLedgersIntoSummary(baseView, peerState, opts = {}) {
           ...(curQ.claude || acc.weeklyQuota.claude ? { claude: pickFresherQuotaBadge(curQ.claude, acc.weeklyQuota.claude) } : {}),
         });
       }
-      if (acc.liveQuota && mergedLiveQuota && (sourceParam !== "all" || baseSources.length <= 1)) {
+      if (acc.liveQuota && (sourceParam !== "all" || baseSources.length <= 1)) {
+        if (!mergedLiveQuota) mergedLiveQuota = {};
         for (const [pk, lq] of Object.entries(acc.liveQuota)) {
           mergedLiveQuota[pk] = pickFresherQuotaBadge(mergedLiveQuota[pk], lq);
+          hasLiveQuotaUpdates = true;
         }
       }
+    }
+  }
 
+  const isPeerOnlyShell = sourceParam.startsWith("peer:");
+  const qwMode = String(baseView.quotaWindow?.mode || "all").trim();
+  let winStartMs = baseView.quotaWindow?.windowStart ? Date.parse(baseView.quotaWindow.windowStart) : NaN;
+  let winEndMs = baseView.quotaWindow?.windowEnd ? Date.parse(baseView.quotaWindow.windowEnd) : NaN;
+  const active5hResetParsed = baseView.quotaWindow?.active5hResetsAt ? Date.parse(baseView.quotaWindow.active5hResetsAt) : NaN;
+  const hasBase5h = Number.isFinite(active5hResetParsed) && active5hResetParsed > nowMs;
+  const needsPeerWindowScan = isPeerOnlyShell || (Boolean(baseView.quotaWindow) && qwMode !== "all" && !Number.isFinite(winStartMs) && !Number.isFinite(winEndMs)) || !hasBase5h;
+  const peerStepsForModel = [];
+  if (needsPeerWindowScan) {
+    for (const { acc } of matchedAccounts) {
+      for (const c of acc.conversations || []) {
+        for (const s of c?.steps || []) {
+          const mn = s?.modelName || c?.primaryModel || "", mi = s?.modelId || "";
+          if (!s || !matchesModelFilter({ modelName: mn, modelId: mi }, modelQuery)) continue;
+          const ts = Date.parse(s.timestamp || "");
+          if (Number.isFinite(ts) && ts > 0 && ts <= nowMs) {
+            const pool = isClaudeModel(mn, mi) ? "claude" : isGeminiModel(mn, mi) ? "gemini" : "other";
+            peerStepsForModel.push({ ts, tok: stepTotalTokens(s), cost: Number(s?.estimatedCostUsd) || 0, pool });
+          }
+        }
+      }
+    }
+    peerStepsForModel.sort((a, b) => a.ts - b.ts);
+  }
+  const peer5h = needsPeerWindowScan ? computePeerPerPool5h(peerStepsForModel, modelQuery, nowMs) : { activeTokens: 0, resetsAtIso: "", active: null, prev: null };
+  const anchored7d = needsPeerWindowScan ? computePeerAnchoredWindow(peerStepsForModel.map((s) => s.ts), SEVEN_DAYS_MS, nowMs) : { active: null, prev: null, cycles: [] };
+  const liveResetMs = resolveLiveQuotaResetMs(mergedLiveQuota, modelQuery, nowMs);
+
+  let skipPeerSteps = false, usedIdleFallbackWindow = false, usedOfficialResetMs = NaN;
+  if (baseView.quotaWindow && qwMode !== "all" && !Number.isFinite(winStartMs) && !Number.isFinite(winEndMs)) {
+    if (qwMode === "7d") {
+      if (Number.isFinite(liveResetMs)) {
+        winStartMs = liveResetMs - SEVEN_DAYS_MS; winEndMs = liveResetMs; usedOfficialResetMs = liveResetMs; usedIdleFallbackWindow = true;
+      } else if (anchored7d.active) {
+        winStartMs = anchored7d.active.start; winEndMs = anchored7d.active.end; usedIdleFallbackWindow = true;
+      } else {
+        skipPeerSteps = true; // 历史 7d 已过期且无新调用，保持空闲态
+      }
+    } else if (qwMode === "prev-7d" && isPeerOnlyShell) {
+      if (Number.isFinite(liveResetMs)) { winStartMs = liveResetMs - 2 * SEVEN_DAYS_MS; winEndMs = liveResetMs - SEVEN_DAYS_MS; usedIdleFallbackWindow = true; }
+      else if (anchored7d.prev) { winStartMs = anchored7d.prev.start; winEndMs = anchored7d.prev.end; usedIdleFallbackWindow = true; }
+      else skipPeerSteps = true;
+    } else if (qwMode === "5h" && isPeerOnlyShell) {
+      if (peer5h.active) { winStartMs = peer5h.active.start; winEndMs = peer5h.active.end; usedIdleFallbackWindow = true; }
+      else skipPeerSteps = true;
+    } else if (qwMode === "prev-5h" && isPeerOnlyShell) {
+      if (peer5h.prev) { winStartMs = peer5h.prev.start; winEndMs = peer5h.prev.end; usedIdleFallbackWindow = true; }
+      else skipPeerSteps = true;
+    } else {
+      skipPeerSteps = true;
+    }
+  }
+
+  const existingStepsByConv = new Map();
+  for (const n of baseView.callTimeline || []) {
+    if (!n || !n.conversationId) continue;
+    let entry = existingStepsByConv.get(n.conversationId);
+    if (!entry) { entry = { nodes: [], totalKept: 0, minTs: Infinity, hasDetail: false }; existingStepsByConv.set(n.conversationId, entry); }
+    entry.nodes.push(n);
+    entry.totalKept += 1;
+    if (n.inputTokens !== undefined || n.cacheReadTokens !== undefined || n.estimatedCostUsd !== undefined) entry.hasDetail = true;
+    const ts = Date.parse(n.timestamp || "");
+    if (Number.isFinite(ts) && ts < entry.minTs) entry.minTs = ts;
+  }
+
+  const existingById = new Map((baseView.conversations || []).map((c) => [c.conversationId, c]));
+  const versionBumps = new Map();
+  const removedTimelineNodes = new Set();
+  const additions = []; // { target, prev, projected, deltaSteps, removedSteps, signedReconcile, isNew }
+
+  if (!skipPeerSteps) {
+    for (const { acc, target, peer } of matchedAccounts) {
       for (const rawConv of acc.conversations) {
         if (!rawConv || !rawConv.conversationId) continue;
         const proj = projectPeerConv(rawConv, winStartMs, winEndMs, modelQuery);
         if (!proj) continue;
         const prev = existingById.get(rawConv.conversationId);
-        if (prev && (prev.callCount || 0) >= proj.summary.callCount && (prev.totalTokens || 0) >= proj.summary.totalTokens) {
-          continue; // 主快照已含相同或更新版本，跳过防双算
+        let sameCountNewerVer = "";
+        if (prev) {
+          const prevC = Number(prev.callCount) || 0, prevT = Number(prev.totalTokens) || 0;
+          if (proj.summary.callCount < prevC) continue; // 较短副机记录绝不冲掉更完整主机记录
+          if (proj.summary.callCount === prevC) {
+            const peerVer = proj.summary.sourceUpdatedAt || proj.summary.lastModifiedAt || "";
+            const prevVer = prev.sourceUpdatedAt || prev.lastModifiedAt || "";
+            const pMs = Date.parse(peerVer), hMs = Date.parse(prevVer);
+            const verCmp = Number.isFinite(pMs) && Number.isFinite(hMs) ? Math.sign(pMs - hMs)
+              : peerVer && prevVer ? (peerVer < prevVer ? -1 : peerVer > prevVer ? 1 : 0) : 0;
+            if (verCmp < 0) continue;
+            const changed = proj.summary.totalTokens !== prevT
+              || (Number(proj.summary.inputTokens) || 0) !== (Number(prev.inputTokens) || 0)
+              || (Number(proj.summary.cacheReadTokens) || 0) !== (Number(prev.cacheReadTokens) || 0)
+              || Math.abs((Number(proj.summary.estimatedCostUsd) || 0) - (Number(prev.estimatedCostUsd) || 0)) > 1e-6;
+            if (!changed) {
+              if (verCmp > 0) { existingById.set(rawConv.conversationId, { ...prev, sourceUpdatedAt: peerVer }); versionBumps.set(rawConv.conversationId, peerVer); }
+              continue;
+            }
+            if (verCmp <= 0 && proj.summary.totalTokens <= prevT) continue;
+            if (verCmp > 0) sameCountNewerVer = peerVer;
+          }
         }
         let deltaSteps = proj.steps;
+        let removedSteps = [];
+        let signedReconcile = null;
+        let kept = existingStepsByConv.get(rawConv.conversationId);
         if (prev) {
           const prevCalls = Number(prev.callCount) || 0;
           const prevLastMs = Date.parse(prev.lastModifiedAt || "") || 0;
-          deltaSteps = proj.steps.filter((s, idx) => idx >= prevCalls || s._ts > prevLastMs);
-          if (deltaSteps.length === 0) continue;
+          const useDetail = Boolean(kept?.hasDetail);
+          const availByFp = new Map();
+          for (const n of kept?.nodes || []) {
+            const fp = stepFingerprint(n, prev.primaryModel || "", useDetail);
+            let arr = availByFp.get(fp);
+            if (!arr) { arr = []; availByFp.set(fp, arr); }
+            arr.push(n);
+          }
+          const unmatched = [];
+          let matchedKept = 0;
+          for (const s of proj.steps) {
+            const fp = stepFingerprint(s, proj.summary.primaryModel, useDetail);
+            const arr = availByFp.get(fp);
+            if (arr && arr.length > 0) {
+              arr.pop();
+              matchedKept += 1;
+            } else {
+              unmatched.push(s);
+            }
+          }
+          const leftoverOld = [];
+          for (const arr of availByFp.values()) for (const n of arr) leftoverOld.push(n);
+          if (kept && kept.totalKept === prevCalls) {
+            // 完整时间线可得：按精确步级替换，同步更新图表、活跃 5h/7d 与输入/缓存/费用分项
+            removedSteps = leftoverOld.map((n) => ({ ...n, _ts: Date.parse(n.timestamp || "") || 0 }));
+            for (const n of leftoverOld) removedTimelineNodes.add(n);
+            deltaSteps = unmatched;
+          } else if (Math.max(0, prevCalls - matchedKept) === 0) {
+            deltaSteps = unmatched;
+          } else {
+            const pre = [];
+            const post = [];
+            for (const s of unmatched) {
+              if (s._ts <= prevLastMs) pre.push(s);
+              else post.push(s);
+            }
+            const postTokens = post.reduce((sum, s) => sum + stepTotalTokens(s), 0);
+            const postCost = post.reduce((sum, s) => sum + (Number(s.estimatedCostUsd) || 0), 0);
+            const remCalls = proj.summary.callCount - prevCalls - post.length;
+            const remTot = proj.summary.totalTokens - (Number(prev.totalTokens) || 0) - postTokens;
+            const hasPrevCost = typeof prev.estimatedCostUsd === "number" && Number.isFinite(prev.estimatedCostUsd);
+            const remCost = hasPrevCost ? (Number(proj.summary.estimatedCostUsd) || 0) - prev.estimatedCostUsd - postCost : null;
+            let deltaPre = [];
+            if (remCalls > 0 || remTot !== 0 || (remCost !== null && Math.abs(remCost) > 1e-6)) {
+              const picked = remCalls > 0 && remTot >= 0
+                ? findUniquePreSubset(pre, remCalls, remTot, remCost, toBjDayKey, stepTotalTokens)
+                : null;
+              if (picked) {
+                deltaPre = picked;
+              } else {
+                const sumF = (arr, k) => arr.reduce((sum, s) => sum + (Number(s[k]) || 0), 0);
+                const hasPrevF = (k) => typeof prev[k] === "number" && Number.isFinite(prev[k]);
+                const remOut = hasPrevF("outputTokens") ? (Number(proj.summary.outputTokens) || 0) - prev.outputTokens - sumF(post, "outputTokens") : 0;
+                const remTh = hasPrevF("thinkingTokens") ? (Number(proj.summary.thinkingTokens) || 0) - prev.thinkingTokens - sumF(post, "thinkingTokens") : 0;
+                const stepDays = new Set(proj.steps.map((s) => toBjDayKey(s._ts)));
+                if (prevLastMs > 0) stepDays.add(toBjDayKey(prevLastMs));
+                const onlyDayKey = stepDays.size === 1 ? [...stepDays][0] : null;
+                const projModels = proj.summary.models || [];
+                const prevModelsList = Array.isArray(prev.models) && prev.models.length > 0 ? prev.models : prev.primaryModel ? [prev.primaryModel] : [];
+                const onlyModel = projModels.length === 1 && prevModelsList.length <= 1 && (!prevModelsList[0] || prevModelsList[0] === projModels[0]) ? projModels[0] : null;
+                signedReconcile = {
+                  calls: remCalls,
+                  inp: hasPrevF("inputTokens") ? (Number(proj.summary.inputTokens) || 0) - prev.inputTokens - sumF(post, "inputTokens") : remTot,
+                  cr: hasPrevF("cacheReadTokens") ? (Number(proj.summary.cacheReadTokens) || 0) - prev.cacheReadTokens - sumF(post, "cacheReadTokens") : 0,
+                  out: remOut, th: remTh, resp: remOut - remTh, tot: remTot, cost: remCost ?? 0,
+                  saved: hasPrevF("cacheSavedUsd") ? (Number(proj.summary.cacheSavedUsd) || 0) - prev.cacheSavedUsd - sumF(post, "cacheSavedUsd") : 0,
+                  onlyDayKey, onlyModel,
+                  minTs: proj.steps[0]?._ts ?? 0, maxTs: proj.steps[proj.steps.length - 1]?._ts ?? 0, prevLastMs,
+                };
+              }
+            }
+            deltaSteps = [...deltaPre, ...post];
+          }
+          if (deltaSteps.length === 0 && removedSteps.length === 0 && !signedReconcile) {
+            if (sameCountNewerVer) { existingById.set(rawConv.conversationId, { ...prev, sourceUpdatedAt: sameCountNewerVer }); versionBumps.set(rawConv.conversationId, sameCountNewerVer); }
+            continue;
+          }
         }
-        const taggedSummary = {
-          ...proj.summary,
-          sourceId: target.id,
-          sourceLabel: target.label,
-        };
+        if (!kept) { kept = { nodes: [], totalKept: 0, minTs: Infinity, hasDetail: true }; existingStepsByConv.set(rawConv.conversationId, kept); }
+        if (removedSteps.length > 0) { kept.nodes = kept.nodes.filter((n) => !removedTimelineNodes.has(n)); kept.totalKept = kept.nodes.length; }
+        for (const s of deltaSteps) { kept.nodes.push(s); kept.totalKept += 1; if (s._ts < kept.minTs) kept.minTs = s._ts; }
+        const preserveHomeWs = Boolean(prev?.workspaceName && (!proj.summary.workspaceName || proj.summary.workspaceName === peer.label));
+        const taggedSummary = { ...proj.summary, ...(preserveHomeWs ? { workspaceName: prev.workspaceName } : {}), sourceId: target.id, sourceLabel: target.label };
         existingById.set(rawConv.conversationId, taggedSummary);
-        additions.push({ target, prev, projected: taggedSummary, deltaSteps, isNew: !prev });
+        versionBumps.delete(rawConv.conversationId);
+        additions.push({ target, prev, projected: taggedSummary, deltaSteps, removedSteps, signedReconcile, isNew: !prev });
       }
     }
   }
 
-  const hasQuotaUpdates = peerQuotaBySource.size > 0;
-  if (additions.length === 0 && !hasQuotaUpdates) return baseView;
+  const buildPeerCyclesAndActive = () => {
+    const cur7dWin = Number.isFinite(liveResetMs) ? { start: liveResetMs - SEVEN_DAYS_MS, end: liveResetMs } : anchored7d.active;
+    let cur7dTok = 0;
+    if (cur7dWin) for (const s of peerStepsForModel) if (s.ts >= cur7dWin.start && s.ts < cur7dWin.end) cur7dTok += s.tok;
+    const rows = [];
+    if (Number.isFinite(liveResetMs)) {
+      const minTs = peerStepsForModel.length > 0 ? peerStepsForModel[0].ts : liveResetMs - SEVEN_DAYS_MS;
+      for (let i = 0; i < 8; i++) {
+        const end = liveResetMs - i * SEVEN_DAYS_MS, start = end - SEVEN_DAYS_MS;
+        let tok = 0;
+        for (const s of peerStepsForModel) if (s.ts >= start && s.ts < end) tok += s.tok;
+        if (i === 0 || tok > 0) rows.push({ key: i === 0 ? "7d" : `window:${start}:${end}`, startMs: start, endMs: end, totalTokens: tok, isCurrent: i === 0 });
+        if (start <= minTs) break;
+      }
+    } else {
+      for (let i = anchored7d.cycles.length - 1; i >= 0; i--) {
+        const w = anchored7d.cycles[i];
+        let tok = 0;
+        for (const s of peerStepsForModel) if (s.ts >= w.start && s.ts < w.end) tok += s.tok;
+        const isCurrent = Boolean(anchored7d.active && w.start === anchored7d.active.start && w.end === anchored7d.active.end);
+        if (tok > 0 || isCurrent) rows.push({ key: isCurrent ? "7d" : `window:${w.start}:${w.end}`, startMs: w.start, endMs: w.end, totalTokens: tok, isCurrent });
+      }
+      if (!anchored7d.active && rows.length > 0) {
+        rows.unshift({ key: "7d", startMs: nowMs, endMs: nowMs + SEVEN_DAYS_MS, totalTokens: 0, isCurrent: true });
+      }
+    }
+    return { rows, cur7dTok, cur7dEndIso: Number.isFinite(liveResetMs) ? new Date(liveResetMs).toISOString() : (anchored7d.active ? new Date(anchored7d.active.end).toISOString() : "") };
+  };
+
+  const hasQuotaUpdates = peerQuotaBySource.size > 0 || hasLiveQuotaUpdates;
+  if (additions.length === 0 && !hasQuotaUpdates) {
+    const bumpedConvs = versionBumps.size > 0
+      ? (baseView.conversations || []).map((c) => (versionBumps.has(c.conversationId) ? { ...c, sourceUpdatedAt: versionBumps.get(c.conversationId) } : c))
+      : null;
+    if (!isPeerOnlyShell || !baseView.quotaWindow) return bumpedConvs ? { ...baseView, conversations: bumpedConvs } : baseView;
+    const pMeta = buildPeerCyclesAndActive();
+    return {
+      ...baseView,
+      ...(bumpedConvs ? { conversations: bumpedConvs } : {}),
+      quotaWindow: { ...baseView.quotaWindow, active7dTokens: pMeta.cur7dTok, ...(pMeta.cur7dEndIso ? { active7dResetsAt: pMeta.cur7dEndIso } : {}), active5hTokens: peer5h.activeTokens, ...(peer5h.resetsAtIso ? { active5hResetsAt: peer5h.resetsAtIso } : {}), available7dCycles: pMeta.rows },
+    };
+  }
 
   // 1. 合并 conversations、totals、byModel、byWorkspace、dailyTrend、callTimeline 与 sources
   const totals = { ...(baseView.totals || {}) };
@@ -211,10 +439,18 @@ export function mergePeerLedgersIntoSummary(baseView, peerState, opts = {}) {
   const byWsMap = new Map((baseView.byWorkspace || []).map((w) => [w.workspaceName, { ...w }]));
   const dayMap = new Map((baseView.dailyTrend || []).map((b) => [b.bucketKey, { ...b, models: (b.models || []).map((x) => ({ ...x })) }]));
   const sourcesMap = new Map(baseSources.map((s) => [s.id, { ...s }]));
-  const convMap = new Map((baseView.conversations || []).map((c) => [c.conversationId, c]));
+  const convMap = new Map((baseView.conversations || []).map((c) => [c.conversationId, versionBumps.has(c.conversationId) ? { ...c, sourceUpdatedAt: versionBumps.get(c.conversationId) } : c]));
   const availWs = new Set(baseView.availableWorkspaces || []);
   const availModels = new Set(baseView.availableModels || []);
   const extraTimeline = [];
+  const active7dResetParsed = baseView.quotaWindow?.active7dResetsAt ? Date.parse(baseView.quotaWindow.active7dResetsAt) : NaN;
+  const active7dEndMs = qwMode === "7d" && Number.isFinite(winEndMs) ? winEndMs
+    : Number.isFinite(active7dResetParsed) && active7dResetParsed > nowMs ? active7dResetParsed
+    : Number.isFinite(liveResetMs) ? liveResetMs : (anchored7d.active ? anchored7d.active.end : 0);
+  const active7dStartMs = qwMode === "7d" && Number.isFinite(winStartMs) ? winStartMs : (active7dEndMs > 0 ? active7dEndMs - SEVEN_DAYS_MS : 0);
+  const active5hEndMs = hasBase5h ? active5hResetParsed : (peer5h.active ? peer5h.active.end : 0);
+  const active5hStartMs = hasBase5h ? active5hEndMs - FIVE_HOURS_MS : (peer5h.active ? peer5h.active.start : 0);
+  let dActive7dTok = 0, dActive5hTok = 0;
 
   for (const [sid, wq] of peerQuotaBySource.entries()) {
     const existingSrc = sourcesMap.get(sid);
@@ -227,84 +463,110 @@ export function mergePeerLedgersIntoSummary(baseView, peerState, opts = {}) {
     }
   }
 
-  for (const { target, prev, projected, deltaSteps, isNew } of additions) {
+  for (const { target, prev, projected, deltaSteps, removedSteps = [], signedReconcile, isNew } of additions) {
     convMap.set(projected.conversationId, projected);
     if (projected.workspaceName) availWs.add(projected.workspaceName);
     for (const mn of projected.models || []) availModels.add(mn);
-
     if (isNew) {
       totals.conversationCount = (totals.conversationCount || 0) + 1;
       if (projected.parentConversationId) totals.subagentCount = (totals.subagentCount || 0) + 1;
     }
 
-    let dCalls = 0, dInp = 0, dCr = 0, dOut = 0, dTh = 0, dResp = 0, dTot = 0, dCost = 0, dSaved = 0;
-    let dTodayTok = 0, dTodayCost = 0;
+    let dCalls = 0, dInp = 0, dCr = 0, dOut = 0, dTh = 0, dResp = 0, dTot = 0, dCost = 0, dSaved = 0, dTodayTok = 0, dTodayCost = 0;
+    const prevModels = new Set(isNew ? [] : Array.isArray(prev?.models) ? prev.models : prev?.primaryModel ? [prev.primaryModel] : []);
     const seenModels = new Set();
+    const hasStepMeta = removedSteps.length === 0 || removedSteps.every((x) => x.thinkingTokens !== undefined);
 
-    for (const s of deltaSteps) {
-      const inp = Number(s.inputTokens) || 0;
-      const cr = Number(s.cacheReadTokens) || 0;
-      const out = Number(s.outputTokens) || 0;
-      const th = Number(s.thinkingTokens) || 0;
-      const resp = Number(s.responseTokens) || (th > 0 ? Math.max(0, out - th) : out);
+    const applyStep = (s, sign) => {
+      const inp = Number(s.inputTokens) || 0, cr = Number(s.cacheReadTokens) || 0, out = Number(s.outputTokens) || 0;
+      const th = hasStepMeta ? (Number(s.thinkingTokens) || 0) : 0;
+      const resp = hasStepMeta ? (Number(s.responseTokens) || (th > 0 ? Math.max(0, out - th) : out)) : 0;
       const tot = Number(s.totalTokens) || inp + cr + out;
-      const cost = Number(s.estimatedCostUsd) || 0;
-      const saved = Number(s.cacheSavedUsd) || 0;
-      const mn = s.modelName || projected.primaryModel || "Unknown Model";
-      const dayKey = toBjDayKey(s._ts);
+      const cost = Number(s.estimatedCostUsd) || 0, saved = hasStepMeta ? (Number(s.cacheSavedUsd) || 0) : 0;
+      const mn = s.modelName || projected.primaryModel || "Unknown Model", dayKey = toBjDayKey(s._ts);
 
-      dCalls += 1; dInp += inp; dCr += cr; dOut += out; dTh += th; dResp += resp; dTot += tot; dCost += cost; dSaved += saved;
-      if (dayKey === todayKey) { dTodayTok += tot; dTodayCost += cost; }
+      dCalls += sign; dInp += sign * inp; dCr += sign * cr; dOut += sign * out;
+      dTh += sign * th; dResp += sign * resp; dTot += sign * tot; dCost += sign * cost; dSaved += sign * saved;
+      if (dayKey === todayKey) { dTodayTok += sign * tot; dTodayCost += sign * cost; }
+      if (s._ts >= active7dStartMs && s._ts < active7dEndMs) dActive7dTok += sign * tot;
+      if (s._ts >= active5hStartMs && s._ts < active5hEndMs) dActive5hTok += sign * tot;
 
-      // byModel
       let mb = byModelMap.get(mn);
-      if (!mb) {
-        mb = {
-          modelName: mn, modelId: s.modelId || mn, conversationCount: 0, callCount: 0,
-          inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, thinkingTokens: 0, responseTokens: 0, totalTokens: 0,
-          cacheHitRate: 0, avgLatencyMs: 0, avgOutputTps: 0, avgStreamingTps: 0,
-          estimatedCostUsd: 0, cacheSavedUsd: 0, shareOfTotalTokens: 0,
-        };
+      if (!mb && sign > 0) {
+        mb = { modelName: mn, modelId: s.modelId || mn, conversationCount: 0, callCount: 0, inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, thinkingTokens: 0, responseTokens: 0, totalTokens: 0, cacheHitRate: 0, avgLatencyMs: 0, avgOutputTps: 0, avgStreamingTps: 0, estimatedCostUsd: 0, cacheSavedUsd: 0, shareOfTotalTokens: 0 };
         byModelMap.set(mn, mb);
       }
-      if (isNew && !seenModels.has(mn)) { mb.conversationCount += 1; seenModels.add(mn); }
-      mb.callCount += 1; mb.inputTokens += inp; mb.cacheReadTokens += cr; mb.outputTokens += out;
-      mb.thinkingTokens += th; mb.responseTokens += resp; mb.totalTokens += tot;
-      mb.estimatedCostUsd += cost; mb.cacheSavedUsd += saved;
+      if (mb) {
+        if (sign > 0 && !prevModels.has(mn) && !seenModels.has(mn)) { mb.conversationCount += 1; seenModels.add(mn); }
+        mb.callCount += sign; mb.inputTokens += sign * inp; mb.cacheReadTokens += sign * cr; mb.outputTokens += sign * out;
+        mb.thinkingTokens += sign * th; mb.responseTokens += sign * resp; mb.totalTokens += sign * tot;
+        mb.estimatedCostUsd += sign * cost; mb.cacheSavedUsd += sign * saved;
+      }
 
-      // dailyTrend
       let db = dayMap.get(dayKey);
-      if (!db) {
-        db = {
-          bucketKey: dayKey, label: dayKey.slice(5), callCount: 0,
-          inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, thinkingTokens: 0, totalTokens: 0,
-          estimatedCostUsd: 0, models: [],
-        };
+      if (!db && sign > 0) {
+        db = { bucketKey: dayKey, label: dayKey.slice(5), callCount: 0, inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, thinkingTokens: 0, totalTokens: 0, estimatedCostUsd: 0, models: [] };
         dayMap.set(dayKey, db);
       }
-      db.callCount += 1; db.inputTokens += inp; db.cacheReadTokens += cr; db.outputTokens += out;
-      db.thinkingTokens += th; db.totalTokens += tot; db.estimatedCostUsd += cost;
-      let dm = db.models.find((x) => x.modelName === mn);
-      if (!dm) {
-        dm = { modelName: mn, modelId: s.modelId || mn, callCount: 0, inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, totalTokens: 0, estimatedCostUsd: 0 };
-        db.models.push(dm);
+      if (db) {
+        db.callCount += sign; db.inputTokens += sign * inp; db.cacheReadTokens += sign * cr; db.outputTokens += sign * out;
+        db.thinkingTokens += sign * th; db.totalTokens += sign * tot; db.estimatedCostUsd += sign * cost;
+        let dm = db.models.find((x) => x.modelName === mn);
+        if (!dm && sign > 0) {
+          dm = { modelName: mn, modelId: s.modelId || mn, callCount: 0, inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, totalTokens: 0, estimatedCostUsd: 0 };
+          db.models.push(dm);
+        }
+        if (dm) { dm.callCount += sign; dm.inputTokens += sign * inp; dm.cacheReadTokens += sign * cr; dm.outputTokens += sign * out; dm.totalTokens += sign * tot; dm.estimatedCostUsd += sign * cost; }
       }
-      dm.callCount += 1; dm.inputTokens += inp; dm.cacheReadTokens += cr; dm.outputTokens += out; dm.totalTokens += tot; dm.estimatedCostUsd += cost;
 
-      extraTimeline.push({
-        seq: 0,
-        conversationId: projected.conversationId,
-        conversationTitle: projected.title,
-        rootConversationId: projected.parentConversationId || projected.conversationId,
-        rootConversationTitle: projected.title,
-        callIndex: Number(s.callIndex) || 0,
-        timestamp: s.timestamp,
-        modelName: mn,
-        inputTokens: inp, cacheReadTokens: cr, outputTokens: out, totalTokens: tot,
-        cumulativeTokens: 0, modelCumulativeTokens: 0,
-        latencyMs: Number(s.latencyMs) || 0, ttftMs: Number(s.ttftMs) || 0, outputTps: 0,
-        estimatedCostUsd: cost,
-      });
+      if (sign > 0 && !removedTimelineNodes.has(s)) {
+        const lat = Number(s.latencyMs) || 0;
+        const outputTps = Number(s.outputTps) > 0 ? Number(s.outputTps) : (lat > 0 && out > 0 ? Number((out / (lat / 1000)).toFixed(1)) : 0);
+        extraTimeline.push({
+          seq: 0, conversationId: projected.conversationId, conversationTitle: projected.title,
+          rootConversationId: projected.parentConversationId || projected.conversationId, rootConversationTitle: projected.title,
+          callIndex: Number(s.callIndex) || 0, timestamp: s.timestamp, modelName: mn,
+          inputTokens: inp, cacheReadTokens: cr, outputTokens: out, totalTokens: tot, cumulativeTokens: 0, modelCumulativeTokens: 0,
+          latencyMs: lat, ttftMs: Number(s.ttftMs) || 0, outputTps, estimatedCostUsd: cost,
+        });
+      }
+    };
+    for (const s of removedSteps) applyStep(s, -1);
+    for (const s of deltaSteps) applyStep(s, 1);
+    if (!hasStepMeta && prev) {
+      dTh = typeof prev.thinkingTokens === "number" ? (Number(projected.thinkingTokens) || 0) - prev.thinkingTokens : 0;
+      dResp = dOut - dTh;
+      dSaved = typeof prev.cacheSavedUsd === "number" ? (Number(projected.cacheSavedUsd) || 0) - prev.cacheSavedUsd : 0;
+      const onlyM = projected.models?.length === 1 && (!prev.models?.length || (prev.models.length === 1 && prev.models[0] === projected.models[0])) ? projected.models[0] : null;
+      const mb = onlyM ? byModelMap.get(onlyM) : null;
+      if (mb) { mb.thinkingTokens += dTh; mb.responseTokens += dResp; mb.cacheSavedUsd += dSaved; }
+    }
+    if (signedReconcile) {
+      const r = signedReconcile;
+      dCalls += r.calls; dInp += r.inp; dCr += r.cr; dOut += r.out; dTh += r.th; dResp += r.resp;
+      dTot += r.tot; dCost += r.cost; dSaved += r.saved;
+      if (r.onlyDayKey === todayKey) { dTodayTok += r.tot; dTodayCost += r.cost; }
+      const inRange = (sMs, eMs) => eMs > sMs && r.minTs >= sMs && r.maxTs < eMs && (!r.prevLastMs || (r.prevLastMs >= sMs && r.prevLastMs < eMs));
+      if (inRange(active7dStartMs, active7dEndMs)) dActive7dTok += r.tot;
+      if (inRange(active5hStartMs, active5hEndMs)) dActive5hTok += r.tot;
+      if (r.onlyDayKey) {
+        const db = dayMap.get(r.onlyDayKey);
+        if (db) {
+          db.callCount += r.calls; db.inputTokens += r.inp; db.cacheReadTokens += r.cr; db.outputTokens += r.out;
+          db.thinkingTokens += r.th; db.totalTokens += r.tot; db.estimatedCostUsd += r.cost;
+          if (r.onlyModel) {
+            const dm = db.models.find((x) => x.modelName === r.onlyModel);
+            if (dm) { dm.callCount += r.calls; dm.inputTokens += r.inp; dm.cacheReadTokens += r.cr; dm.outputTokens += r.out; dm.totalTokens += r.tot; dm.estimatedCostUsd += r.cost; }
+          }
+        }
+      }
+      if (r.onlyModel) {
+        const mb = byModelMap.get(r.onlyModel);
+        if (mb) {
+          mb.callCount += r.calls; mb.inputTokens += r.inp; mb.cacheReadTokens += r.cr; mb.outputTokens += r.out;
+          mb.thinkingTokens += r.th; mb.responseTokens += r.resp; mb.totalTokens += r.tot; mb.estimatedCostUsd += r.cost; mb.cacheSavedUsd += r.saved;
+        }
+      }
     }
 
     totals.callCount = (totals.callCount || 0) + dCalls;
@@ -319,112 +581,170 @@ export function mergePeerLedgersIntoSummary(baseView, peerState, opts = {}) {
     totals.todayTotalTokens = (totals.todayTotalTokens || 0) + dTodayTok;
     totals.todayEstimatedCostUsd = (totals.todayEstimatedCostUsd || 0) + dTodayCost;
 
-    // byWorkspace
+    // byWorkspace（工作区改名/迁移时从旧桶扣除 prev 并向新桶入账完整 projected，绝不产生负数工作区）
     const wsName = projected.workspaceName || "未归类";
+    const prevWsName = !isNew && prev ? (prev.workspaceName || "未归类") : null;
+    const movedWs = Boolean(prevWsName && prevWsName !== wsName);
+    if (movedWs) {
+      const oldWb = byWsMap.get(prevWsName);
+      if (oldWb) {
+        oldWb.conversationCount = Math.max(0, oldWb.conversationCount - 1);
+        if (prev.parentConversationId) oldWb.subagentCount = Math.max(0, oldWb.subagentCount - 1);
+        oldWb.callCount = Math.max(0, oldWb.callCount - (Number(prev.callCount) || 0));
+        oldWb.inputTokens = Math.max(0, oldWb.inputTokens - (Number(prev.inputTokens) || 0));
+        oldWb.cacheReadTokens = Math.max(0, oldWb.cacheReadTokens - (Number(prev.cacheReadTokens) || 0));
+        oldWb.outputTokens = Math.max(0, oldWb.outputTokens - (Number(prev.outputTokens) || 0));
+        oldWb.totalTokens = Math.max(0, oldWb.totalTokens - (Number(prev.totalTokens) || 0));
+        oldWb.estimatedCostUsd = Math.max(0, oldWb.estimatedCostUsd - (Number(prev.estimatedCostUsd) || 0));
+        if (oldWb.conversationCount === 0 && oldWb.callCount === 0) byWsMap.delete(prevWsName);
+      }
+    }
     let wb = byWsMap.get(wsName);
     if (!wb) {
-      wb = {
-        workspaceName: wsName, workspacePath: "", conversationCount: 0, subagentCount: 0, callCount: 0,
-        inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, totalTokens: 0, cacheHitRate: 0,
-        estimatedCostUsd: 0, lastActiveAt: projected.lastModifiedAt || "", shareOfTotalTokens: 0,
-      };
+      wb = { workspaceName: wsName, workspacePath: "", conversationCount: 0, subagentCount: 0, callCount: 0, inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, totalTokens: 0, cacheHitRate: 0, estimatedCostUsd: 0, lastActiveAt: projected.lastModifiedAt || "", shareOfTotalTokens: 0 };
       byWsMap.set(wsName, wb);
     }
-    if (isNew) {
-      wb.conversationCount += 1;
-      if (projected.parentConversationId) wb.subagentCount += 1;
+    if (isNew || movedWs) { wb.conversationCount += 1; if (projected.parentConversationId) wb.subagentCount += 1; }
+    if (movedWs) {
+      wb.callCount += Number(projected.callCount) || 0; wb.inputTokens += Number(projected.inputTokens) || 0;
+      wb.cacheReadTokens += Number(projected.cacheReadTokens) || 0; wb.outputTokens += Number(projected.outputTokens) || 0;
+      wb.totalTokens += Number(projected.totalTokens) || 0; wb.estimatedCostUsd += Number(projected.estimatedCostUsd) || 0;
+    } else {
+      wb.callCount += dCalls; wb.inputTokens += dInp; wb.cacheReadTokens += dCr; wb.outputTokens += dOut;
+      wb.totalTokens += dTot; wb.estimatedCostUsd += dCost;
     }
-    wb.callCount += dCalls; wb.inputTokens += dInp; wb.cacheReadTokens += dCr; wb.outputTokens += dOut;
-    wb.totalTokens += dTot; wb.estimatedCostUsd += dCost;
     if ((projected.lastModifiedAt || "") > (wb.lastActiveAt || "")) wb.lastActiveAt = projected.lastModifiedAt;
 
     // sources card
     let srcCard = sourcesMap.get(target.id);
     if (!srcCard) {
-      srcCard = {
-        id: target.id, label: target.label, kind: target.kind || "custom", dataDir: "", exists: true,
-        conversationCount: 0, callCount: 0, totalTokens: 0, todayTotalTokens: 0, todayEstimatedCostUsd: 0,
-        estimatedCostUsd: 0, cacheHitRate: 0, lastActiveAt: "",
-        ...(target.accountKey ? { accountKey: target.accountKey } : {}),
-        ...(peerQuotaBySource.get(target.id) ? { weeklyQuota: peerQuotaBySource.get(target.id) } : {}),
-      };
+      srcCard = { id: target.id, label: target.label, kind: target.kind || "custom", dataDir: "", exists: true, conversationCount: 0, callCount: 0, totalTokens: 0, todayTotalTokens: 0, todayEstimatedCostUsd: 0, estimatedCostUsd: 0, cacheHitRate: 0, lastActiveAt: "", ...(target.accountKey ? { accountKey: target.accountKey } : {}), ...(peerQuotaBySource.get(target.id) ? { weeklyQuota: peerQuotaBySource.get(target.id) } : {}) };
       sourcesMap.set(target.id, srcCard);
     }
     if (isNew) srcCard.conversationCount = (srcCard.conversationCount || 0) + 1;
-    srcCard.callCount = (srcCard.callCount || 0) + dCalls;
-    srcCard.totalTokens = (srcCard.totalTokens || 0) + dTot;
-    srcCard.todayTotalTokens = (srcCard.todayTotalTokens || 0) + dTodayTok;
-    srcCard.todayEstimatedCostUsd = (srcCard.todayEstimatedCostUsd || 0) + dTodayCost;
+    srcCard.callCount = (srcCard.callCount || 0) + dCalls; srcCard.totalTokens = (srcCard.totalTokens || 0) + dTot;
+    srcCard.todayTotalTokens = (srcCard.todayTotalTokens || 0) + dTodayTok; srcCard.todayEstimatedCostUsd = (srcCard.todayEstimatedCostUsd || 0) + dTodayCost;
     srcCard.estimatedCostUsd = (srcCard.estimatedCostUsd || 0) + dCost;
     if ((projected.lastModifiedAt || "") > (srcCard.lastActiveAt || "")) srcCard.lastActiveAt = projected.lastModifiedAt;
-    void prev;
   }
 
   const grandPrompt = (totals.inputTokens || 0) + (totals.cacheReadTokens || 0);
   totals.cacheHitRate = grandPrompt > 0 ? (totals.cacheReadTokens || 0) / grandPrompt : 0;
   const grandTotal = totals.totalTokens || 0;
-
-  const byModel = [...byModelMap.values()]
-    .map((m) => {
-      const p = m.inputTokens + m.cacheReadTokens;
-      return { ...m, cacheHitRate: p > 0 ? m.cacheReadTokens / p : 0, shareOfTotalTokens: grandTotal > 0 ? m.totalTokens / grandTotal : 0 };
-    })
-    .sort((a, b) => b.totalTokens - a.totalTokens);
-
-  const byWorkspace = [...byWsMap.values()]
-    .map((w) => {
-      const p = w.inputTokens + w.cacheReadTokens;
-      return { ...w, cacheHitRate: p > 0 ? w.cacheReadTokens / p : 0, shareOfTotalTokens: grandTotal > 0 ? w.totalTokens / grandTotal : 0 };
-    })
-    .sort((a, b) => b.totalTokens - a.totalTokens);
+  const byModel = [...byModelMap.values()].filter((m) => m.callCount > 0 || m.totalTokens > 0).map((m) => { const p = m.inputTokens + m.cacheReadTokens; return { ...m, cacheHitRate: p > 0 ? m.cacheReadTokens / p : 0, shareOfTotalTokens: grandTotal > 0 ? m.totalTokens / grandTotal : 0 }; }).sort((a, b) => b.totalTokens - a.totalTokens);
+  const byWorkspace = [...byWsMap.values()].map((w) => { const p = w.inputTokens + w.cacheReadTokens; return { ...w, cacheHitRate: p > 0 ? w.cacheReadTokens / p : 0, shareOfTotalTokens: grandTotal > 0 ? w.totalTokens / grandTotal : 0 }; }).sort((a, b) => b.totalTokens - a.totalTokens);
 
   const dailyTrend = [...dayMap.values()]
-    .map((b) => ({ ...b, models: b.models.sort((a, c) => c.estimatedCostUsd - a.estimatedCostUsd) }))
+    .map((b) => ({ ...b, models: b.models.filter((x) => x.callCount > 0 || x.totalTokens > 0).sort((a, c) => c.estimatedCostUsd - a.estimatedCostUsd) }))
+    .filter((b) => b.callCount > 0 || b.totalTokens > 0)
     .sort((a, b) => a.bucketKey.localeCompare(b.bucketKey));
 
   const conversations = [...convMap.values()].sort((a, b) => (b.lastModifiedAt || "").localeCompare(a.lastModifiedAt || ""));
 
   let callTimeline = baseView.callTimeline || [];
-  if (extraTimeline.length > 0) {
-    const mergedTl = [...callTimeline, ...extraTimeline].sort((a, b) => (a.timestamp || "").localeCompare(b.timestamp || ""));
-    let cum = 0;
+  if (extraTimeline.length > 0 || removedTimelineNodes.size > 0) {
+    const firstBase = callTimeline[0];
+    const seqOffset = firstBase && Number(firstBase.seq) > 1 ? Number(firstBase.seq) - 1 : 0;
+    const baseCum0 = Number(firstBase?.cumulativeTokens) || 0, baseTok0 = Number(firstBase?.totalTokens) || 0;
+    const cumOffset = firstBase && baseCum0 > baseTok0 ? baseCum0 - baseTok0 : 0;
+    const familyKey = (mn) => String(mn || "Unknown Model").replace(/\s*\([^)]*\)\s*$/g, "").trim().toLowerCase();
     const perModel = new Map();
+    for (const n of callTimeline) {
+      const fk = familyKey(n.modelName);
+      if (perModel.has(fk)) continue;
+      const mc = Number(n.modelCumulativeTokens) || 0, nt = Number(n.totalTokens) || 0;
+      perModel.set(fk, mc > nt ? mc - nt : 0);
+    }
+    if (seqOffset > 0) {
+      const seenInTl = new Set(perModel.keys());
+      for (const m of baseView.byModel || []) {
+        const fk = familyKey(m.modelName);
+        if (!seenInTl.has(fk)) perModel.set(fk, (perModel.get(fk) || 0) + (Number(m.totalTokens) || 0));
+      }
+    }
+    const keptTl = removedTimelineNodes.size > 0 ? callTimeline.filter((n) => !removedTimelineNodes.has(n)) : callTimeline;
+    const mergedTl = [...keptTl, ...extraTimeline].sort((a, b) => (a.timestamp || "").localeCompare(b.timestamp || "") || (a.conversationId || "").localeCompare(b.conversationId || "") || (Number(a.callIndex) || 0) - (Number(b.callIndex) || 0));
+    let cum = cumOffset;
     callTimeline = mergedTl.map((n, i) => {
-      const t = Number(n.totalTokens) || 0;
+      const t = Number(n.totalTokens) || 0, fk = familyKey(n.modelName);
       cum += t;
-      const mc = (perModel.get(n.modelName) || 0) + t;
-      perModel.set(n.modelName, mc);
-      return { ...n, seq: i + 1, cumulativeTokens: cum, modelCumulativeTokens: mc };
+      const mc = (perModel.get(fk) || 0) + t;
+      perModel.set(fk, mc);
+      return { ...n, seq: seqOffset + i + 1, cumulativeTokens: cum, modelCumulativeTokens: mc };
     });
   }
 
   const sources = [...sourcesMap.values()].sort((a, b) => (b.estimatedCostUsd || 0) - (a.estimatedCostUsd || 0) || (b.totalTokens || 0) - (a.totalTokens || 0));
   const peerSuffix = latestPeerSync ? ` · +${peers.length}台副机 (${formatBjClock(latestPeerSync)})` : ` · +${peers.length}台副机`;
-  const nextHealth = baseView.health
-    ? { ...baseView.health, dataDir: `${baseView.health.dataDir || "云端直合镜像"}${peerSuffix}` }
-    : baseView.health;
+  const nextHealth = baseView.health ? { ...baseView.health, dataDir: `${baseView.health.dataDir || "云端直合镜像"}${peerSuffix}` } : baseView.health;
+
+  let nextQuotaWindow = baseView.quotaWindow;
+  if (baseView.quotaWindow) {
+    const patch = {};
+    if (isPeerOnlyShell) {
+      const pMeta = buildPeerCyclesAndActive();
+      patch.active7dTokens = pMeta.cur7dTok;
+      if (pMeta.cur7dEndIso) patch.active7dResetsAt = pMeta.cur7dEndIso;
+      patch.active5hTokens = peer5h.activeTokens;
+      if (peer5h.resetsAtIso) patch.active5hResetsAt = peer5h.resetsAtIso;
+      patch.available7dCycles = pMeta.rows;
+    } else {
+      if (dActive7dTok !== 0) patch.active7dTokens = Math.max(0, (Number(baseView.quotaWindow.active7dTokens) || 0) + dActive7dTok);
+      if (hasBase5h && dActive5hTok !== 0) patch.active5hTokens = Math.max(0, (Number(baseView.quotaWindow.active5hTokens) || 0) + dActive5hTok);
+      else if (!hasBase5h && peer5h.activeTokens > 0) {
+        patch.active5hTokens = (Number(baseView.quotaWindow.active5hTokens) || 0) + peer5h.activeTokens;
+        if (peer5h.resetsAtIso) patch.active5hResetsAt = peer5h.resetsAtIso;
+      }
+    }
+    if (usedIdleFallbackWindow && (additions.length > 0 || hasLiveQuotaUpdates)) {
+      if (Number.isFinite(usedOfficialResetMs)) {
+        patch.windowStart = new Date(usedOfficialResetMs - SEVEN_DAYS_MS).toISOString();
+        patch.windowEnd = new Date(usedOfficialResetMs).toISOString();
+        patch.resetsInMs = Math.max(0, usedOfficialResetMs - nowMs);
+        patch.active7dResetsAt = patch.windowEnd;
+      } else if (additions.length > 0 && Number.isFinite(winStartMs) && Number.isFinite(winEndMs)) {
+        patch.windowStart = new Date(winStartMs).toISOString(); patch.windowEnd = new Date(winEndMs).toISOString();
+        if (qwMode === "5h" || qwMode === "7d") patch.resetsInMs = Math.max(0, winEndMs - nowMs);
+      }
+      if (additions.length > 0) { patch.isIdleReset = false; patch.hasWindow = true; }
+      else if (patch.windowStart) patch.hasWindow = true;
+    }
+    if (Object.keys(patch).length > 0) nextQuotaWindow = { ...baseView.quotaWindow, ...patch };
+  }
 
   return {
     ...baseView,
-    health: nextHealth,
-    totals,
-    byModel,
-    byWorkspace,
-    dailyTrend,
-    conversations,
-    callTimeline,
-    availableWorkspaces: [...availWs].sort(),
-    availableModels: [...availModels].sort(),
-    sources,
+    ...(nextQuotaWindow !== baseView.quotaWindow ? { quotaWindow: nextQuotaWindow } : {}),
+    health: nextHealth, totals, byModel, byWorkspace, dailyTrend, conversations, callTimeline,
+    availableWorkspaces: [...availWs].sort(), availableModels: [...availModels].sort(), sources,
     ...(mergedLiveQuota ? { liveQuota: mergedLiveQuota } : {}),
   };
 }
 
-/** 为副机独有账号构造空视图壳，保留主视图周期边界与全量账号卡片列表 */
-export function buildEmptyPeerViewShell(templateView, allSources, syncLabel) {
-  return {
+/** 为副机独有账号构造空视图壳，剥离主机周期重置与配额信息，支持显式 requestedCycle（含 window:<start>:<end>）。 */
+export function buildEmptyPeerViewShell(templateView, allSources, syncLabel, requestedCycle = "") {
+  const tplQw = templateView?.quotaWindow;
+  const reqMode = (requestedCycle || "").trim();
+  const mode = reqMode || String(tplQw?.mode || "all").trim();
+  const winMatch = /^window:(\d+):(\d+)$/.exec(mode);
+  const reqStart = winMatch ? Number(winMatch[1]) : NaN;
+  const reqEnd = winMatch ? Number(winMatch[2]) : NaN;
+  const hasExplicitWin = Number.isFinite(reqStart) && Number.isFinite(reqEnd) && reqEnd > reqStart;
+  const keepCal = !hasExplicitWin && (mode === "today" || mode.startsWith("window:"));
+  const out = {
     ...templateView,
     health: { ...(templateView?.health || {}), dataDir: syncLabel },
+    ...(tplQw ? {
+      quotaWindow: {
+        ...tplQw, mode,
+        windowStart: hasExplicitWin ? new Date(reqStart).toISOString() : (keepCal ? tplQw.windowStart || "" : ""),
+        windowEnd: hasExplicitWin ? new Date(reqEnd).toISOString() : (keepCal ? tplQw.windowEnd || "" : ""),
+        hasWindow: hasExplicitWin ? true : (keepCal ? Boolean(tplQw.hasWindow) : false),
+        isIdleReset: hasExplicitWin ? false : (keepCal ? Boolean(tplQw.isIdleReset) : true),
+        resetsInMs: 0, active5hTokens: 0, active5hResetsAt: "", active7dTokens: 0, active7dResetsAt: "",
+        available7dCycles: [],
+      },
+    } : {}),
     totals: {
       conversationCount: 0, subagentCount: 0, callCount: 0,
       inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, thinkingTokens: 0, responseTokens: 0, totalTokens: 0,
@@ -435,6 +755,8 @@ export function buildEmptyPeerViewShell(templateView, allSources, syncLabel) {
     availableWorkspaces: [], availableModels: [],
     sources: allSources || [],
   };
+  delete out.liveQuota;
+  return out;
 }
 
 /** 合并副机账号状态到 /api/sources 列表（补充独有账号卡片并择新合并 weeklyQuota） */

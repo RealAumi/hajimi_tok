@@ -51,7 +51,8 @@ export interface ConversationUsageSummary {
   archived: boolean; // 是否已归档
   status: string; // 会话状态
   createdAt: string; // 首次活动时间（ISO-8601）
-  lastModifiedAt: string; // 最近更新时间（ISO-8601）
+  lastModifiedAt: string; // 最近更新时间（ISO-8601，按周期过滤时为窗内末步时间）
+  sourceUpdatedAt?: string; // 原始完整会话最近修订时间（ISO-8601，用于跨机同调用数版本比较）
   models: string[]; // 该会话使用过的可读模型列表
   primaryModel: string; // 消耗 Token 最多的主模型名称
   callCount: number; // LLM 调用总次数

@@ -202,13 +202,56 @@ function hasAgyCli(agyDir = AGY_CLI_DIR) {
   }
 }
 
-/** 判断现有 settings.statusLine 是否严格属于本桥接脚本 */
-function isOwnedStatusLineConfig(existing, expectedCmd) {
+const SHELL_META_RE = /&&|\|\||[;|`<>\r\n]|\$\(/;
+
+function splitSimpleCommand(cmd) {
+  const tokens = [];
+  let cur = "";
+  let quote = "";
+  for (let i = 0; i < cmd.length; i += 1) {
+    const ch = cmd[i];
+    if (quote) {
+      if (ch === quote) quote = "";
+      else cur += ch;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (cur) {
+        tokens.push(cur);
+        cur = "";
+      }
+    } else {
+      cur += ch;
+    }
+  }
+  if (quote) return null;
+  if (cur) tokens.push(cur);
+  return tokens;
+}
+
+function isBareOwnedBridgeCommand(cmd) {
+  if (!cmd || SHELL_META_RE.test(cmd)) return false;
+  const tokens = splitSimpleCommand(cmd);
+  if (!tokens || tokens.length < 2) return false;
+  const binName = path.basename(tokens[0].replaceAll("\\", "/"));
+  const scriptName = path.basename(tokens[1].replaceAll("\\", "/"));
+  if (!/^node(\.exe)?$/i.test(binName) || scriptName !== "statusline-bridge.mjs") return false;
+  const rest = tokens.slice(2);
+  if (rest.length === 0) return true;
+  if (rest.length === 1 && rest[0].startsWith("--output=") && rest[0].length > "--output=".length) return true;
+  if (rest.length === 2 && rest[0] === "--output" && Boolean(rest[1])) return true;
+  return false;
+}
+
+/** 判断现有 settings.statusLine 是否严格属于本桥接脚本（允许升级旧 Node 路径的纯脚本调用） */
+export function isOwnedStatusLineConfig(existing, expectedCmd) {
   if (existing === undefined) return true;
   if (!existing || typeof existing !== "object" || Array.isArray(existing)) return false;
   const keys = Object.keys(existing);
   if (keys.some((k) => !OWNED_STATUSLINE_KEYS.has(k))) return false;
-  return typeof existing.command === "string" && existing.command.trim() === expectedCmd;
+  if (typeof existing.command !== "string") return false;
+  const cmd = existing.command.trim();
+  return cmd === expectedCmd || isBareOwnedBridgeCommand(cmd);
 }
 
 /** 在检测到本机存在 agy CLI 且未占用自定义 statusLine 时，无侵入注册官方 statusLine 桥接配置 */
@@ -351,10 +394,10 @@ async function ingestFromStdin() {
   mergeLiveQuotaFile(LIVE_QUOTA_PATH, incomingPools, accountEmail);
 }
 
-/** 解析本机 T3 Code Antigravity 实例列表（供 --login 按账号名或 sourceId 定位隔离 GEMINI_HOME） */
-function listT3AntigravityProfiles() {
-  const t3Root = process.env.T3_USERDATA_DIR?.trim() || path.join(os.homedir(), ".t3", "userdata");
-  const stateRoot = process.env.AGY_STATE_DIR?.trim() || path.join(os.homedir(), ".hamiji-sta");
+/** 解析本机 T3 Code Antigravity 实例列表（供 --login 按账号名或 sourceId 定位隔离 GEMINI_HOME，slug 消歧与 server/sources.ts 保持一致） */
+export function listT3AntigravityProfiles(options = {}) {
+  const t3Root = options.t3Root || process.env.T3_USERDATA_DIR?.trim() || path.join(os.homedir(), ".t3", "userdata");
+  const stateRoot = options.stateRoot || process.env.AGY_STATE_DIR?.trim() || path.join(os.homedir(), ".hamiji-sta");
   const settingsPath = path.join(t3Root, "settings.json");
   const providersDir = path.join(t3Root, "providers", "antigravity");
   const labelMap = new Map();
@@ -374,21 +417,41 @@ function listT3AntigravityProfiles() {
     }
   }
   if (!fs.existsSync(providersDir)) return [];
-  const out = [];
-  for (const ent of fs.readdirSync(providersDir, { withFileTypes: true })) {
-    if (!ent.isDirectory()) continue;
+  const entries = fs
+    .readdirSync(providersDir, { withFileTypes: true })
+    .filter((ent) => ent.isDirectory())
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const candidates = [];
+  const rawSlugCounts = new Map();
+  for (const ent of entries) {
     const profileDir = path.join(providersDir, ent.name);
-    if (!fs.existsSync(path.join(profileDir, "antigravity-acp"))) continue;
+    const acpDir = path.join(profileDir, "antigravity-acp");
+    if (!fs.existsSync(acpDir) || !fs.statSync(acpDir).isDirectory()) continue;
     const meta = labelMap.get(ent.name);
     const id = `t3:${meta?.instanceKey || ent.name.slice(0, 8)}`;
-    const slug = id.replace(/[^a-zA-Z0-9_-]+/g, "_").replace(/^_+|_+$/g, "") || "source";
-    out.push({
+    const rawSlug = id.replace(/[^a-zA-Z0-9_-]+/g, "_").replace(/^_+|_+$/g, "") || "source";
+    const lowerRawSlug = rawSlug.toLowerCase();
+    rawSlugCounts.set(lowerRawSlug, (rawSlugCounts.get(lowerRawSlug) || 0) + 1);
+    candidates.push({
+      entName: ent.name,
       id,
       label: meta?.label || `T3 (${ent.name.slice(0, 8)})`,
       profileDir,
-      liveQuotaPath: path.join(stateRoot, "sources", slug, "live-quota.json"),
+      rawSlug,
+      lowerRawSlug,
     });
   }
+  const out = candidates.map((c) => {
+    const count = rawSlugCounts.get(c.lowerRawSlug) || 0;
+    const needsSuffix = count > 1 || c.rawSlug !== c.id.replace(":", "_");
+    const finalSlug = needsSuffix ? `${c.rawSlug}_${c.entName.slice(0, 8)}` : c.rawSlug;
+    return {
+      id: c.id,
+      label: c.label,
+      profileDir: c.profileDir,
+      liveQuotaPath: path.join(stateRoot, "sources", finalSlug, "live-quota.json"),
+    };
+  });
   out.sort((a, b) => a.id.localeCompare(b.id));
   return out;
 }
@@ -486,11 +549,16 @@ function runIsolatedAccountLogin(targetArg) {
   delete loginEnv.AGY_ACP_FORCE_FILE_STORAGE;
 
   console.log(`\n即将以隔离文件存储模式为「${hit.label}」(${hit.id}) 完成 agy CLI Google 授权（绝不影响系统钥匙串主账号）。\n`);
-  spawnSync(agyBin, ["acp", "--login", "--gemini-dir", hit.profileDir, "--app-data-dir", "antigravity-cli"], {
+  const loginRes = spawnSync(agyBin, ["acp", "--login", "--gemini-dir", hit.profileDir, "--app-data-dir", "antigravity-cli"], {
     cwd: os.tmpdir(),
     env: loginEnv,
     stdio: "inherit",
   });
+  if (loginRes.status !== 0) {
+    console.error(`\n· 登录未完成或已取消（exit=${loginRes.status ?? loginRes.signal ?? "unknown"}），已中止配额同步验证。`);
+    process.exitCode = 1;
+    return;
+  }
 
   const syncEnv = { ...loginEnv, HOME: virtualHome };
   delete syncEnv.GEMINI_HOME;

@@ -120,6 +120,19 @@ function getCalibratedAnchors(): {
   };
 }
 
+/** 单个配额池的起止毫秒区间 */
+export interface PoolWindowRange {
+  startMs: number;
+  endMs: number;
+}
+
+/** 按配额池覆写的周期时间窗（null 表示该池在目标周期内无有效窗口） */
+export interface PoolWindowsOverride {
+  claude?: PoolWindowRange | null;
+  gemini?: PoolWindowRange | null;
+  other?: PoolWindowRange | null;
+}
+
 /** 单个推算配额周期块 */
 export interface CycleBlock {
   startMs: number; // 周期起点毫秒时间戳
@@ -231,10 +244,12 @@ export function computeQuotaCycleWindow(
   days: number | undefined,
   nowMs: number,
   useCalibration: boolean,
-  registeredResets: QuotaResetEvent[] = []
+  registeredResets: QuotaResetEvent[] = [],
+  poolWindowsOverride?: PoolWindowsOverride
 ): {
   quotaWindow: QuotaCycleInfo;
   stepTimeFilter: ((modelName: string, modelId: string, tsMs: number) => boolean) | null;
+  poolWindows?: PoolWindowsOverride;
 } {
   // 0. 按配额池分别收集全工作区调用序列（常规全量/双池查询直接复用 WeakMap 预排序索引）
   const trimmedNeedle = modelQuery.trim().toLowerCase();
@@ -435,9 +450,8 @@ export function computeQuotaCycleWindow(
 
   if (mode === "today") {
     const d = new Date(nowMs);
-    d.setHours(0, 0, 0, 0);
-    const startMs = d.getTime();
-    const endMs = startMs + 86_400_000;
+    const startMs = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+    const endMs = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime();
     return {
       quotaWindow: {
         mode,
@@ -504,16 +518,41 @@ export function computeQuotaCycleWindow(
     };
   }
 
-  const rClaude = rangeForPool(claude5h, claude7d);
-  const rGemini = rangeForPool(gemini5h, gemini7d);
-  const rOther = rangeForPool(other5h, other7d);
-  const selectedRanges = activePools.map((p) => rangeForPool(p.c5, p.c7));
+  const toOverrideRange = (r: PoolWindowRange | null | undefined) =>
+    r && Number.isFinite(r.startMs) && Number.isFinite(r.endMs) && r.endMs > r.startMs
+      ? { startMs: r.startMs, endMs: r.endMs, isIdleReset: false }
+      : { startMs: 0, endMs: 0, isIdleReset: mode === "5h" || mode === "7d" };
+  const rClaude = poolWindowsOverride ? toOverrideRange(poolWindowsOverride.claude) : rangeForPool(claude5h, claude7d);
+  const rGemini = poolWindowsOverride ? toOverrideRange(poolWindowsOverride.gemini) : rangeForPool(gemini5h, gemini7d);
+  const rOther = poolWindowsOverride
+    ? poolWindowsOverride.other !== undefined
+      ? toOverrideRange(poolWindowsOverride.other)
+      : (() => {
+          const valid = [rClaude, rGemini].filter((r) => r.endMs > r.startMs);
+          return valid.length > 0
+            ? {
+                startMs: Math.min(...valid.map((r) => r.startMs)),
+                endMs: Math.max(...valid.map((r) => r.endMs)),
+                isIdleReset: false,
+              }
+            : { startMs: 0, endMs: 0, isIdleReset: mode === "5h" || mode === "7d" };
+        })()
+    : rangeForPool(other5h, other7d);
+  const selectedRanges = poolWindowsOverride
+    ? needle === "pool:claude"
+      ? [rClaude]
+      : needle === "pool:gemini"
+        ? [rGemini]
+        : [rClaude, rGemini, ...(rOther.endMs > rOther.startMs ? [rOther] : [])]
+    : activePools.map((p) => rangeForPool(p.c5, p.c7));
   const nonEmpty = selectedRanges.filter((r) => r.endMs > r.startMs);
   const isIdleReset = (mode === "5h" || mode === "7d") && nonEmpty.length === 0;
   const minStart = nonEmpty.length > 0 ? Math.min(...nonEmpty.map((r) => r.startMs)) : 0;
   const minEnd = nonEmpty.length > 0 ? Math.min(...nonEmpty.map((r) => r.endMs)) : 0;
   const resetsInMs =
     (mode === "5h" || mode === "7d") && nonEmpty.length > 0 ? Math.max(0, minEnd - nowMs) : 0;
+  const toOptRange = (r: { startMs: number; endMs: number }): PoolWindowRange | null =>
+    r.endMs > r.startMs ? { startMs: r.startMs, endMs: r.endMs } : null;
 
   return {
     quotaWindow: {
@@ -529,6 +568,11 @@ export function computeQuotaCycleWindow(
       active7dResetsAt,
       available7dCycles,
     },
+    poolWindows: {
+      claude: toOptRange(rClaude),
+      gemini: toOptRange(rGemini),
+      other: toOptRange(rOther),
+    },
     stepTimeFilter: (modelName, modelId, tsMs) => {
       const r = matchesModelQuery(modelName, modelId, "pool:claude")
         ? rClaude
@@ -538,4 +582,25 @@ export function computeQuotaCycleWindow(
       return r.endMs > r.startMs && tsMs >= r.startMs && tsMs < r.endMs;
     },
   };
+}
+
+/** 提取合并视角下 5h / prev-5h 各配额池的全局时间窗，供多账号卡片按池对齐切分 */
+export function computePerPoolQuotaRanges(
+  allDetails: ConversationDetail[],
+  modelQuery: string,
+  mode: "5h" | "prev-5h",
+  nowMs: number,
+  useCalibration: boolean,
+  registeredResets: QuotaResetEvent[] = []
+): PoolWindowsOverride {
+  const { poolWindows } = computeQuotaCycleWindow(
+    allDetails,
+    modelQuery,
+    mode,
+    undefined,
+    nowMs,
+    useCalibration,
+    registeredResets
+  );
+  return poolWindows ?? { claude: null, gemini: null, other: null };
 }

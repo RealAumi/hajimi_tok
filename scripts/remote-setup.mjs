@@ -23,7 +23,7 @@ const BUNDLE_ROOT = path.join(os.homedir(), ".mitok-remote-bundle");
 const LAUNCHD_LABEL = process.env.MITOK_PUSHER_LABEL || "com.mitok.remote-pusher";
 const PLIST_PATH = path.join(os.homedir(), "Library", "LaunchAgents", `${LAUNCHD_LABEL}.plist`);
 
-function loadEnv(filePath) {
+export function loadEnv(filePath) {
   if (!fs.existsSync(filePath)) return {};
   const out = {};
   for (const line of fs.readFileSync(filePath, "utf8").split(/\r?\n/)) {
@@ -31,24 +31,82 @@ function loadEnv(filePath) {
     if (!t || t.startsWith("#")) continue;
     const eq = t.indexOf("=");
     if (eq <= 0) continue;
-    out[t.slice(0, eq).trim()] = t.slice(eq + 1).trim();
+    let val = t.slice(eq + 1).trim();
+    if (val.length >= 2 && ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'")))) {
+      val = val.slice(1, -1);
+    }
+    out[t.slice(0, eq).trim()] = val;
   }
   return out;
 }
 
-function writeSecretEnv(filePath, entries) {
+function writeSecretEnv(filePath, entries, footerComments = []) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
   const lines = Object.entries(entries)
     .filter(([, v]) => v !== undefined && v !== null && String(v).trim() !== "")
     .map(([k, v]) => `${k}=${String(v).trim()}`);
+  for (const comment of footerComments) lines.push(comment);
   fs.writeFileSync(filePath, `${lines.join("\n")}\n`, { mode: 0o600 });
   fs.chmodSync(filePath, 0o600);
+}
+
+const SECRET_FLAG_RE = /^--(set-env-vars|update-env-vars|env-vars-file|token|password|secret)$/i;
+const SECRET_FLAG_EQ_RE = /^(--(?:set-env-vars|update-env-vars|env-vars-file|token|password|secret)=).*/i;
+
+function redactCliArgs(args) {
+  const out = [];
+  let maskNext = false;
+  for (const a of args) {
+    const s = String(a);
+    if (maskNext) {
+      out.push("<redacted>");
+      maskNext = false;
+    } else if (SECRET_FLAG_EQ_RE.test(s)) {
+      out.push(s.replace(SECRET_FLAG_EQ_RE, "$1<redacted>"));
+    } else if (SECRET_FLAG_RE.test(s)) {
+      out.push(s);
+      maskNext = true;
+    } else if (/(?:VIEW_PASSWORD|PUSH_TOKEN|COOKIE_SECRET)=/.test(s)) {
+      out.push("<redacted>");
+    } else {
+      out.push(s);
+    }
+  }
+  return out;
+}
+
+export function formatGcloudEnvVarsYaml(entries) {
+  return `${Object.entries(entries)
+    .filter(([, v]) => v !== undefined && v !== null)
+    .map(([k, v]) => `${k}: ${JSON.stringify(String(v))}`)
+    .join("\n")}\n`;
+}
+
+export function shellSingleQuote(value) {
+  return `'${String(value).replaceAll("'", "'\\''")}'`;
+}
+
+export function parseVpsSshTarget(sshTarget) {
+  const trimmed = String(sshTarget || "").trim();
+  const colon = trimmed.indexOf(":");
+  if (colon <= 0) {
+    throw new Error(`VPS_SSH_TARGET 格式应为 user@host:/opt/mitok-board，当前值：${trimmed}`);
+  }
+  const hostSpec = trimmed.slice(0, colon).trim();
+  const remoteDir = trimmed.slice(colon + 1).trim();
+  if (!hostSpec || hostSpec.startsWith("-")) {
+    throw new Error(`无效的 SSH 主机目标（禁止以 - 开头）：${hostSpec}`);
+  }
+  if (!remoteDir) {
+    throw new Error(`VPS_SSH_TARGET 缺少远程目录：${trimmed}`);
+  }
+  return { hostSpec, remoteDir };
 }
 
 function runInherited(cmd, args, cwd = REPO_ROOT) {
   const res = spawnSync(cmd, args, { cwd, stdio: "inherit" });
   if (res.status !== 0) {
-    throw new Error(`命令执行失败：${cmd} ${args.join(" ")} (exit=${res.status ?? "null"})`);
+    throw new Error(`命令执行失败：${cmd} ${redactCliArgs(args).join(" ")} (exit=${res.status ?? "null"})`);
   }
 }
 
@@ -63,7 +121,7 @@ function copyDirClean(srcDir, dstDir) {
   fs.cpSync(srcDir, dstDir, { recursive: true });
 }
 
-function buildAndStageBundle(mode, extraServerEnv = null) {
+function buildAndStageBundle(mode, extraServerEnv = null, envComments = []) {
   console.log("\n[1/3] 构建最新 MiTok 前端静态产物 (dist/)...");
   runInherited("npm", ["run", "build"], REPO_ROOT);
 
@@ -76,7 +134,7 @@ function buildAndStageBundle(mode, extraServerEnv = null) {
   copyDirClean(path.join(REPO_ROOT, "dist"), path.join(stageDir, "dist"));
 
   if (extraServerEnv) {
-    writeSecretEnv(path.join(stageDir, ".env.remote"), extraServerEnv);
+    writeSecretEnv(path.join(stageDir, ".env.remote"), extraServerEnv, envComments);
   }
   console.log(`[2/3] 已生成仓库外脱敏部署包：${stageDir}`);
   return stageDir;
@@ -96,25 +154,33 @@ function deployGcpFromConfig(cfg) {
 
   const stageDir = buildAndStageBundle("cloudrun");
   console.log(`\n[3/3] 正在部署至 GCP Cloud Run (${project} / ${region} / ${service})...`);
-  const envVars = [
-    `VIEW_PASSWORD=${cfg.VIEW_PASSWORD}`,
-    `PUSH_TOKEN=${cfg.PUSH_TOKEN}`,
-    `COOKIE_SECRET=${cfg.COOKIE_SECRET}`,
-    `GCS_BUCKET=${bucket}`,
-    `GCS_OBJECT=${cfg.GCS_OBJECT || "snapshot-full.json.gz"}`,
-  ].join(",");
-
-  runInherited("gcloud", [
-    "run", "deploy", service,
-    "--source", stageDir,
-    "--region", region,
-    "--project", project,
-    "--allow-unauthenticated",
-    "--min-instances=0",
-    "--max-instances=2",
-    "--memory=512Mi",
-    `--set-env-vars=${envVars}`,
-  ]);
+  const envTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mitok-gcp-env-"));
+  fs.chmodSync(envTmpDir, 0o700);
+  const envFile = path.join(envTmpDir, "env.yaml");
+  const envYaml = formatGcloudEnvVarsYaml({
+    VIEW_PASSWORD: cfg.VIEW_PASSWORD,
+    PUSH_TOKEN: cfg.PUSH_TOKEN,
+    COOKIE_SECRET: cfg.COOKIE_SECRET,
+    GCS_BUCKET: bucket,
+    GCS_OBJECT: cfg.GCS_OBJECT || "snapshot-full.json.gz",
+  });
+  try {
+    fs.writeFileSync(envFile, envYaml, { encoding: "utf8", mode: 0o600 });
+    fs.chmodSync(envFile, 0o600);
+    runInherited("gcloud", [
+      "run", "deploy", service,
+      "--source", stageDir,
+      "--region", region,
+      "--project", project,
+      "--allow-unauthenticated",
+      "--min-instances=0",
+      "--max-instances=2",
+      "--memory=512Mi",
+      `--env-vars-file=${envFile}`,
+    ]);
+  } finally {
+    fs.rmSync(envTmpDir, { recursive: true, force: true });
+  }
 
   const url = execFileSync(
     "gcloud",
@@ -135,30 +201,68 @@ function deployGcpFromConfig(cfg) {
   return url;
 }
 
+const SHELL_SAFE_PATH_RE = /^[a-zA-Z0-9._/@:+-]+$/;
+const VPS_TRUST_PROXY_HINT = "# TRUST_PROXY=1  # 若经 Caddy/Nginx 等可信反代转发，请取消注释以按真实客户端 IP 限流";
+
+export function detectRsyncProtectArgs() {
+  try {
+    const out = execFileSync("rsync", ["--help"], {
+      encoding: "utf8",
+      timeout: 2000,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    return /--(?:protect|secluded)-args|\B-s,\s*--protect-args/.test(out);
+  } catch {
+    return false;
+  }
+}
+
+export function buildVpsDeployCommands(stageDir, sshTarget, options = {}) {
+  const { hostSpec, remoteDir } = parseVpsSshTarget(sshTarget);
+  const quotedRemoteDir = shellSingleQuote(remoteDir);
+  const trimmedRemoteDir = remoteDir.replace(/\/+$/, "");
+  const normalizedRemoteDir = trimmedRemoteDir ? `${trimmedRemoteDir}/` : "/";
+  const rsyncProtectArgs = options.rsyncProtectArgs ?? detectRsyncProtectArgs();
+  const rsyncArgs = rsyncProtectArgs
+    ? ["-az", "-s", "--delete", "--exclude=data/", `${stageDir}/`, `${hostSpec}:${normalizedRemoteDir}`]
+    : [
+        "-az",
+        "--delete",
+        "--exclude=data/",
+        `${stageDir}/`,
+        `${hostSpec}:${SHELL_SAFE_PATH_RE.test(normalizedRemoteDir) ? normalizedRemoteDir : shellSingleQuote(normalizedRemoteDir)}`,
+      ];
+  return [
+    { cmd: "ssh", args: [hostSpec, `mkdir -p ${quotedRemoteDir}`] },
+    { cmd: "rsync", args: rsyncArgs },
+    { cmd: "ssh", args: [hostSpec, `cd ${quotedRemoteDir} && docker compose up -d --build`] },
+  ];
+}
+
 function packOrPushVps(cfg) {
   if (!cfg.VIEW_PASSWORD || !cfg.PUSH_TOKEN || !cfg.COOKIE_SECRET) {
     throw new Error(`缺少 VPS 部署密钥配置，请先运行 npm run remote:setup（配置路径：${DEPLOY_ENV_PATH}）`);
   }
-  const stageDir = buildAndStageBundle("vps", {
-    VIEW_PASSWORD: cfg.VIEW_PASSWORD,
-    PUSH_TOKEN: cfg.PUSH_TOKEN,
-    COOKIE_SECRET: cfg.COOKIE_SECRET,
-    BIND_HOST: cfg.VPS_BIND_HOST || "127.0.0.1",
-    BIND_PORT: cfg.VPS_BIND_PORT || "8080",
-  });
+  const stageDir = buildAndStageBundle(
+    "vps",
+    {
+      VIEW_PASSWORD: cfg.VIEW_PASSWORD,
+      PUSH_TOKEN: cfg.PUSH_TOKEN,
+      COOKIE_SECRET: cfg.COOKIE_SECRET,
+      BIND_HOST: cfg.VPS_BIND_HOST || "127.0.0.1",
+      BIND_PORT: cfg.VPS_BIND_PORT || "8080",
+      ...(cfg.TRUST_PROXY ? { TRUST_PROXY: cfg.TRUST_PROXY } : {}),
+    },
+    cfg.TRUST_PROXY ? [] : [VPS_TRUST_PROXY_HINT]
+  );
 
   const sshTarget = (cfg.VPS_SSH_TARGET || "").trim();
   if (sshTarget) {
-    const colon = sshTarget.indexOf(":");
-    if (colon <= 0) {
-      throw new Error(`VPS_SSH_TARGET 格式应为 user@host:/opt/mitok-board，当前值：${sshTarget}`);
-    }
-    const hostSpec = sshTarget.slice(0, colon);
-    const remoteDir = sshTarget.slice(colon + 1);
+    const steps = buildVpsDeployCommands(stageDir, sshTarget);
     console.log(`\n[3/3] 正在通过 rsync 推送至 VPS (${sshTarget}) 并拉起容器...`);
-    runInherited("ssh", [hostSpec, `mkdir -p ${JSON.stringify(remoteDir)}`]);
-    runInherited("rsync", ["-az", "--delete", "--exclude=data/", `${stageDir}/`, `${sshTarget.replace(/\/+$/, "")}/`]);
-    runInherited("ssh", [hostSpec, `cd ${JSON.stringify(remoteDir)} && docker compose up -d --build`]);
+    for (const step of steps) {
+      runInherited(step.cmd, step.args);
+    }
     console.log("\nVPS 远程看板容器已更新并启动。");
   } else {
     console.log("\n[3/3] 未配置 VPS_SSH_TARGET，请手动同步并启动：");
@@ -169,7 +273,48 @@ function packOrPushVps(cfg) {
   return stageDir;
 }
 
-function installPusherService() {
+export function buildPusherPlistXml({ label, execPath, pushScript, homeDir, envPath, outLog, errLog }) {
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${escapePlistXml(label)}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${escapePlistXml(execPath)}</string>
+    <string>${escapePlistXml(pushScript)}</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>${escapePlistXml(homeDir)}</string>
+    <key>MITOK_REMOTE_ENV</key>
+    <string>${escapePlistXml(envPath)}</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>${escapePlistXml(outLog)}</string>
+  <key>StandardErrorPath</key>
+  <string>${escapePlistXml(errLog)}</string>
+</dict>
+</plist>
+`;
+}
+
+async function bootoutAndWait(serviceTarget) {
+  spawnSync("launchctl", ["bootout", serviceTarget], { stdio: "ignore" });
+  for (let i = 0; i < 14; i += 1) {
+    const res = spawnSync("launchctl", ["print", serviceTarget], { stdio: "ignore", timeout: 5_000 });
+    if (res.status !== 0) return;
+    await new Promise((r) => setTimeout(r, 150));
+  }
+}
+
+async function installPusherService() {
   if (!fs.existsSync(PUSHER_ENV_PATH)) {
     throw new Error(`未找到推送配置：${PUSHER_ENV_PATH}，请先运行 npm run remote:setup`);
   }
@@ -184,42 +329,24 @@ function installPusherService() {
     return;
   }
 
-  const plist = `<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>${LAUNCHD_LABEL}</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>${process.execPath}</string>
-    <string>${pushScript}</string>
-  </array>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>HOME</key>
-    <string>${os.homedir()}</string>
-    <key>MITOK_REMOTE_ENV</key>
-    <string>${PUSHER_ENV_PATH}</string>
-  </dict>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>StandardOutPath</key>
-  <string>${path.join(logDir, "remote-pusher.out.log")}</string>
-  <key>StandardErrorPath</key>
-  <string>${path.join(logDir, "remote-pusher.err.log")}</string>
-</dict>
-</plist>
-`;
+  const outLog = path.join(logDir, "remote-pusher.out.log");
+  const errLog = path.join(logDir, "remote-pusher.err.log");
+  const plist = buildPusherPlistXml({
+    label: LAUNCHD_LABEL,
+    execPath: process.execPath,
+    pushScript,
+    homeDir: os.homedir(),
+    envPath: PUSHER_ENV_PATH,
+    outLog,
+    errLog,
+  });
   fs.mkdirSync(path.dirname(PLIST_PATH), { recursive: true });
   fs.writeFileSync(PLIST_PATH, plist, "utf8");
   const uid = process.getuid();
-  spawnSync("launchctl", ["bootout", `gui/${uid}/${LAUNCHD_LABEL}`], { stdio: "ignore" });
+  await bootoutAndWait(`gui/${uid}/${LAUNCHD_LABEL}`);
   runInherited("launchctl", ["bootstrap", `gui/${uid}`, PLIST_PATH]);
   console.log(`\n已安装并启动 macOS 定时推送守护进程：${LAUNCHD_LABEL}`);
-  console.log(`日志路径：${path.join(logDir, "remote-pusher.out.log")}`);
+  console.log(`日志路径：${outLog}`);
 }
 
 function uninstallPusherService() {
@@ -231,6 +358,72 @@ function uninstallPusherService() {
   } else {
     console.log("请从你的 systemd / cron 中移除 scripts/remote-push.mjs 条目。");
   }
+}
+
+/** 构造仓库外后置自动发版钩子 POSIX shell 脚本（存活 PID 永不回收，EXIT 释放前校验 PID 归属）。 */
+export function buildAutoDeployHookScript({ uniquePath, repoRoot, stampFile, logFile, execPath, subcmd }) {
+  return `#!/bin/sh
+set -eu
+export PATH=${shellSingleQuote(uniquePath)}:"\${PATH:-}"
+REPO_ROOT=${shellSingleQuote(repoRoot)}
+[ "\${1:-$REPO_ROOT}" = "$REPO_ROOT" ] || exit 0
+DIST_DIR="$REPO_ROOT/dist"
+[ -d "$DIST_DIR" ] || exit 0
+
+STAMP_FILE=${shellSingleQuote(stampFile)}
+LOG_FILE=${shellSingleQuote(logFile)}
+LOCK_DIR="\${TMPDIR:-/tmp}/mitok-remote-autodeploy.lock"
+
+CURRENT_SHA="$(find "$DIST_DIR" -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum | shasum | awk '{print $1}')"
+PREV_SHA=""
+[ -f "$STAMP_FILE" ] && PREV_SHA="$(cat "$STAMP_FILE" 2>/dev/null || true)"
+[ "$CURRENT_SHA" = "$PREV_SHA" ] && exit 0
+
+acquire_lock() {
+  if mkdir "$LOCK_DIR" 2>/dev/null; then
+    printf '%s\\n' "$$" > "$LOCK_DIR/pid"
+    return 0
+  fi
+  old_pid="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+  stale=0
+  case "$old_pid" in
+    ''|*[!0-9]*)
+      if [ -n "$(find "$LOCK_DIR" -maxdepth 0 -mmin +20 2>/dev/null || true)" ]; then
+        stale=1
+      fi
+      ;;
+    *)
+      if [ "$old_pid" -gt 0 ] && kill -0 "$old_pid" 2>/dev/null; then
+        return 1
+      fi
+      if [ "$old_pid" -gt 0 ]; then
+        stale=1
+      elif [ -n "$(find "$LOCK_DIR" -maxdepth 0 -mmin +20 2>/dev/null || true)" ]; then
+        stale=1
+      fi
+      ;;
+  esac
+  if [ "$stale" -eq 1 ]; then
+    rm -rf "$LOCK_DIR" 2>/dev/null || true
+    if mkdir "$LOCK_DIR" 2>/dev/null; then
+      printf '%s\\n' "$$" > "$LOCK_DIR/pid"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+acquire_lock || exit 0
+trap 'if [ "$(cat "$LOCK_DIR/pid" 2>/dev/null || true)" = "$$" ]; then rm -rf "$LOCK_DIR" 2>/dev/null || true; fi' EXIT
+
+{
+  echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] dist changed ($PREV_SHA -> $CURRENT_SHA, reason=\${MITOK_UPDATE_REASON:-manual}), running ${subcmd}"
+  cd "$REPO_ROOT"
+  ${shellSingleQuote(execPath)} "$REPO_ROOT/scripts/remote-setup.mjs" ${shellSingleQuote(subcmd)}
+  printf '%s\\n' "$CURRENT_SHA" > "$STAMP_FILE"
+  echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] remote auto-deploy succeeded"
+} >> "$LOG_FILE" 2>&1
+`;
 }
 
 /** 安装仓库外后置自动发版钩子（仅当 dist 指纹变化时才自动触发远程看板重部署，平时零消耗）。 */
@@ -250,36 +443,14 @@ function installAutoDeployHook(cfg) {
   const stampFile = path.join(CONFIG_DIR, "last-remote-dist.sha1");
   fs.mkdirSync(logDir, { recursive: true, mode: 0o700 });
 
-  const script = `#!/bin/sh
-set -eu
-export PATH="${uniquePath}:\${PATH:-}"
-REPO_ROOT="${REPO_ROOT}"
-[ "\${1:-$REPO_ROOT}" = "$REPO_ROOT" ] || exit 0
-DIST_DIR="$REPO_ROOT/dist"
-[ -d "$DIST_DIR" ] || exit 0
-
-STAMP_FILE="${stampFile}"
-LOG_FILE="${path.join(logDir, "post-update.log")}"
-LOCK_DIR="\${TMPDIR:-/tmp}/mitok-remote-autodeploy.lock"
-
-CURRENT_SHA="$(find "$DIST_DIR" -type f | LC_ALL=C sort | xargs shasum | shasum | awk '{print $1}')"
-PREV_SHA=""
-[ -f "$STAMP_FILE" ] && PREV_SHA="$(cat "$STAMP_FILE" 2>/dev/null || true)"
-[ "$CURRENT_SHA" = "$PREV_SHA" ] && exit 0
-
-if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-  exit 0
-fi
-trap 'rmdir "$LOCK_DIR" 2>/dev/null || true' EXIT
-
-{
-  echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] dist changed ($PREV_SHA -> $CURRENT_SHA, reason=\${MITOK_UPDATE_REASON:-manual}), running ${subcmd}"
-  cd "$REPO_ROOT"
-  "${process.execPath}" "$REPO_ROOT/scripts/remote-setup.mjs" "${subcmd}"
-  printf '%s\n' "$CURRENT_SHA" > "$STAMP_FILE"
-  echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] remote auto-deploy succeeded"
-} >> "$LOG_FILE" 2>&1
-`;
+  const script = buildAutoDeployHookScript({
+    uniquePath,
+    repoRoot: REPO_ROOT,
+    stampFile,
+    logFile: path.join(logDir, "post-update.log"),
+    execPath: process.execPath,
+    subcmd,
+  });
 
   fs.mkdirSync(CONFIG_DIR, { recursive: true, mode: 0o700 });
   fs.writeFileSync(POST_UPDATE_HOOK_PATH, script, { mode: 0o700 });
@@ -378,7 +549,7 @@ async function interactiveSetup() {
       const installNow = (await ask("\n是否立即执行一次同步验证并安装本机定时推送服务？(y/N)", "y")).toLowerCase();
       if (installNow === "y" || installNow === "yes") {
         runInherited(process.execPath, [path.join(REPO_ROOT, "scripts", "remote-push.mjs"), "--once"]);
-        installPusherService();
+        await installPusherService();
       }
       const autoDeploy = (await ask("是否开启「本机自动更新后自动同步发版远程看板」？(y/N)", "y")).toLowerCase();
       if (autoDeploy === "y" || autoDeploy === "yes") {
@@ -541,7 +712,7 @@ if (isMainEntry) {
     } else if (subcmd === "pack-vps") {
       packOrPushVps(loadEnv(DEPLOY_ENV_PATH));
     } else if (subcmd === "push-install") {
-      installPusherService();
+      await installPusherService();
     } else if (subcmd === "push-uninstall") {
       uninstallPusherService();
     } else if (subcmd === "push-once") {
