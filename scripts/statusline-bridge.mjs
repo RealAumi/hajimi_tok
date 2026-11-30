@@ -389,7 +389,26 @@ function listT3AntigravityProfiles() {
       liveQuotaPath: path.join(stateRoot, "sources", slug, "live-quota.json"),
     });
   }
+  out.sort((a, b) => a.id.localeCompare(b.id));
   return out;
+}
+
+/** 按优先级匹配 T3 账号：精确 ID > 精确显示名 > 精确实例键 > 唯一子串；多候选命中时拒绝猜错 */
+export function matchT3AntigravityProfile(profiles, targetArg) {
+  const query = (targetArg || "").trim().toLowerCase();
+  if (!query) return { match: null, ambiguous: [] };
+  const tiers = [
+    (p) => p.id.toLowerCase() === query,
+    (p) => p.label.toLowerCase() === query,
+    (p) => p.id.toLowerCase().replace(/^t3:/, "") === query,
+    (p) => p.id.toLowerCase().includes(query) || p.label.toLowerCase().includes(query),
+  ];
+  for (const pred of tiers) {
+    const hits = profiles.filter(pred);
+    if (hits.length === 1) return { match: hits[0], ambiguous: [] };
+    if (hits.length > 1) return { match: null, ambiguous: hits };
+  }
+  return { match: null, ambiguous: [] };
 }
 
 /** 查找本机 agy 可执行文件 */
@@ -417,11 +436,20 @@ function runIsolatedAccountLogin(targetArg) {
     process.exitCode = 1;
     return;
   }
-  const query = (targetArg || "").trim().toLowerCase();
-  const hit = query
-    ? profiles.find((p) => p.id.toLowerCase() === query || p.label.toLowerCase() === query || p.id.toLowerCase().includes(query))
-    : null;
+  const { match: hit, ambiguous } = matchT3AntigravityProfile(profiles, targetArg);
   if (!hit) {
+    if (ambiguous.length > 0) {
+      console.error(`账号名 "${targetArg}" 匹配到多个 T3 实例，请改用完整 ID：`);
+      for (const p of ambiguous) {
+        console.error(`  npm run statusline:login -- "${p.id}"   # ${p.label}`);
+      }
+      process.exitCode = 1;
+      return;
+    }
+    if ((targetArg || "").trim()) {
+      console.error(`未找到匹配的 T3 账号: "${targetArg}"`);
+      process.exitCode = 1;
+    }
     console.log("请指定要单独接入 statusLine 周剩同步的 T3 账号名或 ID，例如：");
     for (const p of profiles) {
       console.log(`  npm run statusline:login -- "${p.label}"   # (${p.id})`);

@@ -447,4 +447,43 @@ describe("Independent CR P1 & P2 Regressions", () => {
     expect(merged.pools["pool:gemini"]?.remainingPct).toBe(88);
     expect(merged.pools["pool:claude"]?.remainingPct).toBe(42);
   });
+
+  it("statusline-bridge: multi-account profile lookup prefers exact match over substring and rejects ambiguity", async () => {
+    const bridge = (await import(pathToFileURL(path.resolve("scripts/statusline-bridge.mjs")).href)) as {
+      matchT3AntigravityProfile: (
+        profiles: Array<{ id: string; label: string }>,
+        targetArg?: string
+      ) => { match: { id: string; label: string } | null; ambiguous: Array<{ id: string; label: string }> };
+    };
+    // 复现现场：t3:antigravity_2 排在 t3:antigravity 前面时，传入 "Antigravity" 必须精确命中后者
+    const profiles = [
+      { id: "t3:antigravity_2", label: "Antigravity-x" },
+      { id: "t3:antigravity", label: "Antigravity" },
+    ];
+    expect(bridge.matchT3AntigravityProfile(profiles, "Antigravity")).toEqual({
+      match: profiles[1],
+      ambiguous: [],
+    });
+    expect(bridge.matchT3AntigravityProfile(profiles, "t3:antigravity_2").match?.id).toBe("t3:antigravity_2");
+    expect(bridge.matchT3AntigravityProfile(profiles, "antigravity_2").match?.id).toBe("t3:antigravity_2");
+    expect(bridge.matchT3AntigravityProfile(profiles, "-x").match?.id).toBe("t3:antigravity_2");
+
+    // 多个账号仅靠子串命中时必须判歧义拒绝猜测
+    const ambiguousProfiles = [
+      { id: "t3:antigravity_2", label: "Antigravity-x" },
+      { id: "t3:antigravity_3", label: "Antigravity-y" },
+    ];
+    const amb = bridge.matchT3AntigravityProfile(ambiguousProfiles, "Antigravity");
+    expect(amb.match).toBeNull();
+    expect(amb.ambiguous.map((p) => p.id)).toEqual(["t3:antigravity_2", "t3:antigravity_3"]);
+
+    // 重名显示名也判歧义，要求改用完整 ID
+    const dupLabels = [
+      { id: "t3:antigravity_2", label: "Antigravity" },
+      { id: "t3:antigravity", label: "Antigravity" },
+    ];
+    expect(bridge.matchT3AntigravityProfile(dupLabels, "Antigravity").match).toBeNull();
+    expect(bridge.matchT3AntigravityProfile(dupLabels, "t3:antigravity").match?.id).toBe("t3:antigravity");
+    expect(bridge.matchT3AntigravityProfile(profiles, "missing")).toEqual({ match: null, ambiguous: [] });
+  });
 });
