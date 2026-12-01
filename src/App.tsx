@@ -548,8 +548,8 @@ export function App() {
                       {summary.quotaWindow.isIdleReset
                         ? "上一周期已完成重置，下次发起模型调用时自动开启新周期窗口"
                         : summary.quotaWindow.windowStart && summary.quotaWindow.windowEnd
-                          ? `本周期区间：${formatDateTime(summary.quotaWindow.windowStart).slice(0, 11)} ~ ${formatDateTime(summary.quotaWindow.windowEnd).slice(0, 11)}（基于本地池内调用时间线推算）`
-                          : "基于本地池内调用时间线推算"}
+                          ? `本周期区间：${formatDateTime(summary.quotaWindow.windowStart).slice(0, 11)} ~ ${formatDateTime(summary.quotaWindow.windowEnd).slice(0, 11)}`
+                          : "当前配额周期窗口"}
                     </TooltipContent>
                   </Tooltip>
                 )}
