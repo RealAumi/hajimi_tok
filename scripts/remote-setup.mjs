@@ -163,6 +163,7 @@ function deployGcpFromConfig(cfg) {
     COOKIE_SECRET: cfg.COOKIE_SECRET,
     GCS_BUCKET: bucket,
     GCS_OBJECT: cfg.GCS_OBJECT || "snapshot-full.json.gz",
+    ...(cfg.COOKIE_NAME ? { COOKIE_NAME: cfg.COOKIE_NAME } : {}),
   });
   try {
     fs.writeFileSync(envFile, envYaml, { encoding: "utf8", mode: 0o600 });
@@ -368,13 +369,18 @@ export PATH=${shellSingleQuote(uniquePath)}:"\${PATH:-}"
 REPO_ROOT=${shellSingleQuote(repoRoot)}
 [ "\${1:-$REPO_ROOT}" = "$REPO_ROOT" ] || exit 0
 DIST_DIR="$REPO_ROOT/dist"
+TEMPLATE_DIR="$REPO_ROOT/deploy/remote-board"
 [ -d "$DIST_DIR" ] || exit 0
 
 STAMP_FILE=${shellSingleQuote(stampFile)}
 LOG_FILE=${shellSingleQuote(logFile)}
 LOCK_DIR="\${TMPDIR:-/tmp}/mitok-remote-autodeploy.lock"
 
-CURRENT_SHA="$(find "$DIST_DIR" -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum | shasum | awk '{print $1}')"
+if [ -d "$TEMPLATE_DIR" ]; then
+  CURRENT_SHA="$(find "$DIST_DIR" "$TEMPLATE_DIR" -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum | shasum | awk '{print $1}')"
+else
+  CURRENT_SHA="$(find "$DIST_DIR" -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum | shasum | awk '{print $1}')"
+fi
 PREV_SHA=""
 [ -f "$STAMP_FILE" ] && PREV_SHA="$(cat "$STAMP_FILE" 2>/dev/null || true)"
 [ "$CURRENT_SHA" = "$PREV_SHA" ] && exit 0

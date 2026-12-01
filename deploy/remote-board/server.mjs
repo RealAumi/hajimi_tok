@@ -1,5 +1,5 @@
 /**
- * Input: Node 22 内置 http/fs/path/crypto/zlib 模块、环境变量（VIEW_PASSWORD/PUSH_TOKEN/COOKIE_SECRET 及可选 GCS_BUCKET 或 SNAPSHOT_FILE）、sw.js 与 dist/ 构建产物。
+ * Input: Node 22 内置 http/fs/path/crypto/zlib 模块、环境变量（VIEW_PASSWORD/PUSH_TOKEN/COOKIE_SECRET 及可选 COOKIE_NAME/GCS_BUCKET/SNAPSHOT_FILE）、sw.js 与 dist/ 构建产物。
  * Output: 启动带口令门禁、SW 秒开 App Shell、增量快照接收与非阻塞双模式持久化（GCP GCS 或 VPS 本地磁盘）的 MiTok 只读远程看板 HTTP 服务。
  * Pos: 可直接部署至 GCP Cloud Run 或任意自有 VPS/Docker 的通用脱敏远程看板服务端模板（deploy/remote-board/server.mjs）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
@@ -25,7 +25,8 @@ const SNAPSHOT_FILE = path.resolve(
   String(process.env.SNAPSHOT_FILE || path.join(__dirname, "data", "snapshot-full.json.gz")).trim()
 );
 const DIST_DIR = path.resolve(String(process.env.DIST_DIR || path.join(__dirname, "dist")).trim());
-const COOKIE_NAME = "mitok_auth";
+const rawCookieName = String(process.env.COOKIE_NAME || "mitok_auth").trim();
+const COOKIE_NAME = /^[A-Za-z0-9_-]{1,64}$/.test(rawCookieName) ? rawCookieName : "mitok_auth";
 const COOKIE_MAX_AGE = 90 * 24 * 3600;
 const MAX_BODY_BYTES = 12 * 1024 * 1024;
 const REMOTE_REFRESH_TTL_MS = 90_000;

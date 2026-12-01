@@ -1,6 +1,6 @@
 /**
  * Input: node:child_process、node:crypto、node:fs、node:os、node:path、node:url，编排本机一键手动更新与后台常驻静默自更新。
- * Output: 提供安全更新流程（进程防并发锁 -> 干净工作区/跟踪分支校验 -> git fetch 检出落后提交 -> git pull --ff-only -> 锁文件变化时 npm ci -> npm run build，失败回滚 HEAD 与 node_modules -> 按需重启常驻服务），支持 --silent / --no-restart / --json 供常驻后台每 10 分钟静默触发。
+ * Output: 提供安全更新流程（进程防并发锁 -> 干净工作区/跟踪分支校验 -> git fetch 检出落后提交或外部 pull 导致的陈旧构建 -> git pull --ff-only -> 按需 npm ci + npm run build，失败回滚 HEAD 与 node_modules -> 写入已构建 HEAD 标记 -> 按需重启常驻服务与触发后置钩子），支持 --silent / --no-restart / --json 供常驻后台每 10 分钟静默触发。
  * Pos: 手动与后台常驻共用自更新脚本（scripts/update.mjs）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -72,6 +72,55 @@ function isOwnedPlist() {
   } catch {
     return false;
   }
+}
+
+function resolveBuildStampPath() {
+  try {
+    const gitDir = run("git", ["rev-parse", "--git-dir"], { capture: true }).trim();
+    if (gitDir) return path.resolve(ROOT, gitDir, "mitok-last-build-head");
+  } catch {
+    /* 回退默认 .git 目录 */
+  }
+  return path.join(ROOT, ".git", "mitok-last-build-head");
+}
+
+function readBuildStamp(stampPath) {
+  try {
+    const sha = fs.readFileSync(stampPath, "utf8").trim();
+    return /^[0-9a-f]{40}$/i.test(sha) ? sha : "";
+  } catch {
+    return "";
+  }
+}
+
+function writeBuildStamp(stampPath, sha) {
+  try {
+    fs.writeFileSync(stampPath, `${sha}\n`, "utf8");
+  } catch {
+    /* 写入构建标记失败不阻塞主更新流程 */
+  }
+}
+
+function detectStaleBuild(headSha, stampPath) {
+  const lastBuildHead = readBuildStamp(stampPath);
+  if (lastBuildHead) {
+    return { stale: lastBuildHead !== headSha, baseHead: lastBuildHead };
+  }
+  const distIndex = path.join(ROOT, "dist", "index.html");
+  if (!fs.existsSync(distIndex)) {
+    return { stale: false, baseHead: "" };
+  }
+  try {
+    const distMtimeMs = fs.statSync(distIndex).mtimeMs;
+    const commitSec = Number(run("git", ["log", "-1", "--format=%ct", "HEAD"], { capture: true }).trim());
+    if (Number.isFinite(commitSec) && commitSec * 1000 > distMtimeMs + 1000) {
+      return { stale: true, baseHead: "" };
+    }
+    writeBuildStamp(stampPath, headSha);
+  } catch {
+    /* 读取提交时间失败时保守跳过 */
+  }
+  return { stale: false, baseHead: "" };
 }
 
 function resolveLockPath() {
@@ -151,23 +200,36 @@ export function main(argv = process.argv.slice(2)) {
     const beforeHead = run("git", ["rev-parse", "HEAD"], { capture: true }).trim();
     run("git", ["fetch", "--quiet"], { capture: quietRun, timeout: 60_000 });
     const behindCount = Number(run("git", ["rev-list", "--count", "HEAD..@{u}"], { capture: true }).trim()) || 0;
-    if (behindCount === 0) {
+    const buildStampPath = resolveBuildStampPath();
+    const staleCheck = behindCount === 0 ? detectStaleBuild(beforeHead, buildStampPath) : { stale: false, baseHead: "" };
+    if (behindCount === 0 && !staleCheck.stale) {
       return emit({ ok: true, updated: false, skipped: "up-to-date", head: beforeHead.slice(0, 7), message: `已是最新（${beforeHead.slice(0, 7)}），无需更新。` }, 0);
     }
 
-    run("git", ["pull", "--ff-only"], { capture: quietRun, timeout: 90_000 });
-    const afterHead = run("git", ["rev-parse", "HEAD"], { capture: true }).trim();
-    if (beforeHead === afterHead) {
+    const pulled = behindCount > 0;
+    if (pulled) {
+      run("git", ["pull", "--ff-only"], { capture: quietRun, timeout: 90_000 });
+    }
+    const afterHead = pulled ? run("git", ["rev-parse", "HEAD"], { capture: true }).trim() : beforeHead;
+    if (pulled && beforeHead === afterHead && !staleCheck.stale) {
       return emit({ ok: true, updated: false, skipped: "up-to-date", head: afterHead.slice(0, 7), message: `已是最新（${afterHead.slice(0, 7)}），无需更新。` }, 0);
     }
 
     let ranNpmCi = false;
     const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
     const npmShell = process.platform === "win32";
+    const diffBase = pulled ? beforeHead : staleCheck.baseHead;
     try {
-      const changed = run("git", ["diff", "--name-only", beforeHead, afterHead], { capture: true })
-        .split(/\r?\n/)
-        .filter(Boolean);
+      let changed = [];
+      if (diffBase && diffBase !== afterHead) {
+        try {
+          changed = run("git", ["diff", "--name-only", diffBase, afterHead], { capture: true })
+            .split(/\r?\n/)
+            .filter(Boolean);
+        } catch {
+          changed = [];
+        }
+      }
       if (changed.includes("package-lock.json") || changed.includes("package.json")) {
         ranNpmCi = true;
         run(npmCmd, ["ci"], { capture: quietRun, timeout: 240_000, shell: npmShell });
@@ -175,14 +237,16 @@ export function main(argv = process.argv.slice(2)) {
       run(npmCmd, ["run", "build"], { capture: quietRun, timeout: 180_000, shell: npmShell });
     } catch (buildErr) {
       let rolledBack = false;
-      try {
-        run("git", ["reset", "--hard", beforeHead], { capture: true, timeout: 30_000 });
-        if (ranNpmCi) {
-          run(npmCmd, ["ci"], { capture: true, timeout: 240_000, shell: npmShell });
+      if (pulled && beforeHead !== afterHead) {
+        try {
+          run("git", ["reset", "--hard", beforeHead], { capture: true, timeout: 30_000 });
+          if (ranNpmCi) {
+            run(npmCmd, ["ci"], { capture: true, timeout: 240_000, shell: npmShell });
+          }
+          rolledBack = true;
+        } catch {
+          /* 回滚失败时保留原始构建错误 */
         }
-        rolledBack = true;
-      } catch {
-        /* 回滚失败时保留原始构建错误 */
       }
       const buildMsg = buildErr instanceof Error ? buildErr.message : String(buildErr);
       return emit(
@@ -190,7 +254,7 @@ export function main(argv = process.argv.slice(2)) {
           ok: false,
           updated: false,
           rolledBack,
-          before: beforeHead.slice(0, 7),
+          before: (diffBase || beforeHead).slice(0, 7),
           after: afterHead.slice(0, 7),
           error: buildMsg,
           message: rolledBack
@@ -201,19 +265,25 @@ export function main(argv = process.argv.slice(2)) {
       );
     }
 
+    writeBuildStamp(buildStampPath, afterHead);
     const owned = isOwnedPlist() && fs.existsSync(SERVICE_SCRIPT);
     if (!noRestart && owned) {
       run(process.execPath, [SERVICE_SCRIPT, "restart"], { capture: quietRun, timeout: 30_000 });
     }
-    const postUpdateTriggered = triggerPostUpdateHook(ROOT, "git-pull");
+    const updateReason = pulled ? "git-pull" : "build-catchup";
+    const postUpdateTriggered = triggerPostUpdateHook(ROOT, updateReason);
+    const reportedBefore = (diffBase || beforeHead).slice(0, 7);
     return emit({
       ok: true,
       updated: true,
-      before: beforeHead.slice(0, 7),
+      before: reportedBefore,
       after: afterHead.slice(0, 7),
+      reason: updateReason,
       needsRestart: owned,
       postUpdateTriggered,
-      message: `已更新 ${beforeHead.slice(0, 7)} -> ${afterHead.slice(0, 7)}`,
+      message: pulled
+        ? `已更新 ${reportedBefore} -> ${afterHead.slice(0, 7)}`
+        : `检测到外部拉取，已补齐构建 ${reportedBefore} -> ${afterHead.slice(0, 7)}`,
     }, 0);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

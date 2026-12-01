@@ -1,6 +1,6 @@
 /**
  * Input: vitest、node:child_process、node:fs、node:os、node:path，调用 scripts/update.mjs 与 scripts/service.mjs。
- * Output: 验证轻量手动更新脚本（脏工作区拦截、ff-only 拉取、按需 npm ci + build + 重启）与 service.mjs（PATH/HOME 与守护退订开关持久化、旧 plist 迁移、AGY_SKIP_STATUSLINE_INSTALL=1、bootstrap 回退与 stop 防误删）。
+ * Output: 验证轻量手动更新脚本（脏工作区拦截、ff-only 拉取、外部 pull 陈旧构建补编、按需 npm ci + build + 重启）与 service.mjs（PATH/HOME 与守护退订开关持久化、旧 plist 迁移、AGY_SKIP_STATUSLINE_INSTALL=1、bootstrap 回退与 stop 防误删）。
  * Pos: 更新与常驻服务脚本隔离沙箱测试套件（tests/update.test.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -272,6 +272,56 @@ describe("lean scripts/update.mjs & scripts/service.mjs", () => {
       await new Promise((r) => setTimeout(r, 50));
     }
     expect(fs.readFileSync(hookMarker, "utf8")).toBe(`${sb.workDir}|git-pull`);
+  }, 20_000);
+
+  it("detects stale build after external git pull --ff-only and catches up npm ci, build, and post-update hook", async () => {
+    const sb = createSandbox();
+    const hookMarker = path.join(sb.baseDir, "catchup-hook.txt");
+    const hookScript = path.join(sb.baseDir, "catchup-post-update.sh");
+    writeExecutable(hookScript, `#!/bin/sh\nprintf '%s|%s' "$1" "$MITOK_UPDATE_REASON" > ${JSON.stringify(hookMarker)}\n`);
+
+    // 首次正常经 update.mjs 更新 v2，落盘 .git/mitok-last-build-head
+    fs.writeFileSync(path.join(sb.seedDir, "app.txt"), "v2\n", "utf8");
+    gitIn(sb.seedDir, ["add", "."]);
+    gitIn(sb.seedDir, ["commit", "-m", "v2"]);
+    gitIn(sb.seedDir, ["push", "origin", "master"]);
+    expect((await runScript(UPDATE_SCRIPT, sb, ["--silent", "--no-restart", "--json"])).status).toBe(0);
+    fs.rmSync(sb.callLogPath, { force: true });
+
+    // 模拟外部终端直接 git pull --ff-only 拉入 v3（含锁文件改动）但未执行 build
+    fs.writeFileSync(path.join(sb.seedDir, "app.txt"), "v3-external\n", "utf8");
+    fs.writeFileSync(path.join(sb.seedDir, "package-lock.json"), '{"lockfileVersion":3,"v":3}\n', "utf8");
+    gitIn(sb.seedDir, ["add", "."]);
+    gitIn(sb.seedDir, ["commit", "-m", "v3 external"]);
+    gitIn(sb.seedDir, ["push", "origin", "master"]);
+    gitIn(sb.workDir, ["pull", "--ff-only"]);
+
+    // behindCount 虽为 0，update.mjs 仍应识别陈旧构建并补跑 npm ci + build + 后置钩子
+    const catchupRes = await runScript(UPDATE_SCRIPT, sb, ["--silent", "--no-restart", "--json"], {
+      MITOK_SKIP_POST_UPDATE: "0",
+      MITOK_POST_UPDATE_HOOK: hookScript,
+    });
+    expect(catchupRes.status).toBe(0);
+    expect(JSON.parse(catchupRes.stdout.trim())).toMatchObject({
+      ok: true,
+      updated: true,
+      reason: "build-catchup",
+      postUpdateTriggered: true,
+    });
+    const calls = readCalls(sb.callLogPath);
+    expect(calls.some((c) => c.cmd === "npm" && c.args[0] === "ci")).toBe(true);
+    expect(calls.some((c) => c.cmd === "npm" && c.args[0] === "run" && c.args[1] === "build")).toBe(true);
+    for (let i = 0; i < 30 && !fs.existsSync(hookMarker); i += 1) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    expect(fs.readFileSync(hookMarker, "utf8")).toBe(`${sb.workDir}|build-catchup`);
+
+    // 补齐后下一轮应恢复 up-to-date，不再重复构建
+    fs.rmSync(sb.callLogPath, { force: true });
+    const nextRes = await runScript(UPDATE_SCRIPT, sb, ["--silent", "--no-restart", "--json"]);
+    expect(nextRes.status).toBe(0);
+    expect(JSON.parse(nextRes.stdout.trim())).toMatchObject({ ok: true, updated: false, skipped: "up-to-date" });
+    expect(readCalls(sb.callLogPath)).toHaveLength(0);
   }, 20_000);
 
   it("rolls back HEAD and re-runs npm ci when build fails after dependency update", async () => {

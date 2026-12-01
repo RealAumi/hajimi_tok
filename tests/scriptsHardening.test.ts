@@ -1,12 +1,13 @@
 /**
  * Input: vitest、node:child_process/crypto/fs/os/path/url，server/sources.ts 与 scripts/{remote-setup,remote-push,peer-push,statusline-bridge,compact-reminder-hook}.mjs 导出纯函数。
- * Output: 验证远程部署密钥 YAML 转义、SSH/rsync 空格目录引号、post-update.sh 锁存活保护与 EXIT 归属校验、T3 statusline 与 sources.ts 路径一致性、plist XML 转义、POLL_MS/PEER 参数有限数校验、增量补丁删除字段置 null、副机 env 键保留与 Hook 包装命令防覆盖。
+ * Output: 验证远程部署密钥 YAML 转义、SSH/rsync 空格目录引号、post-update.sh 锁存活保护与模板变更触发、COOKIE_NAME 定制校验、T3 statusline 与 sources.ts 路径一致性、plist XML 转义、POLL_MS/PEER 参数有限数校验、增量补丁删除字段置 null、副机 env 键保留与 Hook 包装命令防覆盖。
  * Pos: 脚本与 CLI 安全加固回归测试套件（tests/scriptsHardening.test.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -510,5 +511,77 @@ if (process.env.HIJACK_LOCK_PID) {
     expect(runHook({ HIJACK_LOCK_PID: "99999" }).status).toBe(0);
     expect(fs.existsSync(lockDir)).toBe(true);
     expect(fs.readFileSync(lockPidFile, "utf8").trim()).toBe("99999");
+
+    // 5. Updating deploy/remote-board/server.mjs alone (without dist changes) also triggers auto-deploy
+    fs.rmSync(lockDir, { recursive: true, force: true });
+    fs.mkdirSync(path.join(repoRoot, "deploy", "remote-board"), { recursive: true });
+    fs.writeFileSync(path.join(repoRoot, "deploy", "remote-board", "server.mjs"), "// v1\n", "utf8");
+    fs.rmSync(markerFile, { force: true });
+    fs.rmSync(stampFile, { force: true });
+    expect(runHook().status).toBe(0);
+    expect(fs.readFileSync(markerFile, "utf8").trim().split("\n")).toHaveLength(1);
+    // Re-running with identical dist + template is a no-op
+    expect(runHook().status).toBe(0);
+    expect(fs.readFileSync(markerFile, "utf8").trim().split("\n")).toHaveLength(1);
+    // Changing backend template only re-triggers deploy
+    fs.writeFileSync(path.join(repoRoot, "deploy", "remote-board", "server.mjs"), "// v2\n", "utf8");
+    expect(runHook().status).toBe(0);
+    expect(fs.readFileSync(markerFile, "utf8").trim().split("\n")).toHaveLength(2);
   });
+
+  it("honors valid COOKIE_NAME env override and rejects malformed cookie names in remote-board server", async () => {
+    const serverScript = path.resolve("deploy", "remote-board", "server.mjs");
+    const getFreePort = () =>
+      new Promise<number>((resolve, reject) => {
+        const srv = net.createServer();
+        srv.listen(0, "127.0.0.1", () => {
+          const addr = srv.address();
+          srv.close(() => (addr && typeof addr === "object" ? resolve(addr.port) : reject(new Error("no port"))));
+        });
+        srv.on("error", reject);
+      });
+    const probeCookie = async (cookieEnv: string): Promise<string> => {
+      const dir = mkTmp("mitok-cookie-env-");
+      const distDir = path.join(dir, "dist");
+      fs.mkdirSync(distDir, { recursive: true });
+      fs.writeFileSync(path.join(distDir, "index.html"), "<html></html>", "utf8");
+      const port = await getFreePort();
+      const proc: ChildProcess = spawn(process.execPath, [serverScript], {
+        env: {
+          ...process.env,
+          HOST: "127.0.0.1",
+          PORT: String(port),
+          VIEW_PASSWORD: "secret-pass",
+          PUSH_TOKEN: "push-tok",
+          COOKIE_SECRET: "cookie-sec",
+          COOKIE_NAME: cookieEnv,
+          DIST_DIR: distDir,
+          SNAPSHOT_FILE: path.join(dir, "snap.json.gz"),
+          GCS_BUCKET: "",
+        },
+        stdio: "ignore",
+      });
+      try {
+        for (let i = 0; i < 40; i += 1) {
+          try {
+            const h = await fetch(`http://127.0.0.1:${port}/api/healthz`);
+            if (h.ok) break;
+          } catch { /* wait */ }
+          await new Promise((r) => setTimeout(r, 80));
+        }
+        const login = await fetch(`http://127.0.0.1:${port}/api/login`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ password: "secret-pass" }),
+        });
+        expect(login.status).toBe(200);
+        return login.headers.get("set-cookie") || "";
+      } finally {
+        proc.kill("SIGTERM");
+      }
+    };
+
+    expect(await probeCookie("hb_auth")).toContain("hb_auth=");
+    expect(await probeCookie("bad;inject=1")).toContain("mitok_auth=");
+  }, 20_000);
 });
