@@ -395,7 +395,7 @@ export const THEME_PRESET_TOKENS_CSS = `
   --theme-grid-line: rgba(124, 58, 237, 0.10);
   --theme-chart-axis: #706399;
   --theme-chart-1: #7c3aed; --theme-chart-2: #059669; --theme-chart-3: #db2777; --theme-chart-4: #2563eb;
-  --theme-chart-5: #d97706; --theme-chart-6: #0891b2; --theme-chart-7: #9333ea; --theme-chart-8: #e11d48;
+  --theme-chart-5: #d97706; --theme-chart-6: #0891b2; --theme-chart-7: #0d9488; --theme-chart-8: #e11d48;
   --theme-chart-muted: #7f73a3;
   --theme-shadow-card: 0 2px 8px -3px rgba(67, 55, 106, 0.09);
   --theme-shadow-card-hover: 0 6px 18px -6px rgba(124, 58, 237, 0.20);
@@ -428,7 +428,7 @@ export const THEME_PRESET_TOKENS_CSS = `
   --theme-grid-line: rgba(167, 139, 250, 0.11);
   --theme-chart-axis: #8f84ba;
   --theme-chart-1: #a78bfa; --theme-chart-2: #34d399; --theme-chart-3: #f472b6; --theme-chart-4: #60a5fa;
-  --theme-chart-5: #fbbf24; --theme-chart-6: #22d3ee; --theme-chart-7: #c084fc; --theme-chart-8: #fb7185;
+  --theme-chart-5: #fbbf24; --theme-chart-6: #22d3ee; --theme-chart-7: #2dd4bf; --theme-chart-8: #fb7185;
   --theme-chart-muted: #786ea1;
   --theme-shadow-card: inset 0 1px 0 rgba(196, 181, 253, 0.10), 0 6px 20px -8px rgba(7, 4, 18, 0.55);
   --theme-shadow-card-hover: inset 0 1px 0 rgba(196, 181, 253, 0.22), 0 10px 26px -8px rgba(7, 4, 18, 0.65);
@@ -533,7 +533,7 @@ export const THEME_PRESET_TOKENS_CSS = `
   --theme-grid-line: rgba(5, 150, 105, 0.12);
   --theme-chart-axis: #467865;
   --theme-chart-1: #059669; --theme-chart-2: #0891b2; --theme-chart-3: #65a30d; --theme-chart-4: #d97706;
-  --theme-chart-5: #e11d48; --theme-chart-6: #0284c7; --theme-chart-7: #0d9488; --theme-chart-8: #ca8a04;
+  --theme-chart-5: #e11d48; --theme-chart-6: #0284c7; --theme-chart-7: #7c3aed; --theme-chart-8: #ca8a04;
   --theme-chart-muted: #5b8575;
   --theme-shadow-card: 0 1px 0 rgba(5, 150, 105, 0.12);
   --theme-shadow-card-hover: 0 0 0 1px rgba(5, 150, 105, 0.35);
@@ -566,7 +566,7 @@ export const THEME_PRESET_TOKENS_CSS = `
   --theme-grid-line: rgba(52, 211, 153, 0.11);
   --theme-chart-axis: #5ca68b;
   --theme-chart-1: #34d399; --theme-chart-2: #22d3ee; --theme-chart-3: #a3e635; --theme-chart-4: #fbbf24;
-  --theme-chart-5: #fb7185; --theme-chart-6: #38bdf8; --theme-chart-7: #2dd4bf; --theme-chart-8: #fde047;
+  --theme-chart-5: #fb7185; --theme-chart-6: #38bdf8; --theme-chart-7: #a78bfa; --theme-chart-8: #fde047;
   --theme-chart-muted: #467865;
   --theme-shadow-card: inset 0 1px 0 rgba(52, 211, 153, 0.14), 0 0 24px -12px rgba(16, 185, 129, 0.35);
   --theme-shadow-card-hover: inset 0 1px 0 rgba(110, 231, 183, 0.28), 0 0 28px -10px rgba(52, 211, 153, 0.45);

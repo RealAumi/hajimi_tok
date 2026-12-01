@@ -60,7 +60,7 @@ const PAD_BOTTOM = 22; // 底部 X 轴日期-时间留白
 
 /**
  * 职责：渲染高信息密度的模型调用增量节点曲线图。
- * 思路：1) 通过 useContainerWidth（callback ref + ResizeObserver）实时获取容器像素宽度避免条件挂载漏绑与 SVG 溢出；2) 同模型仅连接相邻连续片段（下标间距 <= 3），杜绝稀疏模型跨越大段空白画出误导性横贯直线；3) 支持悬停十字准星透视与点击节点打开会话详情。
+ * 思路：1) 通过 useContainerWidth（callback ref + ResizeObserver）实时获取容器像素宽度避免条件挂载漏绑与 SVG 溢出；2) 同模型仅在跨越长空窗或大段异模型区间时断线，避免并行混跑被切碎，多系列并存时关闭重叠面积填充并移除孤立点垂地虚线；3) 支持悬停十字准星透视与点击节点打开会话详情。
  * 参数：props — 调用节点序列、总调用次数与点击会话回调。
  * 返回值：shadcn Card 包裹的可交互曲线图组件。
  */
@@ -223,10 +223,11 @@ export const ModelCallChart = memo(function ModelCallChart({
       return { node, style, x, y, val, cacheKind, plotIdx: idx };
     });
 
-    // 按模型家族分组并拆分为连续片段（下标间隔 > 3 即断线），孤立点改为散点标记，杜绝跨空横线穿模
+    // 按模型家族分组并仅在跨大段异模型区间或长时静默空窗时断线，避免双模型并行混跑被切碎成散点与短横
     const linePlotted = isCacheRate ? plotted.filter((p) => p.cacheKind !== "cold-start") : plotted;
     const baseLineY = PAD_TOP + plotH;
-    const MAX_SEGMENT_GAP = 3;
+    const maxIndexGap = Math.max(16, Math.round(plotted.length * 0.2));
+    const MAX_SEGMENT_TIME_GAP_MS = 30 * 60_000;
     const seriesPaths = distinctLegend
       .filter((style) => !hiddenFamilies.has(style.familyKey))
       .map((style) => {
@@ -234,7 +235,14 @@ export const ModelCallChart = memo(function ModelCallChart({
         const segments: Array<typeof pts> = [];
         let current: typeof pts = [];
         for (const p of pts) {
-          if (current.length > 0 && p.plotIdx - current[current.length - 1].plotIdx > MAX_SEGMENT_GAP) {
+          const prev = current[current.length - 1];
+          const idxGap = prev ? p.plotIdx - prev.plotIdx : 0;
+          const timeGapMs = prev ? Date.parse(p.node.timestamp) - Date.parse(prev.node.timestamp) : 0;
+          const shouldBreak =
+            prev !== undefined &&
+            (idxGap > maxIndexGap ||
+              (idxGap > 6 && Number.isFinite(timeGapMs) && timeGapMs > MAX_SEGMENT_TIME_GAP_MS));
+          if (shouldBreak) {
             segments.push(current);
             current = [p];
           } else {
@@ -252,6 +260,7 @@ export const ModelCallChart = memo(function ModelCallChart({
         const isolatedPts = segments.filter((seg) => seg.length === 1).map((seg) => seg[0]);
         return { style, pts, drawnSegments, isolatedPts };
       });
+    const showSeriesArea = seriesPaths.filter((s) => s.pts.length > 0).length <= 1;
 
     // 仅统计当前窗口内有效 TPS 的均值与峰值，供 TPS 图表标题栏摘要使用
     const tpsVals = isTps ? plotted.map((p) => p.val).filter((v) => v > 0) : [];
@@ -275,6 +284,7 @@ export const ModelCallChart = memo(function ModelCallChart({
       legend: distinctLegend,
       plotted,
       seriesPaths,
+      showSeriesArea,
       minY,
       maxY,
       plotW,
@@ -535,14 +545,14 @@ export const ModelCallChart = memo(function ModelCallChart({
                 );
               })}
 
-              {/* 仅绘制相邻连续片段的平滑曲线与渐变面积；孤立点用精致散点表达，彻底消除跨空横贯直线 */}
+              {/* 绘制连续片段平滑曲线（仅单模型时叠渐变面积，杜绝多模型重叠产生垂直色带）；真孤立点仅以干净圆点呈现 */}
               {chartData.seriesPaths.map(({ style, drawnSegments, isolatedPts }) => {
                 const gradId = `grad-${variant}-${style.familyKey.replace(/[^a-z0-9]/g, "-")}`;
                 return (
                   <g key={style.familyKey}>
                     {drawnSegments.map((seg, segIdx) => (
                       <g key={segIdx}>
-                        {seg.areaD && <path d={seg.areaD} fill={`url(#${gradId})`} />}
+                        {chartData.showSeriesArea && seg.areaD && <path d={seg.areaD} fill={`url(#${gradId})`} />}
                         {seg.lineD && (
                           <path
                             d={seg.lineD}
@@ -556,26 +566,15 @@ export const ModelCallChart = memo(function ModelCallChart({
                       </g>
                     ))}
                     {isolatedPts.map((pt) => (
-                      <g key={`iso-${pt.node.seq}`}>
-                        <line
-                          x1={pt.x}
-                          y1={pt.y}
-                          x2={pt.x}
-                          y2={PAD_TOP + chartData.plotH}
-                          stroke={style.color}
-                          strokeOpacity={0.28}
-                          strokeDasharray="2 2"
-                          strokeWidth={1}
-                        />
-                        <circle
-                          cx={pt.x}
-                          cy={pt.y}
-                          r={3.2}
-                          fill={style.color}
-                          stroke="var(--theme-surface)"
-                          strokeWidth={1.5}
-                        />
-                      </g>
+                      <circle
+                        key={`iso-${pt.node.seq}`}
+                        cx={pt.x}
+                        cy={pt.y}
+                        r={3.2}
+                        fill={style.color}
+                        stroke="var(--theme-surface)"
+                        strokeWidth={1.5}
+                      />
                     ))}
                   </g>
                 );
@@ -683,7 +682,9 @@ export const ModelCallChart = memo(function ModelCallChart({
                               ? "真掉缓存"
                               : activePoint.cacheKind === "compacted"
                                 ? "上下文压缩"
-                                : "新会话首轮"}
+                                : activePoint.node.agentName === "btw"
+                                  ? "/btw 旁路"
+                                  : "新会话首轮"}
                           </span>
                         )}
                       </span>

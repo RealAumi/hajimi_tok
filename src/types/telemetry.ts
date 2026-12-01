@@ -140,6 +140,7 @@ export interface CallNodePoint {
   conversationTitle: string; // 实际会话或子代理标题
   rootConversationId?: string; // 所属顶层主会话 UUID
   rootConversationTitle?: string; // 所属顶层主会话标题
+  agentName?: string; // 子代理或旁路角色标识（如 "btw"）
   callIndex: number; // 会话内推理轮次（从 0 开始）
   timestamp: string; // ISO-8601 调用时间戳
   modelName: string; // 可读模型名称

@@ -280,6 +280,8 @@ export function App() {
     [selectedSource, cycle, selectedWorkspace, selectedModel, nodeLimitParam]
   );
 
+  const handleRefreshLiveQuota = useCallback(() => fetchSummary(true), [fetchSummary]);
+
   // 1.2. 筛选变化即拉取；仅在前台可见且位于主看板时 10 秒轮询，并在 Safari 唤醒/恢复联网时防抖重连
   useEffect(() => {
     if (isCalendarRoute) return;
@@ -645,20 +647,9 @@ export function App() {
                   Boolean(summary.sources && summary.sources.length > 1 && appliedSource === "all") ||
                   Boolean(summary.quotaWindow && summary.quotaWindow.mode !== cycle)
                 }
+                onRefreshLiveQuota={handleRefreshLiveQuota}
               />
               <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-                <div id="chart-daily-usage" className="grid min-w-0 scroll-mt-24">
-                  <DailyUsageCard
-                    dailyTrend={summary.dailyTrend}
-                    callTimeline={summary.callTimeline}
-                    byModel={summary.byModel}
-                    windowKey={chartWindow}
-                    onWindowKeyChange={setChartWindow}
-                    hoveredSeq={hoveredNodeSeq}
-                    onHoverSeq={setHoveredNodeSeq}
-                    onSelectConversationId={setActiveConvId}
-                  />
-                </div>
                 <div id="chart-cache-hit" className="grid min-w-0 scroll-mt-24">
                   <CacheHitRateCard
                     dailyTrend={summary.dailyTrend}
@@ -666,6 +657,18 @@ export function App() {
                     byModel={summary.byModel}
                     byWorkspace={summary.byWorkspace}
                     cacheTtl={summary.cacheTtl}
+                    windowKey={chartWindow}
+                    onWindowKeyChange={setChartWindow}
+                    hoveredSeq={hoveredNodeSeq}
+                    onHoverSeq={setHoveredNodeSeq}
+                    onSelectConversationId={setActiveConvId}
+                  />
+                </div>
+                <div id="chart-daily-usage" className="grid min-w-0 scroll-mt-24">
+                  <DailyUsageCard
+                    dailyTrend={summary.dailyTrend}
+                    callTimeline={summary.callTimeline}
+                    byModel={summary.byModel}
                     windowKey={chartWindow}
                     onWindowKeyChange={setChartWindow}
                     hoveredSeq={hoveredNodeSeq}

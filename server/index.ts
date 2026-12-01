@@ -1,6 +1,6 @@
 /**
  * Input: node:child_process、node:fs、node:http、node:os、node:path、node:url、./multiSource、./app、./resetStore 与 ./sources。
- * Output: 启动本地只读 HTTP API 与生产态静态页面常驻托管服务，并导出可单测的按需配额刷新策略、单/多账号信号采集、失败重试状态机与符号链接安全的入口判定函数。
+ * Output: 启动本地只读 HTTP API 与生产态静态页面常驻托管服务，并导出可单测的按需配额刷新策略、手动按需刷新器、单/多账号信号采集、失败重试状态机与符号链接安全的入口判定函数。
  * Pos: 服务端主进程启动入口（launchd 常驻服务 / npm start / npm run dev 后端子进程）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -11,7 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { DataSourceInfo, TelemetryProvider } from "../src/types/telemetry";
-import { createTelemetryHttpServer } from "./app";
+import { createTelemetryHttpServer, type LiveQuotaRefreshOutcome } from "./app";
 import { createMultiSourceTelemetryService } from "./multiSource";
 import { fetchAndCacheRemoteSharedResets, readLiveQuotaSnapshots } from "./resetStore";
 import { discoverLocalDataSources, sanitizeSourceSlug } from "./sources";
@@ -26,10 +26,11 @@ const DEFAULT_STATUSLINE_BRIDGE_SCRIPT = path.join(REPO_ROOT, "scripts", "status
 const OWNED_STATUSLINE_KEYS = new Set(["type", "command", "enabled", "stack_with_default"]);
 const SHELL_META_RE = /&&|\|\||[;|`<>\r\n]|\$\(/;
 const AGY_SETTINGS_PATH = path.join(os.homedir(), ".gemini", "antigravity-cli", "settings.json");
-const DEFAULT_QUOTA_SYNC_INTERVAL_MS = 30 * 60_000; // 默认每 30 分钟按需检查一次（仅在有新消耗或跨越重置时刻时执行 agy models）
+const DEFAULT_QUOTA_SYNC_INTERVAL_MS = 10 * 60_000; // 默认每 10 分钟按需检查一次（仅在有新消耗或跨越重置时刻时执行 agy models）
 const MIN_QUOTA_SYNC_INTERVAL_MS = 10 * 60_000;
 const MAX_QUOTA_SYNC_INTERVAL_MS = 24 * 60 * 60_000;
 const QUOTA_SYNC_JITTER_RATIO = 0.15; // ±15% 随机抖动，避免机械整点心跳
+const MANUAL_QUOTA_REFRESH_COOLDOWN_MS = 15_000; // 手动刷新成功后 15 秒短冷却，避免连点高频请求官方接口
 const rawAutoUpdateMs = Number(process.env.AGY_AUTO_UPDATE_INTERVAL_MS);
 const AUTO_UPDATE_INTERVAL_MS =
   Number.isFinite(rawAutoUpdateMs) && rawAutoUpdateMs >= 60_000 && rawAutoUpdateMs <= 86_400_000
@@ -339,7 +340,7 @@ export function syncOwnedT3StatuslineCommand(
   }
 }
 
-/** resolveAgyQuotaSyncTargets 可选路径覆盖项（供单测隔离沙箱验证）。 */
+/** resolveAgyQuotaSyncTargets 可选路径覆盖项（供单测隔离沙箱与单账号精确刷新）。 */
 export interface ResolveAgyQuotaSyncTargetsOptions {
   homeDir?: string;
   customDataDir?: string;
@@ -347,13 +348,14 @@ export interface ResolveAgyQuotaSyncTargetsOptions {
   stateRootDir?: string;
   agySettingsPath?: string;
   bridgeScriptPath?: string;
+  sourceId?: string;
 }
 
-/** 收集全部已启用 statusline-bridge 的同步目标（原生钥匙串 + 隔离 CLI 登录的 T3 账号），并自动升级已迁移 T3 账号的旧 --output 路径。 */
+/** 收集全部已启用 statusline-bridge 的同步目标（原生钥匙串 + 隔离 CLI 登录的 T3 账号），支持按 sourceId 精准过滤。 */
 export function resolveAgyQuotaSyncTargets(
   options: ResolveAgyQuotaSyncTargetsOptions = {}
-): Array<{ env: NodeJS.ProcessEnv; liveQuotaPath: string }> {
-  const targets: Array<{ env: NodeJS.ProcessEnv; liveQuotaPath: string }> = [];
+): Array<{ env: NodeJS.ProcessEnv; liveQuotaPath: string; sourceId?: string }> {
+  const targets: Array<{ env: NodeJS.ProcessEnv; liveQuotaPath: string; sourceId?: string }> = [];
   const agySettingsPath =
     options.agySettingsPath ??
     (options.homeDir ? path.join(options.homeDir, ".gemini", "antigravity-cli", "settings.json") : AGY_SETTINGS_PATH);
@@ -407,9 +409,92 @@ export function resolveAgyQuotaSyncTargets(
     delete env.GEMINI_HOME;
     delete env.SSH_CONNECTION;
     delete env.AGY_ACP_FORCE_FILE_STORAGE;
-    targets.push({ env, liveQuotaPath });
+    targets.push({ env, liveQuotaPath, sourceId: src.id });
+  }
+  if (options.sourceId && options.sourceId !== "all") {
+    const matchedSource = discoveredSources.find((s) => s.id === options.sourceId);
+    const wantedQuotaPath = matchedSource?.liveQuotaPath
+      ? canonicalPath(matchedSource.liveQuotaPath)
+      : matchedSource?.kind === "native"
+        ? canonicalPath(rootLiveQuotaPath)
+        : "";
+    return targets.filter(
+      (t) =>
+        t.sourceId === options.sourceId ||
+        (Boolean(wantedQuotaPath) && canonicalPath(t.liveQuotaPath) === wantedQuotaPath)
+    );
   }
   return targets;
+}
+
+/** 创建带单飞防重与短冷却节流的手动 `agy models` 配额刷新器，供 POST /api/quota/refresh 调用。 */
+export function createManualQuotaRefresher(deps?: {
+  findAgyBin?: () => string | null;
+  resolveTargets?: (sourceId?: string) => Array<{ env: NodeJS.ProcessEnv; liveQuotaPath: string }>;
+  execTarget?: (agyBin: string, env: NodeJS.ProcessEnv) => Promise<boolean>;
+  cooldownMs?: number;
+  now?: () => number;
+}): (sourceId?: string) => Promise<LiveQuotaRefreshOutcome> {
+  const findBin = deps?.findAgyBin ?? findAgyBinary;
+  const getTargets = deps?.resolveTargets ?? ((sourceId?: string) => resolveAgyQuotaSyncTargets({ sourceId }));
+  const runTarget =
+    deps?.execTarget ??
+    ((agyBin: string, env: NodeJS.ProcessEnv) =>
+      new Promise<boolean>((resolve) => {
+        execFile(
+          agyBin,
+          ["models"],
+          { cwd: os.tmpdir(), env, timeout: 25_000, maxBuffer: 512 * 1024 },
+          (err) => resolve(!err)
+        );
+      }));
+  const cooldownMs = deps?.cooldownMs ?? MANUAL_QUOTA_REFRESH_COOLDOWN_MS;
+  const now = deps?.now ?? Date.now;
+  const inFlight = new Map<string, Promise<LiveQuotaRefreshOutcome>>();
+  const lastSuccessAt = new Map<string, number>();
+
+  return (sourceId?: string): Promise<LiveQuotaRefreshOutcome> => {
+    const scope = sourceId && sourceId !== "all" ? sourceId : "all";
+    const pending = inFlight.get(scope);
+    if (pending) return pending;
+
+    const lastOk = lastSuccessAt.get(scope) ?? 0;
+    const elapsed = now() - lastOk;
+    if (lastOk > 0 && elapsed < cooldownMs) {
+      const retryAfterSec = Math.max(1, Math.ceil((cooldownMs - elapsed) / 1000));
+      return Promise.resolve({
+        ok: false,
+        throttled: true,
+        retryAfterSec,
+        error: `刷新过于频繁，请 ${retryAfterSec}s 后重试`,
+      });
+    }
+
+    const task = (async (): Promise<LiveQuotaRefreshOutcome> => {
+      const agyBin = findBin();
+      if (!agyBin) {
+        return { ok: false, error: "未检测到 agy CLI，无法刷新官方周剩" };
+      }
+      const targets = getTargets(sourceId);
+      if (targets.length === 0) {
+        return { ok: false, error: "当前账号未接入 agy statusLine，无法刷新" };
+      }
+      let refreshed = 0;
+      for (const target of targets) {
+        if (await runTarget(agyBin, target.env)) refreshed += 1;
+      }
+      if (refreshed === 0) {
+        return { ok: false, refreshed: 0, total: targets.length, error: "刷新失败，请检查 agy 登录与网络" };
+      }
+      lastSuccessAt.set(scope, now());
+      return { ok: true, refreshed, total: targets.length };
+    })().finally(() => {
+      inFlight.delete(scope);
+    });
+
+    inFlight.set(scope, task);
+    return task;
+  };
 }
 
 /** 按需且带随机抖动地串行运行 `agy models` 触发官方 statusLine 刷新周剩配额（空闲/夜间零请求，零 Token 消耗）。 */
@@ -638,7 +723,8 @@ function startRemoteSharedResetsSyncLoop(): () => void {
 
 function bootstrapServer(): void {
   const provider = createMultiSourceTelemetryService(process.env.AGY_DATA_DIR);
-  const makeServer = () => createTelemetryHttpServer(provider, { staticDir: STATIC_DIR });
+  const refreshLiveQuota = createManualQuotaRefresher();
+  const makeServer = () => createTelemetryHttpServer(provider, { staticDir: STATIC_DIR, refreshLiveQuota });
   const servers: Server[] = [];
 
   const primary = makeServer();

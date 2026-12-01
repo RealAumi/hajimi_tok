@@ -23,9 +23,20 @@ const LOOPBACK_HOST_RE = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i; // 仅允
 const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]); // 受信回环 Origin 主机名集合
 const TRUSTED_ORIGIN_PORTS = new Set(["4318", "5173"]); // 仅放行本看板生产/开发端口，阻断本机其他无关端口跨站读取
 
+/** 手动刷新官方实时周剩接口结果 */
+export interface LiveQuotaRefreshOutcome {
+  ok: boolean;
+  refreshed?: number;
+  total?: number;
+  throttled?: boolean;
+  retryAfterSec?: number;
+  error?: string;
+}
+
 /** HTTP 服务可选配置项 */
 export interface TelemetryHttpServerOptions {
   staticDir?: string; // 前端构建产物静态托管目录路径
+  refreshLiveQuota?: (source?: string) => Promise<LiveQuotaRefreshOutcome>; // 手动触发 agy 官方周剩刷新回调
 }
 
 const MIME_TYPES: Record<string, string> = {
@@ -525,6 +536,25 @@ export function createTelemetryHttpServer(
         } catch (err) {
           replyJson(400, { error: err instanceof Error ? err.message : "删除周校准失败" });
         }
+        return;
+      }
+
+      // 1.1.3. 手动触发官方周剩刷新接口（POST /api/quota/refresh）
+      if (pathname === "/api/quota/refresh" && req.method === "POST") {
+        if (!options?.refreshLiveQuota) {
+          replyJson(501, { ok: false, error: "当前环境不支持手动刷新官方配额" });
+          return;
+        }
+        const outcome = await options.refreshLiveQuota(sourceParam);
+        if (outcome.throttled) {
+          replyJson(
+            429,
+            outcome,
+            outcome.retryAfterSec ? { "Retry-After": String(outcome.retryAfterSec) } : undefined
+          );
+          return;
+        }
+        replyJson(outcome.ok ? 200 : 503, outcome);
         return;
       }
 

@@ -743,4 +743,48 @@ describe("Independent CR P1 & P2 Regressions", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("strips inherited parent gen_metadata on /btw (trajectory_type=22), inherits parent & workspace, and restores side_question_titles", () => {
+    const tmpDir = mkTmp("agy-btw-compat-"), convDir = path.join(tmpDir, "conversations"), annDir = path.join(tmpDir, "annotations");
+    const parentId = "aaaaaaaa-1111-1111-1111-111111111111", btwId = "bbbbbbbb-2222-2222-2222-222222222222";
+    fs.mkdirSync(convDir, { recursive: true });
+    fs.mkdirSync(annDir, { recursive: true });
+    fs.mkdirSync(path.join(tmpDir, "brain", btwId, ".system_generated", "logs"), { recursive: true });
+    const encodeMap = (k: string, v: string) => encodeBytesField(20, concatBytes(encodeStringField(1, k), encodeStringField(2, v)));
+    const mkMeta = (cascadeId: string, lastStep: number, inp: number, cache: number, out: number) =>
+      encodeBytesField(1, concatBytes(
+        encodeBytesField(4, concatBytes(encodeVarintField(2, inp), encodeVarintField(3, out), encodeVarintField(5, cache))),
+        encodeStringField(19, "gemini-4-neon"), encodeStringField(21, "Gemini 4 Neon (XHigh)"),
+        encodeMap("cascade_id", cascadeId), encodeMap("last_step_index", String(lastStep)),
+      ));
+    const sumDb = new DatabaseSync(path.join(tmpDir, "conversation_summaries.db"));
+    sumDb.exec("CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, step_count INTEGER, last_modified_time TEXT, workspace_uris TEXT, status TEXT, agent_name TEXT, parent_conversation_id TEXT, nesting_depth INTEGER)");
+    sumDb.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").run(
+      parentId, "图例显示异常问题排查", 70, "2026-12-01T07:30:00.000Z", JSON.stringify(["file:///Users/leon/code/token"]), "completed", "", "", 0
+    );
+    sumDb.close();
+    fs.writeFileSync(path.join(annDir, `${parentId}.pbtxt`), `title:"图例显示异常问题排查" side_question_cascade_ids:"${btwId}" side_question_titles:{key:"${btwId}" value:"添加周剩刷新按钮"}`, "utf8");
+    const pDb = new DatabaseSync(path.join(convDir, `${parentId}.db`));
+    pDb.exec("CREATE TABLE trajectory_meta (trajectory_type INTEGER); INSERT INTO trajectory_meta VALUES (4); CREATE TABLE gen_metadata (idx INTEGER, data BLOB)");
+    pDb.prepare("INSERT INTO gen_metadata VALUES (?, ?)").run(0, mkMeta(parentId, 1, 18_000, 0, 500));
+    pDb.close();
+    const bDb = new DatabaseSync(path.join(convDir, `${btwId}.db`));
+    bDb.exec("CREATE TABLE trajectory_meta (trajectory_type INTEGER); INSERT INTO trajectory_meta VALUES (22); CREATE TABLE gen_metadata (idx INTEGER, data BLOB)");
+    bDb.prepare("INSERT INTO gen_metadata VALUES (?, ?)").run(0, mkMeta(parentId, 1, 18_000, 0, 500));
+    bDb.prepare("INSERT INTO gen_metadata VALUES (?, ?)").run(1, mkMeta(btwId, 70, 108_500, 0, 530));
+    bDb.prepare("INSERT INTO gen_metadata VALUES (?, ?)").run(2, mkMeta(btwId, 72, 3_600, 108_500, 400));
+    bDb.close();
+    fs.writeFileSync(path.join(tmpDir, "brain", btwId, ".system_generated", "logs", "transcript.jsonl"), [
+      JSON.stringify({ step_index: 69, type: "USER_INPUT", created_at: "2026-12-01T07:29:13.000Z", content: "<USER_REQUEST>这里的周剩是怎么个更新频率</USER_REQUEST>" }),
+      JSON.stringify({ step_index: 71, type: "PLANNER_RESPONSE", created_at: "2026-12-01T07:29:14.000Z", input_tokens: 108_500, cache_read_tokens: 0, output_tokens: 530 }),
+      JSON.stringify({ step_index: 73, type: "PLANNER_RESPONSE", created_at: "2026-12-01T07:29:39.000Z", input_tokens: 3_600, cache_read_tokens: 108_500, output_tokens: 400 }),
+    ].join("\n"), "utf8");
+    const svc = createTelemetryService(tmpDir);
+    const btw = svc.getConversationDetail(btwId)!;
+    expect(btw.callCount).toBe(2);
+    expect(btw.steps.map((s) => s.callIndex)).toEqual([0, 1]);
+    expect([btw.parentConversationId, btw.agentName, btw.workspaceName, btw.title]).toEqual([parentId, "btw", "token", "添加周剩刷新按钮"]);
+    const firstBtwNode = svc.getSummary({ cycle: "all" }).callTimeline.find((n) => n.conversationId === btwId && n.callIndex === 0);
+    expect([firstBtwNode?.agentName, firstBtwNode?.conversationTitle]).toEqual(["btw", "添加周剩刷新按钮"]);
+  });
 });

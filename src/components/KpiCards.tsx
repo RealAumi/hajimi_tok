@@ -1,11 +1,11 @@
 /**
  * Input: GlobalKpiTotals、ModelUsageBreakdown、UsageTimeBucket 与 CallNodePoint 类型、@/lib/format 格式化工具、@/lib/chartPath 曲线生成器、@/lib/modelStyle 配色解析器、@/lib/useWeeklyCalibration 周校准钩子与 @/components/ui 基础组件。
- * Output: 导出 KpiCards 顶部一体化四列建筑级核心指标条组件（含真实内联迷你趋势 Sparkline、3px 发丝占比条、前三格点击平滑跳转至下方对应图表、按模型拆解等效成本与官方周剩余%反算周满额）。
+ * Output: 导出 KpiCards 顶部一体化四列建筑级核心指标条组件（含真实内联迷你趋势 Sparkline、3px 发丝占比条、前三格点击平滑跳转至下方对应图表、按模型拆解等效成本与官方周剩余%手动刷新/反算周满额）。
  * Pos: 看板首屏统一 KPI 指标条层，对标 Vercel / OpenRouter / Stripe 单容器发丝分隔四列概览（src/components/KpiCards.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
-import { memo, useId, useMemo, useState, type KeyboardEvent } from "react";
-import { Info } from "lucide-react";
+import { memo, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { Info, RefreshCw } from "lucide-react";
 import type {
   CallNodePoint,
   GlobalKpiTotals,
@@ -45,6 +45,7 @@ export interface KpiCardsProps {
   liveQuota?: LivePoolQuotaSnapshot; // 可选：由 agy 官方 statusLine 桥接同步的实时官方周剩余
   isWorkspaceFiltered?: boolean; // 是否处于单一工作区筛选视图（禁止写回整池周校准）
   activeSource?: string; // 当前激活的数据源 ID（多账号场景下用于隔离周校准存储）
+  onRefreshLiveQuota?: () => Promise<void> | void; // 手动刷新官方周剩成功后触发的汇总重载回调
 }
 
 /** 迷你内联 SVG 趋势 Sparkline（>=2 个真实点时绘制平滑折线与淡渐变填充） */
@@ -157,8 +158,21 @@ export const KpiCards = memo(function KpiCards({
   liveQuota,
   isWorkspaceFiltered = false,
   activeSource = "",
+  onRefreshLiveQuota,
 }: KpiCardsProps) {
   const [costInfoOpen, setCostInfoOpen] = useState(false);
+  const [refreshingQuota, setRefreshingQuota] = useState(false);
+  const [quotaRefreshNotice, setQuotaRefreshNotice] = useState("");
+  const mountedRef = useRef(true);
+  const noticeTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current);
+    };
+  }, []);
 
   const {
     isWeeklyPoolView,
@@ -178,6 +192,37 @@ export const KpiCards = memo(function KpiCards({
     liveQuota,
     totals,
   });
+
+  const showQuotaNotice = (msg: string) => {
+    setQuotaRefreshNotice(msg);
+    if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current);
+    noticeTimerRef.current = window.setTimeout(() => {
+      if (mountedRef.current) setQuotaRefreshNotice("");
+    }, 4000);
+  };
+
+  const handleRefreshQuota = async () => {
+    if (refreshingQuota || !canWriteWeeklyCalibration) return;
+    setRefreshingQuota(true);
+    setQuotaRefreshNotice("");
+    try {
+      const srcQ =
+        activeSource && activeSource !== "all" ? `?source=${encodeURIComponent(activeSource)}` : "";
+      const res = await fetch(`/api/quota/refresh${srcQ}`, { method: "POST" });
+      const payload = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
+      if (!res.ok || !payload?.ok) {
+        if (mountedRef.current) {
+          showQuotaNotice(payload?.error || (res.status === 429 ? "刷新过快，请稍后再试" : "刷新失败"));
+        }
+        return;
+      }
+      await onRefreshLiveQuota?.();
+    } catch {
+      if (mountedRef.current) showQuotaNotice("刷新失败，请检查本地服务");
+    } finally {
+      if (mountedRef.current) setRefreshingQuota(false);
+    }
+  };
 
   // 1. 提取四组真实 Sparkline 序列（避免装饰性假线，点数 < 2 自动留白）
   const { tokenSpark, cacheSpark, tpsSpark, costSpark } = useMemo(() => {
@@ -549,30 +594,50 @@ export const KpiCards = memo(function KpiCards({
       {/* 单池 7d 周配额校准底栏（跨全宽独立成条，避免撑高第 4 格破坏双列/四列进度条齐平） */}
       {isWeeklyPoolView && (
         <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-t border-[var(--theme-border)] bg-[var(--theme-surface)] px-3 py-2 text-[11px] tabular-nums sm:px-5">
-          <label className="inline-flex shrink-0 items-center gap-1.5 text-[var(--theme-text-muted)]">
-            <span>周剩</span>
-            <Input
-              type="text"
-              inputMode="decimal"
-              disabled={!canWriteWeeklyCalibration}
-              title={
-                calibrationSyncError
-                  ? calibrationSyncError
-                  : canWriteWeeklyCalibration
-                    ? undefined
-                    : isCalibrationReadOnly
-                      ? "云端只读镜像，周剩自动跟随官方实时快照（手工修改请前往本机看板）"
-                      : "历史周视图或同步中仅支持只读查看，切回当前 7d 整池可修改校准"
-              }
-              aria-label="输入官方周剩余百分比以反算周满额"
-              placeholder="--"
-              value={draftPct}
-              onChange={(e) => handleRemainingPctChange(e.target.value)}
-              onBlur={onDraftBlur}
-              className="h-5.5 w-14 rounded px-1.5 text-center font-mono text-[11px] tabular-nums"
-            />
-            <span>%</span>
-          </label>
+          <div className="inline-flex min-w-0 items-center gap-1.5 text-[var(--theme-text-muted)]">
+            <label className="inline-flex shrink-0 items-center gap-1.5">
+              <span>周剩</span>
+              <Input
+                type="text"
+                inputMode="decimal"
+                disabled={!canWriteWeeklyCalibration}
+                title={
+                  calibrationSyncError
+                    ? calibrationSyncError
+                    : canWriteWeeklyCalibration
+                      ? undefined
+                      : isCalibrationReadOnly
+                        ? "云端只读镜像，周剩自动跟随官方实时快照（手工修改请前往本机看板）"
+                        : "历史周视图或同步中仅支持只读查看，切回当前 7d 整池可修改校准"
+                }
+                aria-label="输入官方周剩余百分比以反算周满额"
+                placeholder="--"
+                value={draftPct}
+                onChange={(e) => handleRemainingPctChange(e.target.value)}
+                onBlur={onDraftBlur}
+                className="h-5.5 w-14 rounded px-1.5 text-center font-mono text-[11px] tabular-nums"
+              />
+              <span>%</span>
+            </label>
+            {canWriteWeeklyCalibration && (
+              <button
+                type="button"
+                onClick={() => void handleRefreshQuota()}
+                disabled={refreshingQuota}
+                aria-label="手动刷新官方周剩余配额"
+                aria-busy={refreshingQuota}
+                title={refreshingQuota ? "正在刷新官方周剩..." : "立即刷新官方周剩"}
+                className="inline-flex size-5.5 shrink-0 cursor-pointer items-center justify-center rounded text-[var(--theme-text-muted)] transition-colors hover:bg-[var(--theme-surface-elevated)] hover:text-[var(--theme-text)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--theme-accent)] disabled:cursor-wait disabled:opacity-60"
+              >
+                <RefreshCw className={`size-3 ${refreshingQuota ? "animate-spin" : ""}`} />
+              </button>
+            )}
+            {quotaRefreshNotice && (
+              <span className="truncate text-[10.5px] text-amber-600 dark:text-amber-400">
+                {quotaRefreshNotice}
+              </span>
+            )}
+          </div>
           {weeklyProjection && activeCalibration ? (
             <Tooltip>
               <TooltipTrigger asChild>

@@ -247,22 +247,24 @@ function normalizeIsoTime(raw: unknown, fallbackIso: string): string {
   return fallbackIso;
 }
 
-/**
- * 职责：解析 annotations/<id>.pbtxt 获取备用标题与归档标记。
- * 参数：pbtxtPath — 注解文件路径。
- * 返回值：{ title, archived }。
- */
-export function parsePbtxtAnnotation(pbtxtPath: string): { title: string; archived: boolean } {
-  // 0. 读取 pbtxt 文本并还原八进制转义标题与归档布尔值
-  if (!fs.existsSync(pbtxtPath)) return { title: "", archived: false };
+function decodePbtxtString(raw: string): string {
+  return raw.replace(/(?:\\[0-7]{1,3})+/g, (seq) => UTF8_DECODER.decode(Uint8Array.from(seq.slice(1).split("\\").map((o) => Number.parseInt(o, 8)))))
+    .replace(/\\"/g, '"').replace(/\\\\/g, "\\").replace(/\\n/g, " ").trim();
+}
+
+/** 职责：解析 annotations/<id>.pbtxt 获取备用标题、归档标记与父会话内嵌 /btw 旁路标题表。 */
+export function parsePbtxtAnnotation(pbtxtPath: string): { title: string; archived: boolean; sideQuestionTitles: Record<string, string> } {
+  const sideQuestionTitles: Record<string, string> = {};
+  if (!fs.existsSync(pbtxtPath)) return { title: "", archived: false, sideQuestionTitles };
   try {
     const raw = fs.readFileSync(pbtxtPath, "utf8"), archived = /\barchived\s*:\s*true\b/i.test(raw);
+    for (const sm of raw.matchAll(/\bside_question_titles\s*:\s*\{\s*key\s*:\s*"([^"]+)"\s+value\s*:\s*"((?:[^"\\]|\\.)*)"\s*\}/g)) {
+      const t = decodePbtxtString(sm[2]);
+      if (sm[1] && t) sideQuestionTitles[sm[1]] = t;
+    }
     const m = raw.match(/\btitle\s*:\s*"((?:[^"\\]|\\.)*)"/);
-    if (!m) return { title: "", archived };
-    const title = m[1].replace(/(?:\\[0-7]{1,3})+/g, (seq) => UTF8_DECODER.decode(Uint8Array.from(seq.slice(1).split("\\").map((o) => Number.parseInt(o, 8)))))
-      .replace(/\\"/g, '"').replace(/\\\\/g, "\\").replace(/\\n/g, " ").trim();
-    return { title, archived };
-  } catch { return { title: "", archived: false }; }
+    return { title: m ? decodePbtxtString(m[1]) : "", archived, sideQuestionTitles };
+  } catch { return { title: "", archived: false, sideQuestionTitles }; }
 }
 
 /**
@@ -601,12 +603,28 @@ export function createTelemetryScanner(
         }
         const dbMetas: ParsedGenMetadata[] = [];
         let convMode: "wal-readonly" | "immutable-fallback" | "none" = "none";
+        let trajectoryType = 0, inheritedParentId = "", inheritedMaxStep = -1;
         if (fs.existsSync(dbPath)) {
           let opened: ReturnType<typeof openSqliteSafe> | null = null;
           try {
             opened = openSqliteSafe(dbPath); convMode = opened.mode; trackMode(opened.mode);
+            try {
+              const tm = opened.db.prepare("SELECT trajectory_type FROM trajectory_meta LIMIT 1").get() as { trajectory_type?: number } | undefined;
+              if (typeof tm?.trajectory_type === "number") trajectoryType = tm.trajectory_type;
+            } catch { /* 旧库或精简测试库无 trajectory_meta 表时忽略 */ }
             const rows = opened.db.prepare("SELECT idx, data FROM gen_metadata ORDER BY idx ASC").all() as Array<{ idx: number; data: Uint8Array }>;
-            for (const r of rows) if (r.data instanceof Uint8Array) { const d = decodeGenMetadata(r.data); if (d) dbMetas.push(d); }
+            for (const r of rows) {
+              if (!(r.data instanceof Uint8Array)) continue;
+              const d = decodeGenMetadata(r.data);
+              if (!d) continue;
+              // 剥离 /btw 或分叉会话从父轨迹拷贝的历史 gen_metadata，防止重复计费与错位 callIndex
+              if (d.cascadeId && d.cascadeId !== id) {
+                if (!inheritedParentId) inheritedParentId = d.cascadeId;
+                if (d.lastStepIndex !== null && d.lastStepIndex + 1 > inheritedMaxStep) inheritedMaxStep = d.lastStepIndex + 1;
+                continue;
+              }
+              dbMetas.push(d);
+            }
           } catch (e) {
             hadConvReadError = true;
             warnings.push(`读取会话库 ${id}.db 失败: ${(e as Error).message}`);
@@ -614,7 +632,8 @@ export function createTelemetryScanner(
           finally { try { opened?.db.close(); } catch { /* ignore */ } opened?.cleanup(); }
         }
 
-        const steps = mergeHybridSteps(dbMetas, jsonl.steps, fallbackIso, rates), ws = parseWorkspaceUris(sRow?.workspace_uris);
+        const ownJsonlSteps = inheritedMaxStep >= 0 ? jsonl.steps.filter((s) => s.stepIndex > inheritedMaxStep) : jsonl.steps;
+        const steps = mergeHybridSteps(dbMetas, ownJsonlSteps, fallbackIso, rates), ws = parseWorkspaceUris(sRow?.workspace_uris);
         const modelMap = new Map<string, number>(), toolUsageCounts: Record<string, number> = {};
         let inputTokens = 0, cacheReadTokens = 0, outputTokens = 0, thinkingTokens = 0, responseTokens = 0;
         let peakContextUsed = 0, contextLimit = 0, totalLatencyMs = 0, estimatedCostUsd = 0, cacheSavedUsd = 0;
@@ -633,18 +652,20 @@ export function createTelemetryScanner(
         const latestContextUsed = lastStep ? (lastStep.contextUsed > 0 ? lastStep.contextUsed : lastStep.inputTokens + lastStep.cacheReadTokens) : 0;
         const lastModifiedAt = jsonl.latestAt && jsonl.latestAt > fallbackIso ? jsonl.latestAt : fallbackIso;
         const rawTitle = sRow?.title?.trim() || pbtxt.title || jsonl.firstPromptPreview || `会话 ${id.slice(0, 8)}`;
-        const isRootConv = !(sRow?.parent_conversation_id ?? "");
+        const parentConversationId = sRow?.parent_conversation_id || inheritedParentId;
+        const isRootConv = !parentConversationId;
         const resolvedTitle = isRootConv && t3Link?.t3ThreadTitle ? t3Link.t3ThreadTitle : rawTitle;
         const runTitle =
           isRootConv && t3Link?.t3ThreadTitle && rawTitle !== t3Link.t3ThreadTitle && !rawTitle.startsWith("会话 ")
             ? rawTitle
             : undefined;
+        const firstOwnAt = inheritedMaxStep >= 0 ? (ownJsonlSteps[0]?.timestamp || "") : jsonl.earliestAt;
         const detail: ConversationDetail = {
           conversationId: id, title: resolvedTitle,
           firstPromptPreview: jsonl.firstPromptPreview, workspaceUri: ws.workspaceUri, workspaceName: ws.workspaceName, workspacePath: ws.workspacePath,
-          parentConversationId: sRow?.parent_conversation_id ?? "", nestingDepth: Number(sRow?.nesting_depth ?? 0),
-          agentName: sRow?.agent_name ?? "", archived: pbtxt.archived || Boolean(t3Link?.t3Archived), status: sRow?.status || "unknown",
-          createdAt: jsonl.earliestAt || steps[0]?.timestamp || lastModifiedAt, lastModifiedAt, models,
+          parentConversationId, nestingDepth: Number(sRow?.nesting_depth ?? (parentConversationId ? 1 : 0)),
+          agentName: sRow?.agent_name || (trajectoryType === 22 ? "btw" : ""), archived: pbtxt.archived || Boolean(t3Link?.t3Archived), status: sRow?.status || "unknown",
+          createdAt: firstOwnAt || steps[0]?.timestamp || lastModifiedAt, lastModifiedAt, models,
           primaryModel: models[0] || jsonl.activeModelFromSettings || "Unknown Model", callCount: steps.length,
           stepCount: Math.max(Number(sRow?.step_count ?? 0), jsonl.maxStepIndex + 1, steps.length),
           inputTokens, cacheReadTokens, outputTokens, thinkingTokens, responseTokens, totalTokens,
@@ -683,10 +704,19 @@ export function createTelemetryScanner(
         return "";
       };
       const childCounts = new Map<string, number>();
+      const parentSideTitlesCache = new Map<string, Record<string, string>>();
       for (const c of activeConversations) {
         if (c.parentConversationId) {
           childCounts.set(c.parentConversationId, (childCounts.get(c.parentConversationId) ?? 0) + 1);
           const parent = activeById.get(c.parentConversationId) ?? byId.get(c.parentConversationId);
+          if (c.agentName === "btw") {
+            let sqMap = parentSideTitlesCache.get(c.parentConversationId);
+            if (!sqMap) {
+              sqMap = parsePbtxtAnnotation(path.join(dataDir, "annotations", `${c.parentConversationId}.pbtxt`)).sideQuestionTitles;
+              parentSideTitlesCache.set(c.parentConversationId, sqMap);
+            }
+            if (sqMap[c.conversationId]) c.title = sqMap[c.conversationId];
+          }
           if (parent && c.title.startsWith("会话 ")) {
             const roleTag = c.agentName || c.conversationId.slice(0, 8);
             c.title = `${parent.title} · 子代理 (${roleTag})`;

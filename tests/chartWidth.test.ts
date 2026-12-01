@@ -320,4 +320,128 @@ describe("SVG chart overflow safeguards", () => {
     expect(dailyCacheHtml).toContain('viewBox="0 0 560 196"');
     expect(dailyCacheHtml).toContain("max-w-full");
   });
+
+  it("keeps interleaved multi-model lines continuous, hides multi-series area fills, and breaks only on wide gaps", () => {
+    const mkNode = (seq: number, minuteOffset: number, modelName: string): CallNodePoint => ({
+      ...sampleNodes[1],
+      seq,
+      callIndex: seq,
+      timestamp: new Date(Date.parse("2026-12-01T07:00:00.000Z") + minuteOffset * 60_000).toISOString(),
+      modelName,
+    });
+
+    // 单模型场景保留柔和渐变面积填充
+    const singleHtml = renderToStaticMarkup(
+      createElement(ModelCallChart, {
+        variant: "cacheRate",
+        nodes: sampleNodes,
+        byModel: sampleModels,
+        totalCallCount: 2,
+        onSelectConversationId: () => {},
+      })
+    );
+    expect(singleHtml).toContain('fill="url(#grad-cacheRate-');
+
+    // 双模型在 10 分钟内交替（中间穿插 6 次异模型）：两端都连成平滑折线、关闭多系列面积填充、无垂地虚线
+    const interleavedNodes: CallNodePoint[] = [
+      mkNode(1, 0, "Gemini 4 Neon"),
+      mkNode(2, 1, "Gemini 4 Hydrogen"),
+      mkNode(3, 2, "Gemini 4 Hydrogen"),
+      mkNode(4, 3, "Gemini 4 Hydrogen"),
+      mkNode(5, 4, "Gemini 4 Hydrogen"),
+      mkNode(6, 5, "Gemini 4 Hydrogen"),
+      mkNode(7, 6, "Gemini 4 Hydrogen"),
+      mkNode(8, 7, "Gemini 4 Neon"),
+    ];
+    const dualModels: ModelUsageBreakdown[] = [
+      { ...sampleModels[0], modelName: "Gemini 4 Neon", modelId: "gemini-4-neon" },
+      { ...sampleModels[0], modelName: "Gemini 4 Hydrogen", modelId: "gemini-4-hydrogen" },
+    ];
+    const dualHtml = renderToStaticMarkup(
+      createElement(ModelCallChart, {
+        variant: "cacheRate",
+        nodes: interleavedNodes,
+        byModel: dualModels,
+        totalCallCount: interleavedNodes.length,
+        onSelectConversationId: () => {},
+      })
+    );
+    expect(dualHtml).toContain('stroke="var(--theme-chart-7)"');
+    expect(dualHtml).toContain('stroke="var(--theme-chart-1)"');
+    expect(dualHtml).not.toContain('fill="url(#grad-cacheRate-');
+    expect(dualHtml).not.toContain('stroke-dasharray="2 2"');
+
+    // 长时静默大空窗（跨 7 次异模型且间隔 45 分钟）：Neon 断开为孤立圆点且不画垂地虚线
+    const wideGapNodes: CallNodePoint[] = [
+      mkNode(1, 0, "Gemini 4 Neon"),
+      mkNode(2, 5, "Gemini 4 Hydrogen"),
+      mkNode(3, 10, "Gemini 4 Hydrogen"),
+      mkNode(4, 15, "Gemini 4 Hydrogen"),
+      mkNode(5, 20, "Gemini 4 Hydrogen"),
+      mkNode(6, 25, "Gemini 4 Hydrogen"),
+      mkNode(7, 30, "Gemini 4 Hydrogen"),
+      mkNode(8, 35, "Gemini 4 Hydrogen"),
+      mkNode(9, 45, "Gemini 4 Neon"),
+    ];
+    const wideGapHtml = renderToStaticMarkup(
+      createElement(ModelCallChart, {
+        variant: "cacheRate",
+        nodes: wideGapNodes,
+        byModel: dualModels,
+        totalCallCount: wideGapNodes.length,
+        onSelectConversationId: () => {},
+      })
+    );
+    expect(wideGapHtml).not.toContain('stroke="var(--theme-chart-7)"');
+    expect(wideGapHtml).toContain('fill="var(--theme-chart-7)"');
+    expect(wideGapHtml).not.toContain('stroke-dasharray="2 2"');
+  });
+
+  it("treats /btw first call as cold-start (not cache miss) and defaults DailyUsageCard to today tab when only today is active", () => {
+    const btwColdNode: CallNodePoint = {
+      ...sampleNodes[0],
+      seq: 10,
+      conversationId: "btw-conv-1",
+      conversationTitle: "添加周剩刷新按钮",
+      agentName: "btw",
+      callIndex: 0,
+      inputTokens: 108_500,
+      cacheReadTokens: 0,
+    };
+    const cacheHtml = renderToStaticMarkup(
+      createElement(ModelCallChart, {
+        variant: "cacheRate",
+        nodes: [btwColdNode, { ...btwColdNode, seq: 11, callIndex: 1, inputTokens: 3_600, cacheReadTokens: 108_500 }],
+        byModel: sampleModels,
+        totalCallCount: 2,
+        onSelectConversationId: () => {},
+      })
+    );
+    expect(cacheHtml).not.toContain("掉 1 次");
+
+    vi.stubGlobal("window", {
+      localStorage: {
+        getItem: (key: string) =>
+          key === "agy_chart_daily_granularity_v1" ? JSON.stringify("7d") : null,
+        setItem: () => {},
+      },
+    });
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const todayKey = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+    const singleTodayDaily: UsageTimeBucket[] = [{ ...sampleDaily[0], bucketKey: todayKey, label: todayKey.slice(5) }];
+    const dailyAutoTodayHtml = renderToStaticMarkup(
+      createElement(DailyUsageCard, {
+        dailyTrend: singleTodayDaily,
+        callTimeline: [{ ...sampleNodes[0], timestamp: now.toISOString() }],
+        byModel: sampleModels,
+        windowKey: "60",
+        onWindowKeyChange: () => {},
+        hoveredSeq: null,
+        onHoverSeq: () => {},
+        onSelectConversationId: () => {},
+      })
+    );
+    expect(dailyAutoTodayHtml).toContain("今日消耗");
+  });
 });

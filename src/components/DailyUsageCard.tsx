@@ -135,6 +135,13 @@ export const DailyUsageCard = memo(function DailyUsageCard({
   const [granularity, setGranularity] = useState<TrendGranularityMode>(() =>
     readStoredJson<string>("agy_chart_daily_granularity_v1", "7d") === "today" ? "today" : "7d"
   );
+  const [manualGranularity, setManualGranularity] = useState(false);
+  const isSingleTodayOnly = useMemo(() => {
+    const active = dailyTrend.filter((b) => b.totalTokens > 0 || b.callCount > 0);
+    return active.length === 1 && active[0].bucketKey === toLocalDayKey(new Date());
+  }, [dailyTrend]);
+  const effectiveGranularity: TrendGranularityMode =
+    !manualGranularity && isSingleTodayOnly ? "today" : granularity;
   const [metric, setMetric] = useState<DailyMetricMode>(() =>
     readStoredJson<string>("agy_chart_daily_metric_v2", "tokens") === "cost" ? "cost" : "tokens"
   );
@@ -142,11 +149,7 @@ export const DailyUsageCard = memo(function DailyUsageCard({
     () => new Set(readStoredJson<string[]>("agy_chart_hidden_daily_usage_v1", []))
   );
   const [hoveredDayIdx, setHoveredDayIdx] = useState<number | null>(null);
-  const { containerRef, wrapRef, svgWidth } = useContainerWidth(granularity === "7d", 560);
-
-  useEffect(() => {
-    writeStoredJson("agy_chart_daily_granularity_v1", granularity);
-  }, [granularity]);
+  const { containerRef, wrapRef, svgWidth } = useContainerWidth(effectiveGranularity === "7d", 560);
 
   useEffect(() => {
     writeStoredJson("agy_chart_daily_metric_v2", metric);
@@ -179,10 +182,10 @@ export const DailyUsageCard = memo(function DailyUsageCard({
   // 1.1. 「今日」模式筛选自然今日节点
   const { todayNodes, todayByModel, todayTotalCalls } = useMemo(
     () =>
-      granularity === "today"
+      effectiveGranularity === "today"
         ? extractTodayCallSummary(callTimeline, byModel, dailyTrend)
         : { todayNodes: [], todayByModel: [], todayTotalCalls: 0 },
-    [granularity, callTimeline, byModel, dailyTrend]
+    [effectiveGranularity, callTimeline, byModel, dailyTrend]
   );
 
   // 1.2. 整理「按日」分模型数据并分配无冲突色值
@@ -269,11 +272,16 @@ export const DailyUsageCard = memo(function DailyUsageCard({
     };
   }, [dailyTrend]);
 
-  // 1.3. 粒度切换器
+  // 1.3. 粒度切换器（仅含今日单活跃日时默认展示「今日」，用户手动点击后锁定本次视图偏好）
   const granularityTabs = (
     <Tabs
-      value={granularity}
-      onValueChange={(v) => setGranularity(v as TrendGranularityMode)}
+      value={effectiveGranularity}
+      onValueChange={(v) => {
+        const next = v as TrendGranularityMode;
+        setManualGranularity(true);
+        setGranularity(next);
+        writeStoredJson("agy_chart_daily_granularity_v1", next);
+      }}
       aria-label="趋势时间范围切换"
     >
       <TabsList className="h-6 p-0.5">
@@ -288,7 +296,7 @@ export const DailyUsageCard = memo(function DailyUsageCard({
   );
 
   // 2.1. 「今日」模式：单次节点调用增量折线图
-  if (granularity === "today") {
+  if (effectiveGranularity === "today") {
     return (
       <ModelCallChart
         variant="tokens"

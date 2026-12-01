@@ -626,6 +626,7 @@ export function createTelemetryService(
             conversationTitle: conv.title || `会话 ${conv.conversationId.slice(0, 8)}`,
             rootConversationId: rootConv.conversationId,
             rootConversationTitle: rootConv.title || `会话 ${rootConv.conversationId.slice(0, 8)}`,
+            ...(conv.agentName ? { agentName: conv.agentName } : {}),
             callIndex: step.callIndex,
             timestamp: step.timestamp,
             modelName: modelLabel,

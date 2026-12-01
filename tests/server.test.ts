@@ -532,15 +532,15 @@ describe("HTTP Telemetry Server (server/app.ts)", () => {
   });
 
   it("gates background agy quota sync on actual usage or reset boundary with jitter and env opt-out", () => {
-    expect(resolveQuotaSyncIntervalMs({})).toBe(30 * 60_000);
+    expect(resolveQuotaSyncIntervalMs({})).toBe(10 * 60_000);
     expect(resolveQuotaSyncIntervalMs({ MITOK_DISABLE_QUOTA_POLL: "1" })).toBe(0);
     expect(resolveQuotaSyncIntervalMs({ AGY_DISABLE_QUOTA_SYNC: "1" })).toBe(0);
     expect(resolveQuotaSyncIntervalMs({ AGY_QUOTA_SYNC_INTERVAL_MS: String(45 * 60_000) })).toBe(45 * 60_000);
-    expect(resolveQuotaSyncIntervalMs({ AGY_QUOTA_SYNC_INTERVAL_MS: "1000" })).toBe(30 * 60_000);
+    expect(resolveQuotaSyncIntervalMs({ AGY_QUOTA_SYNC_INTERVAL_MS: "1000" })).toBe(10 * 60_000);
 
-    expect(computeJitteredDelayMs(30 * 60_000, 0)).toBe(Math.round(30 * 60_000 * 0.85));
-    expect(computeJitteredDelayMs(30 * 60_000, 0.5)).toBe(30 * 60_000);
-    expect(computeJitteredDelayMs(30 * 60_000, 1)).toBe(Math.round(30 * 60_000 * 1.15));
+    expect(computeJitteredDelayMs(10 * 60_000, 0)).toBe(Math.round(10 * 60_000 * 0.85));
+    expect(computeJitteredDelayMs(10 * 60_000, 0.5)).toBe(10 * 60_000);
+    expect(computeJitteredDelayMs(10 * 60_000, 1)).toBe(Math.round(10 * 60_000 * 1.15));
 
     const sig = extractQuotaSyncSignal([
       {
