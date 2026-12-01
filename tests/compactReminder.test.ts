@@ -1,15 +1,18 @@
 /**
- * Input: vitest 断言工具、node:fs/os/path/child_process，以及 scripts/compact-reminder-hook.mjs 导出函数。
- * Output: 覆盖 400K 上下文软提醒 Hook 的触发阈值、零熔断、防宿主 metadata panic 回归、Stop 兜底补卡与防死循环、周期去重、CHECKPOINT/回落重置、跨块 UTF-8 边界、CLI 管道及无侵入安装卸载测试。
+ * Input: vitest 断言工具、node:fs/net/os/path/child_process，server/app HTTP 服务工厂以及 scripts/compact-reminder-hook.mjs 导出函数。
+ * Output: 覆盖 400K 上下文软提醒 Hook 的触发阈值、零熔断、防宿主 metadata panic 回归、Stop 兜底补卡与防死循环、周期去重、CHECKPOINT/回落重置、跨块 UTF-8 边界、CLI 管道、遗留旧脚本安全迁移、配置/日志健康体检及 /api/hook/compact/* HTTP 路由测试。
  * Pos: 可选 400K 压缩软提醒 Hook 单元测试套件（tests/compactReminder.test.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
+import type { CompactHookHealth, TelemetryProvider } from "../src/types/telemetry";
+import { createTelemetryHttpServer } from "../server/app";
 
 const SCRIPT_ABS = path.resolve(process.cwd(), "scripts/compact-reminder-hook.mjs");
 
@@ -28,6 +31,14 @@ interface HookModule {
     removed: boolean;
     reason: string;
   };
+  inspectCompactReminderHookHealth: (opts?: {
+    geminiDir?: string;
+    hooksPath?: string;
+    optOutPath?: string | null;
+    logPath?: string;
+    expectedCmd?: string;
+    nowMs?: number;
+  }) => CompactHookHealth;
 }
 
 const tempDirs: string[] = [];
@@ -302,5 +313,214 @@ describe("400K Context Compact Soft-Reminder Hook", () => {
     expect(mod.installCompactReminderHook({ hooksPath: autoHooksPath, optOutPath, auto: true }).installed).toBe(false);
     expect(mod.installCompactReminderHook({ hooksPath: autoHooksPath, optOutPath, auto: false }).installed).toBe(true);
     expect(fs.existsSync(optOutPath)).toBe(false);
+
+    // 5. 早期 11-27 遗留旧脚本（带 PATH= 前缀与双标记）允许安全自动迁移；同名但无标记的陌生脚本拒绝覆盖
+    const legacyDir = mkTmp("hamiji-compact-legacy-");
+    const legacyHooksDir = path.join(legacyDir, "hooks");
+    fs.mkdirSync(legacyHooksDir, { recursive: true });
+    const legacyScriptPath = path.join(legacyHooksDir, "context-compact-reminder.mjs");
+    const legacyHooksPath = path.join(legacyDir, "hooks.json");
+    fs.writeFileSync(
+      legacyScriptPath,
+      `export const REMIND_THRESHOLD_TOKENS = 400_000;\nexport const REMINDER_MARKER = "${mod.REMINDER_MARKER}";\n`,
+      "utf8"
+    );
+    fs.writeFileSync(
+      legacyHooksPath,
+      JSON.stringify({
+        ponytail: { enabled: true },
+        [mod.HOOK_KEY]: {
+          enabled: true,
+          PreInvocation: [{ type: "command", command: 'PATH="/opt/homebrew/bin:$PATH" node ./hooks/context-compact-reminder.mjs', timeout: 5 }],
+        },
+      }),
+      "utf8"
+    );
+    expect(mod.installCompactReminderHook({ hooksPath: legacyHooksPath, auto: true }).installed).toBe(true);
+    const migrated = JSON.parse(fs.readFileSync(legacyHooksPath, "utf8")) as Record<string, { Stop?: unknown[] }>;
+    expect(migrated.ponytail).toEqual({ enabled: true });
+    expect(migrated[mod.HOOK_KEY]?.Stop).toHaveLength(1);
+
+    // 无标记的陌生同名文件不得覆盖
+    fs.writeFileSync(legacyScriptPath, "console.log('unrelated custom script');\n", "utf8");
+    fs.writeFileSync(
+      legacyHooksPath,
+      JSON.stringify({
+        [mod.HOOK_KEY]: {
+          enabled: true,
+          PreInvocation: [{ type: "command", command: "node ./hooks/context-compact-reminder.mjs", timeout: 5 }],
+        },
+      }),
+      "utf8"
+    );
+    expect(mod.installCompactReminderHook({ hooksPath: legacyHooksPath, auto: true }).installed).toBe(false);
+  });
+
+  it("inspects hook config, paths, and Antigravity log across ok/warn/error/disabled/unavailable states", async () => {
+    const mod = (await import(pathToFileURL(SCRIPT_ABS).href)) as HookModule;
+    const dir = mkTmp("hamiji-compact-health-");
+    const geminiDir = path.join(dir, ".gemini");
+    const hooksPath = path.join(geminiDir, "config", "hooks.json");
+    const optOutPath = path.join(dir, "disabled");
+    const logPath = path.join(dir, "language_server.log");
+    const now = new Date(2026, 11, 1, 19, 10, 0).getTime();
+
+    // 1. 未安装 Antigravity (~/.gemini 不存在) -> unavailable
+    expect(mod.inspectCompactReminderHookHealth({ geminiDir, hooksPath, optOutPath, logPath, nowMs: now }).status).toBe("unavailable");
+
+    fs.mkdirSync(path.dirname(hooksPath), { recursive: true });
+    // 2. 退订标记 -> disabled (支持重新启用)
+    fs.writeFileSync(optOutPath, "2026-12-01T00:00:00Z\n", "utf8");
+    const disabled = mod.inspectCompactReminderHookHealth({ geminiDir, hooksPath, optOutPath, logPath, nowMs: now });
+    expect(disabled.status).toBe("disabled");
+    expect(disabled.canRepair).toBe(true);
+    fs.rmSync(optOutPath);
+
+    // 3. 缺少 hooks.json -> error (支持一键修复)
+    const missing = mod.inspectCompactReminderHookHealth({ geminiDir, hooksPath, optOutPath, logPath, nowMs: now });
+    expect(missing.status).toBe("error");
+    expect(missing.canRepair).toBe(true);
+
+    // 4. 失效 Node 路径 -> error (支持一键修复)
+    fs.writeFileSync(
+      hooksPath,
+      JSON.stringify({
+        [mod.HOOK_KEY]: {
+          enabled: true,
+          PreInvocation: [{ type: "command", command: `"/nonexistent/v99/bin/node" "${SCRIPT_ABS}"`, timeout: 5 }],
+          Stop: [{ type: "command", command: `"/nonexistent/v99/bin/node" "${SCRIPT_ABS}"`, timeout: 5 }],
+        },
+      }),
+      "utf8"
+    );
+    const staleNode = mod.inspectCompactReminderHookHealth({ geminiDir, hooksPath, optOutPath, logPath, nowMs: now });
+    expect(staleNode.status).toBe("error");
+    expect(staleNode.canRepair).toBe(true);
+
+    // 4.5 非本仓库托管的自定义 Hook -> warn 且拒绝自动覆盖 (canRepair=false)
+    fs.writeFileSync(
+      hooksPath,
+      JSON.stringify({
+        [mod.HOOK_KEY]: {
+          enabled: true,
+          PreInvocation: [{ type: "command", command: "/usr/local/bin/custom-hook.sh", timeout: 5 }],
+        },
+      }),
+      "utf8"
+    );
+    const customHook = mod.inspectCompactReminderHookHealth({ geminiDir, hooksPath, optOutPath, logPath, nowMs: now });
+    expect(customHook.status).toBe("warn");
+    expect(customHook.canRepair).toBe(false);
+
+    // 5. 仅含 PreInvocation 缺 Stop -> warn (支持一键修复)
+    fs.writeFileSync(
+      hooksPath,
+      JSON.stringify({
+        [mod.HOOK_KEY]: {
+          enabled: true,
+          PreInvocation: [{ type: "command", command: `"${process.execPath}" "${SCRIPT_ABS}"`, timeout: 5 }],
+        },
+      }),
+      "utf8"
+    );
+    const noStop = mod.inspectCompactReminderHookHealth({ geminiDir, hooksPath, optOutPath, logPath, nowMs: now });
+    expect(noStop.status).toBe("warn");
+    expect(noStop.canRepair).toBe(true);
+
+    // 6. 一键安装完整配置 + Antigravity 重启于配置之后且无报错 -> ok (绿灯)
+    expect(mod.installCompactReminderHook({ hooksPath, optOutPath }).installed).toBe(true);
+    const hooksTime = new Date(2026, 11, 1, 18, 52, 0);
+    fs.utimesSync(hooksPath, hooksTime, hooksTime);
+    fs.writeFileSync(
+      logPath,
+      "ERROR: logging before google.Init: I1201 19:03:25.000000 1 server.go:2796] Starting language server process with pid 123\n",
+      "utf8"
+    );
+    const logTime = new Date(2026, 11, 1, 19, 9, 0);
+    fs.utimesSync(logPath, logTime, logTime);
+    const ok = mod.inspectCompactReminderHookHealth({ geminiDir, hooksPath, optOutPath, logPath, nowMs: now });
+    expect(ok.status).toBe("ok");
+    expect(ok.recentErrorCount).toBe(0);
+    expect(ok.needsRestart).toBe(false);
+
+    // 7. 当前已加载配置的 Antigravity 运行期报 panic -> error (红灯 + 捕获报错摘要)
+    fs.appendFileSync(
+      logPath,
+      'ERROR: logging before google.Init: E1201 19:08:10.123456 99 hookcaller.go:56] hook "jsonhook__context-compact-reminder_PreInvocation_0_0" panicked: type mismatch: cannot convert string to message\n' +
+      'ERROR: logging before google.Init: E1201 19:08:10.123500 99 provider.go:34] pre-invocation hook "jsonhook__context-compact-reminder_PreInvocation_0_0" failed: hook jsonhook__context-compact-reminder_PreInvocation_0_0 panicked: type mismatch: cannot convert string to message\n',
+      "utf8"
+    );
+    fs.utimesSync(logPath, logTime, logTime);
+    const runtimeErr = mod.inspectCompactReminderHookHealth({ geminiDir, hooksPath, optOutPath, logPath, nowMs: now });
+    expect(runtimeErr.status).toBe("error");
+    expect(runtimeErr.recentErrorCount).toBe(1);
+    expect(runtimeErr.lastErrorAt).toBe("12-01 19:08:10");
+    expect(runtimeErr.lastErrorSnippet).toContain("type mismatch");
+
+    // 8. 磁盘配置更新晚于当前 Antigravity 启动时间 -> warn + needsRestart (黄灯提醒重启)
+    const newerHooksTime = new Date(2026, 11, 1, 19, 8, 30);
+    fs.utimesSync(hooksPath, newerHooksTime, newerHooksTime);
+    const needsRestart = mod.inspectCompactReminderHookHealth({ geminiDir, hooksPath, optOutPath, logPath, nowMs: now });
+    expect(needsRestart.status).toBe("warn");
+    expect(needsRestart.needsRestart).toBe(true);
+  });
+
+  it("exposes GET /api/hook/compact/status and POST /api/hook/compact/repair with proper status codes", async () => {
+    const provider: TelemetryProvider = {
+      getSummary: () => ({} as ReturnType<TelemetryProvider["getSummary"]>),
+      getConversationDetail: () => null,
+      getHealth: () => ({} as ReturnType<TelemetryProvider["getHealth"]>),
+    };
+    const seenForces: boolean[] = [];
+    let repaired = true;
+    const sampleHealth: CompactHookHealth = {
+      status: "ok",
+      summary: "400K 提醒运行正常",
+      detail: "ok",
+      canRepair: false,
+      needsRestart: false,
+      checkedAt: "2026-12-01T11:10:00.000Z",
+      recentErrorCount: 0,
+    };
+
+    const srv = createTelemetryHttpServer(provider, {
+      getCompactHookHealth: (force = false) => {
+        seenForces.push(force);
+        return sampleHealth;
+      },
+      repairCompactHook: () => ({ ...sampleHealth, repaired, message: repaired ? "已修复" : "自定义未覆盖" }),
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const port = (srv.address() as AddressInfo).port;
+    try {
+      const s1 = await fetch(`http://127.0.0.1:${port}/api/hook/compact/status`);
+      expect(s1.status).toBe(200);
+      expect(await s1.json()).toEqual(sampleHealth);
+
+      const s2 = await fetch(`http://127.0.0.1:${port}/api/hook/compact/status?force=1`);
+      expect(s2.status).toBe(200);
+      expect(seenForces).toEqual([false, true]);
+
+      const r1 = await fetch(`http://127.0.0.1:${port}/api/hook/compact/repair`, { method: "POST" });
+      expect(r1.status).toBe(200);
+      expect((await r1.json()).repaired).toBe(true);
+
+      repaired = false;
+      const r2 = await fetch(`http://127.0.0.1:${port}/api/hook/compact/repair`, { method: "POST" });
+      expect(r2.status).toBe(409);
+    } finally {
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
+
+    // 未配置回调时（如远程/最小实例）status 返 404、repair 返 501
+    const bare = createTelemetryHttpServer(provider);
+    await new Promise<void>((r) => bare.listen(0, "127.0.0.1", r));
+    const barePort = (bare.address() as AddressInfo).port;
+    try {
+      expect((await fetch(`http://127.0.0.1:${barePort}/api/hook/compact/status`)).status).toBe(404);
+      expect((await fetch(`http://127.0.0.1:${barePort}/api/hook/compact/repair`, { method: "POST" })).status).toBe(501);
+    } finally {
+      await new Promise<void>((r) => bare.close(() => r()));
+    }
   });
 });

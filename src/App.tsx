@@ -32,6 +32,7 @@ import {
   ConversationExplorer,
   groupByMainConversation,
 } from "@/components/ConversationExplorer";
+import { CompactHookIndicator } from "@/components/CompactHookIndicator";
 import { GithubRepoButton } from "@/components/GithubRepoButton";
 import { SourceSwitcherBar } from "@/components/SourceSwitcherBar";
 import { ThemeSwitcher } from "@/components/ThemeSwitcher";
@@ -555,6 +556,8 @@ export function App() {
                 )}
 
               <span className="hidden h-4 w-px bg-[var(--theme-border)] sm:inline-block" />
+
+              <CompactHookIndicator />
 
               <Tooltip>
                 <TooltipTrigger asChild>

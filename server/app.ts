@@ -1,6 +1,6 @@
 /**
  * Input: node:crypto、node:fs、node:http、node:path、node:url、node:zlib 与 TelemetryProvider 领域服务接口。
- * Output: 导出 createTelemetryHttpServer HTTP 服务工厂与 parseSummaryQuery 查询参数解析函数。
+ * Output: 导出 createTelemetryHttpServer HTTP 服务工厂、createCompactHookController 400K Hook 体检/修复控制器与 parseSummaryQuery 查询参数解析函数。
  * Pos: 服务端只读 HTTP API 路由层与前端静态资源安全托管层。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -9,9 +9,10 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import { URL } from "node:url";
+import { pathToFileURL, URL } from "node:url";
 import zlib from "node:zlib";
 import type {
+  CompactHookHealth,
   QuotaCycleMode,
   TelemetryFilterOptions,
   TelemetryProvider,
@@ -33,10 +34,59 @@ export interface LiveQuotaRefreshOutcome {
   error?: string;
 }
 
+/** 一键修复 400K 压缩提醒 Hook 返回载荷 */
+export interface CompactHookRepairOutcome extends CompactHookHealth {
+  repaired: boolean;
+  message: string;
+}
+
 /** HTTP 服务可选配置项 */
 export interface TelemetryHttpServerOptions {
   staticDir?: string; // 前端构建产物静态托管目录路径
   refreshLiveQuota?: (source?: string) => Promise<LiveQuotaRefreshOutcome>; // 手动触发 agy 官方周剩刷新回调
+  getCompactHookHealth?: (force?: boolean) => Promise<CompactHookHealth> | CompactHookHealth; // 读取本机 400K Hook 体检状态
+  repairCompactHook?: () => Promise<CompactHookRepairOutcome> | CompactHookRepairOutcome; // 一键修复/重装 400K Hook
+}
+
+/** 创建基于仓库 scripts/compact-reminder-hook.mjs 的 400K Hook 体检（10s 缓存）与一键修复控制器。 */
+export function createCompactHookController(repoRoot: string): {
+  getCompactHookHealth: (force?: boolean) => Promise<CompactHookHealth>;
+  repairCompactHook: () => Promise<CompactHookRepairOutcome>;
+} {
+  type HookMod = {
+    inspectCompactReminderHookHealth: () => CompactHookHealth;
+    installCompactReminderHook: (opts?: { auto?: boolean }) => { installed: boolean; reason: string };
+  };
+  const hookScript = path.join(repoRoot, "scripts", "compact-reminder-hook.mjs");
+  const unavailable = (): CompactHookHealth => ({
+    status: "unavailable",
+    summary: "未检测到 400K Hook 脚本",
+    detail: "未找到仓库内 scripts/compact-reminder-hook.mjs。",
+    canRepair: false,
+    needsRestart: false,
+    checkedAt: new Date().toISOString(),
+    recentErrorCount: 0,
+  });
+  let modPromise: Promise<HookMod> | null = null;
+  let cached: { at: number; value: CompactHookHealth } | null = null;
+  const load = () => (modPromise ??= import(pathToFileURL(hookScript).href) as Promise<HookMod>);
+  return {
+    getCompactHookHealth: async (force = false) => {
+      if (!fs.existsSync(hookScript)) return unavailable();
+      if (!force && cached && Date.now() - cached.at < 10_000) return cached.value;
+      const value = (await load()).inspectCompactReminderHookHealth();
+      cached = { at: Date.now(), value };
+      return value;
+    },
+    repairCompactHook: async () => {
+      if (!fs.existsSync(hookScript)) return { ...unavailable(), repaired: false, message: "仓库脚本缺失" };
+      const mod = await load();
+      const res = mod.installCompactReminderHook({ auto: false });
+      const value = mod.inspectCompactReminderHookHealth();
+      cached = { at: Date.now(), value };
+      return { ...value, repaired: res.installed, message: res.reason };
+    },
+  };
 }
 
 const MIME_TYPES: Record<string, string> = {
@@ -555,6 +605,26 @@ export function createTelemetryHttpServer(
           return;
         }
         replyJson(outcome.ok ? 200 : 503, outcome);
+        return;
+      }
+
+      // 1.1.4. 400K 压缩提醒 Hook 体检与一键修复接口（GET /api/hook/compact/status & POST /api/hook/compact/repair）
+      if (pathname === "/api/hook/compact/status" && req.method === "GET") {
+        if (!options?.getCompactHookHealth) {
+          replyJson(404, { error: "Compact hook status unavailable" });
+          return;
+        }
+        const force = url.searchParams.get("force") === "1" || url.searchParams.get("force") === "true";
+        replyJson(200, await options.getCompactHookHealth(force));
+        return;
+      }
+      if (pathname === "/api/hook/compact/repair" && req.method === "POST") {
+        if (!options?.repairCompactHook) {
+          replyJson(501, { error: "当前环境不支持一键修复 400K 提醒 Hook" });
+          return;
+        }
+        const outcome = await options.repairCompactHook();
+        replyJson(outcome.repaired ? 200 : 409, outcome);
         return;
       }
 

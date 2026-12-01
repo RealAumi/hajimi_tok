@@ -11,7 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { DataSourceInfo, TelemetryProvider } from "../src/types/telemetry";
-import { createTelemetryHttpServer, type LiveQuotaRefreshOutcome } from "./app";
+import { createCompactHookController, createTelemetryHttpServer, type LiveQuotaRefreshOutcome } from "./app";
 import { createMultiSourceTelemetryService } from "./multiSource";
 import { fetchAndCacheRemoteSharedResets, readLiveQuotaSnapshots } from "./resetStore";
 import { discoverLocalDataSources, sanitizeSourceSlug } from "./sources";
@@ -655,12 +655,18 @@ function startSilentAutoUpdateLoop(onSupervisorRestart: () => void): () => void 
   };
 }
 
-/** 生产常驻启动时幂等补装 400K 压缩提醒 Hook（尊重用户卸载退订与 AGY_SKIP_COMPACT_HOOK=1） */
-function ensureCompactReminderHookOnBoot(): void {
-  if (!IS_CANONICAL_PROD_INSTANCE || process.env.AGY_SKIP_COMPACT_HOOK === "1") return;
+/** 生产常驻启动及每 30 分钟幂等自愈 400K 压缩提醒 Hook（尊重退订标记与 AGY_SKIP_COMPACT_HOOK=1） */
+function startCompactHookSelfHealLoop(): () => void {
+  if (!IS_CANONICAL_PROD_INSTANCE || process.env.AGY_SKIP_COMPACT_HOOK === "1") return () => undefined;
   const hookScript = path.join(REPO_ROOT, "scripts", "compact-reminder-hook.mjs");
-  if (!fs.existsSync(hookScript) || !fs.existsSync(path.join(os.homedir(), ".gemini"))) return;
-  execFile(process.execPath, [hookScript, "--auto-install"], { timeout: 5000 }, () => undefined);
+  const runOnce = () => {
+    if (!fs.existsSync(hookScript) || !fs.existsSync(path.join(os.homedir(), ".gemini"))) return;
+    execFile(process.execPath, [hookScript, "--auto-install"], { timeout: 5000 }, () => undefined);
+  };
+  runOnce();
+  const timer = setInterval(runOnce, REMOTE_RESETS_INTERVAL_MS);
+  timer.unref();
+  return () => clearInterval(timer);
 }
 
 /** 生产常驻启动后 10 秒检查可选仓库外后置同步钩子（仅当 dist 指纹变化时才会由钩子自行触发远程部署）。 */
@@ -724,7 +730,9 @@ function startRemoteSharedResetsSyncLoop(): () => void {
 function bootstrapServer(): void {
   const provider = createMultiSourceTelemetryService(process.env.AGY_DATA_DIR);
   const refreshLiveQuota = createManualQuotaRefresher();
-  const makeServer = () => createTelemetryHttpServer(provider, { staticDir: STATIC_DIR, refreshLiveQuota });
+  const compactHook = createCompactHookController(REPO_ROOT);
+  const makeServer = () =>
+    createTelemetryHttpServer(provider, { staticDir: STATIC_DIR, refreshLiveQuota, ...compactHook });
   const servers: Server[] = [];
 
   const primary = makeServer();
@@ -744,6 +752,7 @@ function bootstrapServer(): void {
   }
 
   const shutdown = () => {
+    stopCompactSelfHeal();
     stopQuotaSync();
     stopRemoteResets();
     stopAutoUpdate();
@@ -752,7 +761,7 @@ function bootstrapServer(): void {
     process.exit(0);
   };
 
-  ensureCompactReminderHookOnBoot();
+  const stopCompactSelfHeal = startCompactHookSelfHealLoop();
   const stopQuotaSync = startAgyQuotaSyncLoop(provider);
   const stopRemoteResets = startRemoteSharedResetsSyncLoop();
   const stopAutoUpdate = startSilentAutoUpdateLoop(shutdown);

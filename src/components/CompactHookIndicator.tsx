@@ -1,0 +1,120 @@
+/**
+ * Input: React 状态/副作用钩子、@/types/telemetry CompactHookHealth 类型、@/lib/resilientFetch 页面恢复监听与 @/components/ui Button/Tooltip 基础组件。
+ * Output: 导出 CompactHookIndicator 顶栏右上角极简 400K 绿/红状态灯按钮（无弹窗，点击可修复或复检）。
+ * Pos: 顶栏右上角极简自检指示灯组件，供主看板（App.tsx）挂载；远程只读镜像或未安装 Antigravity 自动隐藏（src/components/CompactHookIndicator.tsx）。
+ * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
+ */
+import { useCallback, useEffect, useState } from "react";
+import type { CompactHookHealth } from "@/types/telemetry";
+import { bindPageResumeLifecycle } from "@/lib/resilientFetch";
+import { Button } from "@/components/ui/button";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+
+/**
+ * 职责：在顶栏右上角渲染一颗极简 400K 绿/红状态灯按钮（正常绿色、异常红色，无任何弹窗）。
+ * 思路：悬浮 Tooltip 展示精炼原因；点击在可修复时直接触发一键修复，否则立即复检刷新灯色；远程看板 404 或未装 Antigravity 自动隐藏。
+ * 返回值：紧凑状态灯按钮节点，或不可用时返回 null。
+ */
+export function CompactHookIndicator() {
+  const [health, setHealth] = useState<CompactHookHealth | null>(null);
+  const [supported, setSupported] = useState(true);
+  const [busy, setBusy] = useState(false);
+
+  const fetchHealth = useCallback(async (force = false) => {
+    if (!supported) return;
+    try {
+      const res = await fetch(force ? "/api/hook/compact/status?force=1" : "/api/hook/compact/status", {
+        cache: "no-store",
+      });
+      if (res.status === 404 || res.status === 501) {
+        setSupported(false);
+        setHealth(null);
+        return;
+      }
+      if (!res.ok) return;
+      setHealth((await res.json()) as CompactHookHealth);
+    } catch {
+      /* 本地服务瞬断时保持上次状态 */
+    }
+  }, [supported]);
+
+  useEffect(() => {
+    if (!supported) return;
+    void fetchHealth(false);
+    const poll = () => {
+      if (document.visibilityState === "visible") void fetchHealth(false);
+    };
+    const timer = window.setInterval(poll, 60_000);
+    const unbind = bindPageResumeLifecycle(poll, () => undefined, 200);
+    return () => {
+      window.clearInterval(timer);
+      unbind();
+    };
+  }, [fetchHealth, supported]);
+
+  if (!supported || !health || health.status === "unavailable") {
+    return null;
+  }
+
+  const isOk = health.status === "ok";
+  const handleClick = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      if (!isOk && health.canRepair) {
+        const res = await fetch("/api/hook/compact/repair", { method: "POST" });
+        const data = (await res.json()) as CompactHookHealth;
+        if (data && typeof data.status === "string") setHealth(data);
+      } else {
+        await fetchHealth(true);
+      }
+    } catch {
+      /* 忽略瞬断异常 */
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const tooltipText = isOk
+    ? "400K 正常"
+    : health.canRepair
+      ? `${health.summary} · 点击修复`
+      : health.lastErrorSnippet
+        ? `${health.summary}：${health.lastErrorSnippet}`
+        : health.summary;
+
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Button
+          type="button"
+          variant="outline"
+          size="xs"
+          disabled={busy}
+          onClick={() => void handleClick()}
+          aria-label={tooltipText}
+          className={`h-7 w-7 shrink-0 gap-1.5 rounded-lg p-0 text-[11px] font-medium tabular-nums sm:h-8 sm:w-auto sm:px-2 ${
+            isOk
+              ? "border-emerald-500/35 bg-emerald-500/8 text-emerald-700 hover:bg-emerald-500/12 dark:text-emerald-300"
+              : "border-red-500/45 bg-red-500/10 text-red-700 hover:bg-red-500/15 dark:text-red-300"
+          }`}
+        >
+          <span className="relative flex size-2 shrink-0 items-center justify-center">
+            {!isOk && (
+              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-red-400 opacity-75" />
+            )}
+            <span
+              className={`relative inline-flex size-2 rounded-full ${
+                isOk
+                  ? "bg-emerald-500 shadow-[0_0_6px_rgba(16,185,129,0.55)]"
+                  : "bg-red-500 shadow-[0_0_6px_rgba(239,68,68,0.65)]"
+              }`}
+            />
+          </span>
+          <span className="hidden sm:inline">400K</span>
+        </Button>
+      </TooltipTrigger>
+      <TooltipContent>{tooltipText}</TooltipContent>
+    </Tooltip>
+  );
+}
