@@ -247,10 +247,17 @@ export function createTelemetryService(
     !isolated || serviceOpts.calibrationsPath
       ? createCalibrationStore(serviceOpts.calibrationsPath)
       : null;
-  const SUMMARY_CACHE_TTL_MS = 15_000; // 同一数据版本下聚合结果缓存有效期（毫秒）
-  const SUMMARY_CACHE_MAX = 16; // 最多缓存的筛选组合数
-  let cachedScanVersion = -1; // 当前聚合缓存对应的扫描数据版本号
+  const SUMMARY_CACHE_TTL_MS = 15_000, SUMMARY_CACHE_MAX = 16;
+  let cachedScanVersion = -1, lastLiveSyncedSig = "";
   const summaryCache = new Map<string, { payload: DashboardSummaryPayload; expiresAt: number }>();
+  const syncLiveResets = (nowMs: number): string => {
+    const sig = !isolated || serviceOpts.liveQuotaPath ? getLiveQuotaFileSig(serviceOpts.liveQuotaPath) : "";
+    if (resetStore && sig && sig !== "0" && sig !== lastLiveSyncedSig) {
+      lastLiveSyncedSig = sig;
+      resetStore.syncFromLiveQuota(readLiveQuotaSnapshots(serviceOpts.liveQuotaPath, nowMs, serviceOpts.expectedAccountEmail), nowMs);
+    }
+    return sig;
+  };
 
   return {
     /**
@@ -270,21 +277,12 @@ export function createTelemetryService(
       const cycleMode: QuotaCycleMode = options.cycle ?? "all";
       const q = options.search?.trim().toLowerCase() || "";
       const modelQuery = options.model?.trim() || "";
+      const liveQuotaSig = syncLiveResets(nowMs);
       const registeredResets = resetStore ? resetStore.list() : [];
       const resetsSig = registeredResets.map((r) => `${r.timestamp}:${r.pool}`).join(",");
-      const liveQuotaSig = !isolated || serviceOpts.liveQuotaPath ? getLiveQuotaFileSig(serviceOpts.liveQuotaPath) : "";
       const cacheKey = JSON.stringify([
-        cycleMode,
-        options.days ?? 0,
-        options.workspace ?? "",
-        modelQuery,
-        q,
-        includeArchived,
-        options.nodeLimit ?? -1,
-        options.nowMs ?? 0,
-        resetsSig,
-        liveQuotaSig,
-        options.poolWindowsOverride ?? null,
+        cycleMode, options.days ?? 0, options.workspace ?? "", modelQuery, q, includeArchived,
+        options.nodeLimit ?? -1, options.nowMs ?? 0, resetsSig, liveQuotaSig, options.poolWindowsOverride ?? null,
       ]);
       if (!options.forceRefresh) {
         const cached = summaryCache.get(cacheKey);
@@ -674,16 +672,21 @@ export function createTelemetryService(
           }
           continue;
         }
-        let poolCostUsdAtSample = 0, poolTokensAtSample = 0;
+        let poolCostUsdAtSample = 0, poolTokensAtSample = 0, firstCallInWinMs = 0;
         for (const c of allDetails) {
           const tsList = getStepsTimestampMs(c.steps);
           for (let i = 0; i < c.steps.length; i++) {
             const st = c.steps[i], stMs = tsList[i];
             if (stMs < winStartMs || stMs > liveMs) continue;
             if (!matchesModelQuery(st.modelName, st.modelId, poolKey)) continue;
+            if (firstCallInWinMs === 0 || stMs < firstCallInWinMs) firstCallInWinMs = stMs;
             poolCostUsdAtSample += st.estimatedCostUsd;
             poolTokensAtSample += st.totalTokens;
           }
+        }
+        const liveStartMs = Number.isFinite(resetMs) ? resetMs - 7 * 86_400_000 : Number.NaN;
+        if (Number.isFinite(liveStartMs) && Math.abs(liveStartMs - winStartMs) > 3_600_000 && !(firstCallInWinMs > 0 && Math.abs(liveStartMs - firstCallInWinMs) <= 3_600_000)) {
+          continue; // 官方 resetTime 属于另一轮周期（既不对齐窗口起点也不对齐窗口首调），拒绝污染旧周期校准
         }
         liveQuota[poolKey] = { ...snap, windowStart: poolWin.windowStart, poolCostUsdAtSample, poolTokensAtSample };
       }
@@ -736,8 +739,9 @@ export function createTelemetryService(
       return scanner.scan(false).health;
     },
 
-    /** 职责：读取全部已登记的配额重置时间记录。 */
+    /** 职责：读取全部已登记的配额重置时间记录（同步检查 live-quota 自动落盘的新周期）。 */
     getResets() {
+      syncLiveResets(Date.now());
       return resetStore ? resetStore.list() : [];
     },
 

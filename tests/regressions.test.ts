@@ -9,10 +9,10 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createTelemetryService } from "../server/aggregator";
 import { concatBytes, encodeBytesField, encodeStringField, encodeVarintField } from "../server/protobuf";
-import { createCalibrationStore, createResetStore } from "../server/resetStore";
+import { createCalibrationStore, createResetStore, fetchAndCacheRemoteSharedResets } from "../server/resetStore";
 import { createTelemetryScanner, openSqliteSafe } from "../server/scanner";
 import { formatCompactGap } from "../src/lib/cacheTtl";
 import { formatDurationMs } from "../src/lib/format";
@@ -661,5 +661,86 @@ describe("Independent CR P1 & P2 Regressions", () => {
     expect(cancelledKeys).toEqual([key1, key1]);
     expect(applyRemainingPctInputGate("", key1, touched, cancel)).toEqual({ kind: "clear" });
     expect(cancelledKeys).toEqual([key1, key1, key1]);
+  });
+
+  it("auto-syncs live-quota reset into resets.json without jitter duplicates, blocks cross-cycle calibration pollution, and merges remote shared-resets cache", async () => {
+    const tmpDir = mkTmp("mitok-auto-reset-");
+    const resetsFile = path.join(tmpDir, "resets.json");
+    const sharedFile = path.join(tmpDir, "shared-resets.json");
+    const remoteCache = path.join(tmpDir, "remote-shared-resets.json");
+    const liveFile = path.join(tmpDir, "live-quota.json");
+    fs.writeFileSync(sharedFile, JSON.stringify([{ id: "s1", timestamp: "2026-11-26T07:04:48.000Z", pool: "gemini", note: "周四提前重置" }]));
+
+    const store = createResetStore(resetsFile, sharedFile, remoteCache);
+    const nowMs = Date.parse("2026-12-01T06:20:00.000Z");
+
+    // 1) 40-second official resetTime jitter within same 11-26 cycle MUST NOT create a duplicate
+    const afterJitter = store.syncFromLiveQuota({
+      "pool:gemini": { remainingPct: 0.8, resetTime: "2026-12-03T07:05:28.000Z", updatedAt: "2026-12-01T05:35:31.000Z" },
+    }, nowMs);
+    expect(afterJitter.map((r) => r.timestamp)).toEqual(["2026-11-26T07:04:48.000Z"]);
+
+    // 2) Early reset (resetTime = 12-08T06:07:27Z -> cycleStart = 12-01T06:07:27Z) auto-persists to resets.json
+    const afterEarly = store.syncFromLiveQuota({
+      "pool:gemini": { remainingPct: 99.4, resetTime: "2026-12-08T06:07:27.000Z", updatedAt: "2026-12-01T06:17:43.000Z" },
+    }, nowMs);
+    expect(afterEarly.map((r) => r.timestamp)).toEqual(["2026-11-26T07:04:48.000Z", "2026-12-01T06:07:27.000Z"]);
+    const autoItem = afterEarly[1];
+    expect(autoItem.note).toContain("提前重置");
+
+    // 3) Deleting an auto-detected reset leaves a tombstone so syncFromLiveQuota won't resurrect it,
+    //    AND aggregator.ts MUST NOT stamp new-cycle 99.4% onto the old 11-26 windowStart (cross-cycle guard)
+    store.remove(autoItem.id);
+    const afterDel = store.syncFromLiveQuota({
+      "pool:gemini": { remainingPct: 99.4, resetTime: "2026-12-08T06:07:27.000Z", updatedAt: "2026-12-01T06:17:43.000Z" },
+    }, nowMs);
+    expect(afterDel.map((r) => r.timestamp)).toEqual(["2026-11-26T07:04:48.000Z"]);
+
+    fs.writeFileSync(liveFile, JSON.stringify({
+      updatedAt: "2026-12-01T06:17:43.000Z",
+      pools: { "pool:gemini": { remainingPct: 99.4, resetTime: "2026-12-08T06:07:27.000Z", updatedAt: "2026-12-01T06:17:43.000Z" } },
+    }));
+    const svcDismissed = createTelemetryService(undefined, undefined, {
+      isolated: true,
+      resetsPath: resetsFile,
+      sharedResetsPath: sharedFile,
+      liveQuotaPath: liveFile,
+      scanner: {
+        scan: () => ({
+          version: 1,
+          health: { dataDir: "t", exists: true, summaryDbAvailable: true, conversationDbCount: 1, transcriptCount: 1, scanDurationMs: 1, scannedAt: "2026-12-01T06:20:00.000Z", sqliteReadMode: "wal-readonly", warnings: [] },
+          conversations: [{
+            conversationId: "c1", title: "C1", workspaceName: "ws", workspacePath: "", workspaceUri: "", firstPromptPreview: "", status: "completed",
+            createdAt: "2026-11-30T10:00:00.000Z", lastModifiedAt: "2026-11-30T10:00:00.000Z", parentConversationId: "", agentName: "", archived: false,
+            stepCount: 1, subagentCount: 0, nestingDepth: 0, models: ["Neon"], primaryModel: "Neon", callCount: 1,
+            inputTokens: 1000, cacheReadTokens: 0, outputTokens: 0, thinkingTokens: 0, responseTokens: 0, totalTokens: 1000,
+            cacheHitRate: 0, peakContextUsed: 1000, latestContextUsed: 1000, contextLimit: 100000, totalLatencyMs: 0, estimatedCostUsd: 10, cacheSavedUsd: 0, toolUsageCounts: {},
+            steps: [{ callIndex: 0, stepIndex: 0, timestamp: "2026-11-30T10:00:00.000Z", modelId: "neon", modelName: "Neon", inputTokens: 1000, cacheReadTokens: 0, outputTokens: 0, thinkingTokens: 0, responseTokens: 0, totalTokens: 1000, contextUsed: 1000, contextLimit: 100000, latencyMs: 0, ttftMs: 0, estimatedCostUsd: 10, cacheSavedUsd: 0, toolNames: [], dataSource: "jsonl" }],
+          }],
+        }),
+      },
+    });
+    const sumDismissed = svcDismissed.getSummary({ cycle: "7d", model: "pool:gemini", nowMs });
+    expect(sumDismissed.quotaWindow?.windowStart).toBe("2026-11-26T07:04:48.000Z");
+    expect(sumDismissed.liveQuota?.["pool:gemini"]).toBeUndefined();
+
+    // 4) Remote shared-resets fetch caches valid JSON, respects 304, and merges into createResetStore
+    let calls = 0;
+    vi.stubGlobal("fetch", vi.fn(async (_u: unknown, init?: { headers?: Record<string, string> }) => {
+      calls += 1;
+      if (init?.headers?.["If-None-Match"] === '"v1"') return new Response(null, { status: 304, headers: { etag: '"v1"' } });
+      return new Response(JSON.stringify([{ id: "remote-1", timestamp: "2026-12-01T06:07:27.000Z", pool: "gemini", note: "远端同步" }]), { status: 200, headers: { etag: '"v1"' } });
+    }));
+    try {
+      const r1 = await fetchAndCacheRemoteSharedResets({ url: "https://example.test/shared-resets.json", cachePath: remoteCache });
+      expect(r1).toEqual({ updated: true, count: 1, etag: '"v1"' });
+      const r2 = await fetchAndCacheRemoteSharedResets({ url: "https://example.test/shared-resets.json", cachePath: remoteCache, etag: r1.etag });
+      expect(r2).toEqual({ updated: false, count: 0, etag: '"v1"' });
+      expect(calls).toBe(2);
+      const freshStore = createResetStore(path.join(tmpDir, "fresh-resets.json"), sharedFile, remoteCache);
+      expect(freshStore.list().map((r) => r.timestamp)).toEqual(["2026-11-26T07:04:48.000Z", "2026-12-01T06:07:27.000Z"]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import type { DataSourceInfo, TelemetryProvider } from "../src/types/telemetry";
 import { createTelemetryHttpServer } from "./app";
 import { createMultiSourceTelemetryService } from "./multiSource";
-import { readLiveQuotaSnapshots } from "./resetStore";
+import { fetchAndCacheRemoteSharedResets, readLiveQuotaSnapshots } from "./resetStore";
 import { discoverLocalDataSources, sanitizeSourceSlug } from "./sources";
 
 const PORT = Number(process.env.PORT || 4318); // 主 HTTP 监听端口
@@ -37,6 +37,7 @@ const AUTO_UPDATE_INTERVAL_MS =
     : 10 * 60_000; // 每 10 分钟静默检查远端更新（支持环境变量自定义）
 const IS_CANONICAL_PROD_INSTANCE = HOST === "127.0.0.1" && PORT === 4318;
 const AUTO_UPDATE_ENABLED = IS_CANONICAL_PROD_INSTANCE && process.env.AGY_DISABLE_AUTO_UPDATE !== "1";
+const REMOTE_RESETS_INTERVAL_MS = 30 * 60_000; // 每 30 分钟 ETag 静默拉取远端 shared-resets.json
 
 /** 解析后台官方配额同步基础间隔（返回 0 表示已通过环境变量禁用）。 */
 export function resolveQuotaSyncIntervalMs(env: NodeJS.ProcessEnv = process.env): number {
@@ -608,6 +609,33 @@ function listenOptionalMirror(factory: () => Server, port: number, host: string)
   return mirror;
 }
 
+/** 后台每 30 分钟按 ETag 静默拉取公共 shared-resets.json 缓存到本地，让未装 agy 的开源用户自动同步全员重置日历。 */
+function startRemoteSharedResetsSyncLoop(): () => void {
+  if (process.env.MITOK_REMOTE_RESETS_ENABLED === "0") return () => undefined;
+  let disposed = false;
+  let running = false;
+  let etag = "";
+  const runOnce = () => {
+    if (disposed || running) return;
+    running = true;
+    fetchAndCacheRemoteSharedResets({ etag })
+      .then((res) => {
+        etag = res.etag;
+        if (res.updated) console.log(`[MiTok] Synced remote shared-resets.json (${res.count} entries)`);
+      })
+      .finally(() => { running = false; });
+  };
+  const initTimer = setTimeout(runOnce, 8_000);
+  const pollTimer = setInterval(runOnce, REMOTE_RESETS_INTERVAL_MS);
+  initTimer.unref();
+  pollTimer.unref();
+  return () => {
+    disposed = true;
+    clearTimeout(initTimer);
+    clearInterval(pollTimer);
+  };
+}
+
 function bootstrapServer(): void {
   const provider = createMultiSourceTelemetryService(process.env.AGY_DATA_DIR);
   const makeServer = () => createTelemetryHttpServer(provider, { staticDir: STATIC_DIR });
@@ -631,6 +659,7 @@ function bootstrapServer(): void {
 
   const shutdown = () => {
     stopQuotaSync();
+    stopRemoteResets();
     stopAutoUpdate();
     stopBootHook();
     for (const s of servers) { try { s.close(); } catch { /* ignore */ } }
@@ -639,6 +668,7 @@ function bootstrapServer(): void {
 
   ensureCompactReminderHookOnBoot();
   const stopQuotaSync = startAgyQuotaSyncLoop(provider);
+  const stopRemoteResets = startRemoteSharedResetsSyncLoop();
   const stopAutoUpdate = startSilentAutoUpdateLoop(shutdown);
   const stopBootHook = scheduleBootPostUpdateHook();
   for (const sig of ["SIGINT", "SIGTERM"] as const) {

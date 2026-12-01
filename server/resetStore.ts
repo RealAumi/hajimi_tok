@@ -1,6 +1,6 @@
 /**
  * Input: node:fs、node:os、node:path、node:crypto、node:url 与 ../src/types/telemetry 中的 QuotaResetEvent / WeeklyQuotaCalibration 类型。
- * Output: 导出 createResetStore()（自动合并仓库 shared-resets.json 与本机 ~/.hamiji-sta/resets.json，支持个人隐藏公共条目）与 createCalibrationStore()。
+ * Output: 导出 createResetStore()（合并仓库与远端缓存 shared-resets.json、本机 resets.json，并支持从 live-quota 自动落盘新周期重置）、fetchAndCacheRemoteSharedResets()、createCalibrationStore() 与 readLiveQuotaSnapshots()。
  * Pos: 服务端配额重置记录与周剩余%校准快照的轻量本地存储层（server/resetStore.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -16,6 +16,11 @@ import type {
 } from "../src/types/telemetry";
 
 const VALID_POOLS = new Set<QuotaResetEvent["pool"]>(["all", "gemini", "claude"]); // 合法配额池枚举
+const SEVEN_DAYS_MS = 7 * 86_400_000;
+const AUTO_RESET_JITTER_MS = 30 * 60_000; // 官方 resetTime 跨采样抖动去重阈值（30 分钟）
+const AUTO_LIVE_ID_PREFIX = "auto-live:"; // 由 live-quota.json 自动检测落盘的重置 ID 前缀
+export const DEFAULT_REMOTE_SHARED_RESETS_URL =
+  "https://raw.githubusercontent.com/ledondev520/hajimi_tok/main/shared-resets.json";
 const DEFAULT_SHARED_RESETS_PATH = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "..",
@@ -71,6 +76,15 @@ export function resolveSharedResetsPath(customPath?: string, customSharedPath?: 
   return DEFAULT_SHARED_RESETS_PATH;
 }
 
+/** 解析远端静默拉取的 shared-resets.json 本地缓存路径（默认 ~/.hamiji-sta/remote-shared-resets.json） */
+export function resolveRemoteSharedResetsPath(customPath?: string): string {
+  if (customPath) return path.resolve(customPath);
+  const fromEnv = process.env.AGY_REMOTE_SHARED_RESETS_FILE?.trim();
+  if (fromEnv) return path.resolve(fromEnv);
+  const stateRoot = process.env.AGY_STATE_DIR?.trim() || path.join(os.homedir(), ".hamiji-sta");
+  return path.join(stateRoot, "remote-shared-resets.json");
+}
+
 /**
  * 职责：将原始未知数组过滤归一化为按时间升序排列的合法存储记录列表。
  * 参数：raw — JSON 反序列化结果；keepDismissed — 是否保留个人隐藏墓碑标记。
@@ -108,18 +122,31 @@ function normalizeResetList(raw: unknown, keepDismissed = false): StoredLocalRes
  * 参数：customPath — 可选本机文件路径；customSharedPath — 可选仓库公共种子路径。
  * 返回值：包含 list / add / remove 的存储对象。
  */
-export function createResetStore(customPath?: string | null, customSharedPath?: string) {
+export function createResetStore(
+  customPath?: string | null,
+  customSharedPath?: string,
+  customRemoteSharedPath?: string
+) {
   const filePath = customPath === null ? null : resolveResetStorePath(customPath);
   const sharedPath = resolveSharedResetsPath(customPath ?? undefined, customSharedPath);
+  const remoteSharedPath = customRemoteSharedPath
+    ? path.resolve(customRemoteSharedPath)
+    : sharedPath === DEFAULT_SHARED_RESETS_PATH
+      ? resolveRemoteSharedResetsPath()
+      : null;
 
   const readShared = (): QuotaResetEvent[] => {
-    if (!sharedPath || !fs.existsSync(sharedPath)) return [];
-    try {
-      const parsed: unknown = JSON.parse(fs.readFileSync(sharedPath, "utf8"));
-      return normalizeResetList(parsed, false).map((r) => ({ ...r, source: "shared" as const }));
-    } catch {
-      return [];
+    const combined: unknown[] = [];
+    for (const p of [sharedPath, remoteSharedPath]) {
+      if (!p || !fs.existsSync(p)) continue;
+      try {
+        const parsed: unknown = JSON.parse(fs.readFileSync(p, "utf8"));
+        if (Array.isArray(parsed)) combined.push(...parsed);
+      } catch {
+        /* 单个公共文件损坏或不可读时静默跳过 */
+      }
     }
+    return normalizeResetList(combined, false).map((r) => ({ ...r, source: "shared" as const }));
   };
 
   const readLocalStrict = (): StoredLocalResetEvent[] => {
@@ -221,7 +248,7 @@ export function createResetStore(customPath?: string | null, customSharedPath?: 
       if (localHit) {
         const next = localRaw.filter((r) => r.id !== target);
         const key = `${localHit.timestamp}|${localHit.pool}`;
-        if (sharedKeys.has(key)) {
+        if (sharedKeys.has(key) || localHit.id.startsWith(AUTO_LIVE_ID_PREFIX)) {
           next.push({
             id: `dismiss:${localHit.id}`,
             timestamp: localHit.timestamp,
@@ -249,6 +276,60 @@ export function createResetStore(customPath?: string | null, customSharedPath?: 
       }
 
       return mergeAll(localRaw);
+    },
+    /** 从官方 live-quota.json 自动识别新周期起点（resetTime - 7d），去抖且尊重用户已隐藏墓碑后落盘本机 resets.json。 */
+    syncFromLiveQuota(liveSnapshots: Record<string, LivePoolQuotaSnapshot>, nowMs = Date.now()): QuotaResetEvent[] {
+      if (!filePath || !liveSnapshots || Object.keys(liveSnapshots).length === 0) {
+        return mergeAll(readLocalSafe());
+      }
+      let localRaw: StoredLocalResetEvent[];
+      try {
+        localRaw = readLocalStrict();
+      } catch {
+        return mergeAll(readLocalSafe());
+      }
+      const merged = mergeAll(localRaw);
+      let changed = false;
+      for (const [poolKey, snap] of Object.entries(liveSnapshots)) {
+        const pool: "gemini" | "claude" | null =
+          poolKey === "pool:gemini" ? "gemini" : poolKey === "pool:claude" ? "claude" : null;
+        if (!pool || !snap?.resetTime) continue;
+        const resetMs = Date.parse(snap.resetTime);
+        if (!Number.isFinite(resetMs) || resetMs <= nowMs || resetMs - nowMs > SEVEN_DAYS_MS + 600_000) continue;
+        const cycleStartMs = resetMs - SEVEN_DAYS_MS;
+        if (cycleStartMs <= 0 || cycleStartMs > nowMs + 60_000) continue;
+
+        const nearExisting =
+          merged.some((r) => (r.pool === pool || r.pool === "all") && Math.abs(Date.parse(r.timestamp) - cycleStartMs) <= AUTO_RESET_JITTER_MS) ||
+          localRaw.some((r) => r.dismissed && (r.pool === pool || r.pool === "all") && Math.abs(Date.parse(r.timestamp) - cycleStartMs) <= AUTO_RESET_JITTER_MS);
+        if (nearExisting) continue;
+
+        let latestActiveMs = 0;
+        for (const r of merged) {
+          if (r.pool !== pool && r.pool !== "all") continue;
+          const t = Date.parse(r.timestamp);
+          if (t <= nowMs + 60_000 && t > latestActiveMs) latestActiveMs = t;
+        }
+        if (latestActiveMs > 0 && cycleStartMs <= latestActiveMs + AUTO_RESET_JITTER_MS) continue;
+
+        const iso = new Date(cycleStartMs).toISOString();
+        const isEarly = latestActiveMs > 0 && cycleStartMs < latestActiveMs + SEVEN_DAYS_MS - AUTO_RESET_JITTER_MS;
+        const entry: StoredLocalResetEvent = {
+          id: `${AUTO_LIVE_ID_PREFIX}${pool}:${iso}`,
+          timestamp: iso,
+          pool,
+          note: isEarly ? "官方提前重置（自动检测）" : "官方周周期重置（自动检测）",
+        };
+        localRaw.push(entry);
+        merged.push({ ...entry, source: "local" });
+        changed = true;
+      }
+      if (!changed) return merged;
+      try {
+        return writeLocalRaw(localRaw);
+      } catch {
+        return merged;
+      }
     },
   };
 }
@@ -547,5 +628,44 @@ export function readLiveQuotaSnapshots(
     return out;
   } catch {
     return {};
+  }
+}
+
+/** 静默从远端公共仓库按 ETag 拉取最新 shared-resets.json 并原子缓存到本地（离线/异常零报错降级）。 */
+export async function fetchAndCacheRemoteSharedResets(options?: {
+  url?: string;
+  cachePath?: string;
+  etag?: string;
+  timeoutMs?: number;
+}): Promise<{ updated: boolean; count: number; etag: string }> {
+  const url = (options?.url || process.env.MITOK_SHARED_RESETS_URL || DEFAULT_REMOTE_SHARED_RESETS_URL).trim();
+  const cachePath = resolveRemoteSharedResetsPath(options?.cachePath);
+  const prevEtag = options?.etag || "";
+  if (!url) return { updated: false, count: 0, etag: prevEtag };
+  try {
+    const res = await fetch(url, {
+      headers: prevEtag ? { "If-None-Match": prevEtag } : {},
+      signal: AbortSignal.timeout(options?.timeoutMs ?? 10_000),
+    });
+    const nextEtag = res.headers.get("etag") || prevEtag;
+    if (res.status === 304 || !res.ok) return { updated: false, count: 0, etag: nextEtag };
+    const parsed: unknown = await res.json();
+    if (!Array.isArray(parsed)) return { updated: false, count: 0, etag: nextEtag };
+    const normalized = normalizeResetList(parsed, false);
+    if (normalized.length === 0) return { updated: false, count: 0, etag: nextEtag };
+    const nextText = JSON.stringify(normalized, null, 2);
+    if (fs.existsSync(cachePath)) {
+      try {
+        if (fs.readFileSync(cachePath, "utf8") === nextText) {
+          return { updated: false, count: normalized.length, etag: nextEtag };
+        }
+      } catch {
+        /* 继续覆写 */
+      }
+    }
+    writeJsonFileAtomic(cachePath, normalized);
+    return { updated: true, count: normalized.length, etag: nextEtag };
+  } catch {
+    return { updated: false, count: 0, etag: prevEtag };
   }
 }
