@@ -362,7 +362,8 @@ function uninstallPusherService() {
 }
 
 /** 构造仓库外后置自动发版钩子 POSIX shell 脚本（存活 PID 永不回收，EXIT 释放前校验 PID 归属）。 */
-export function buildAutoDeployHookScript({ uniquePath, repoRoot, stampFile, logFile, execPath, subcmd }) {
+export function buildAutoDeployHookScript({ uniquePath, repoRoot, stampFile, logFile, execPath, subcmd, lockDir = "" }) {
+  const lockExpr = lockDir ? shellSingleQuote(lockDir) : '"${TMPDIR:-/tmp}/mitok-remote-autodeploy.lock"';
   return `#!/bin/sh
 set -eu
 export PATH=${shellSingleQuote(uniquePath)}:"\${PATH:-}"
@@ -374,7 +375,7 @@ TEMPLATE_DIR="$REPO_ROOT/deploy/remote-board"
 
 STAMP_FILE=${shellSingleQuote(stampFile)}
 LOG_FILE=${shellSingleQuote(logFile)}
-LOCK_DIR="\${TMPDIR:-/tmp}/mitok-remote-autodeploy.lock"
+LOCK_DIR=${lockExpr}
 
 if [ -d "$TEMPLATE_DIR" ]; then
   CURRENT_SHA="$(find "$DIST_DIR" "$TEMPLATE_DIR" -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum | shasum | awk '{print $1}')"
@@ -454,6 +455,7 @@ function installAutoDeployHook(cfg) {
     repoRoot: REPO_ROOT,
     stampFile,
     logFile: path.join(logDir, "post-update.log"),
+    lockDir: path.join(CONFIG_DIR, "remote-autodeploy.lock"),
     execPath: process.execPath,
     subcmd,
   });

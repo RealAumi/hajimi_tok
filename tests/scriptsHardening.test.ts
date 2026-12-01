@@ -426,6 +426,7 @@ describe("scripts/remote-setup.mjs VPS rsync quoting & post-update lock hardenin
         repoRoot: string;
         stampFile: string;
         logFile: string;
+        lockDir?: string;
         execPath: string;
         subcmd: string;
       }) => string;
@@ -527,6 +528,19 @@ if (process.env.HIJACK_LOCK_PID) {
     fs.writeFileSync(path.join(repoRoot, "deploy", "remote-board", "server.mjs"), "// v2\n", "utf8");
     expect(runHook().status).toBe(0);
     expect(fs.readFileSync(markerFile, "utf8").trim().split("\n")).toHaveLength(2);
+
+    // 6. Explicit lockDir ignores varying TMPDIR across launchd and interactive shells
+    const fixedLock = path.join(dir, "fixed-config.lock");
+    const fixedScript = mod.buildAutoDeployHookScript({
+      uniquePath: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+      repoRoot,
+      stampFile,
+      logFile,
+      lockDir: fixedLock,
+      execPath: process.execPath,
+      subcmd: "pack-vps",
+    });
+    expect(fixedScript).toContain(`LOCK_DIR='${fixedLock}'`);
   });
 
   it("honors valid COOKIE_NAME env override and rejects malformed cookie names in remote-board server", async () => {
