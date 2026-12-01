@@ -1,6 +1,6 @@
 /**
  * Input: 浏览器 localStorage、matchMedia、document.documentElement 与 React 状态/副作用钩子。
- * Output: 导出主题模式与配色预设类型、经典原版（默认）+ 6 套高辨识度主题元数据（Classic / Vercel / Tokyo / Claude / Nebula / Nord / Terminal）、localStorage 同步读写工具与 useThemeState 跨标签页持久化钩子。
+ * Output: 导出主题模式与配色预设类型、经典原版（默认）+ 7 套高辨识度主题元数据（Classic / Tremor / Vercel / Tokyo / Claude / Nebula / Nord / Terminal）、localStorage 同步读写工具与 useThemeState 跨标签页持久化钩子。
  * Pos: 前端主题系统核心状态与持久化引擎，为主看板与 /calendar 日历页提供统一外观模式（浅色/深色/跟随系统）与整站级主题切换能力（src/lib/theme.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -12,9 +12,10 @@ export type ThemeMode = "light" | "dark" | "system";
 /** 实际生效的明暗模式 */
 export type ResolvedThemeMode = "light" | "dark";
 
-/** 内置主题方案标识（classic 经典原版默认 + 6 套鲜明风格主题） */
+/** 内置主题方案标识（classic 经典原版默认 + 7 套鲜明风格主题） */
 export type ThemePresetId =
   | "classic"
+  | "tremor"
   | "mono"
   | "linear"
   | "claude"
@@ -48,6 +49,7 @@ export const DEFAULT_THEME_PRESET: ThemePresetId = "classic"; // 默认保留经
 const VALID_MODES = new Set<ThemeMode>(["light", "dark", "system"]);
 const VALID_PRESETS = new Set<ThemePresetId>([
   "classic",
+  "tremor",
   "mono",
   "linear",
   "claude",
@@ -66,7 +68,7 @@ const LEGACY_PRESET_MAP: Record<string, ThemePresetId> = {
   rose: "claude",
 };
 
-/** 经典原版（默认）+ 6 套高辨识度整站级主题清单（画布氛围、卡片材质、圆角几何与图表色谱全量联动） */
+/** 经典原版（默认）+ 7 套高辨识度整站级主题清单（画布氛围、卡片材质、圆角几何与图表色谱全量联动） */
 export const THEME_PRESETS: readonly ThemePresetMeta[] = [
   {
     id: "classic",
@@ -82,6 +84,22 @@ export const THEME_PRESETS: readonly ThemePresetMeta[] = [
       accentDark: "#6366f1",
       paletteLight: ["#6366f1", "#10b981", "#8b5cf6", "#f59e0b"],
       paletteDark: ["#818cf8", "#34d399", "#a78bfa", "#fbbf24"],
+    },
+  },
+  {
+    id: "tremor",
+    name: "清灰晴蓝",
+    badge: "Tremor",
+    radius: 8,
+    swatches: {
+      lightBg: "#f9fafb",
+      lightCard: "#ffffff",
+      darkBg: "#090e1a",
+      darkCard: "#0f1629",
+      accent: "#2563eb",
+      accentDark: "#2563eb",
+      paletteLight: ["#2563eb", "#059669", "#7c3aed", "#d97706"],
+      paletteDark: ["#3b82f6", "#10b981", "#8b5cf6", "#f59e0b"],
     },
   },
   {

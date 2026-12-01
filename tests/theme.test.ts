@@ -1,9 +1,11 @@
 /**
- * Input: vitest 断言原语、../src/lib/theme、../src/lib/themeCss 与 ../src/lib/chartPath 模块。
- * Output: 校验主题模式规范化、localStorage 持久化回显、系统暗色解析、主题预设完整性、旧预设迁移映射、虚拟样式表 CSS 变量覆盖度以及平滑曲线路径生成。
+ * Input: vitest 断言原语、node:fs/node:path、../src/lib/theme、../src/lib/themeCss、../src/lib/chartPath 与 index.html。
+ * Output: 校验主题模式规范化、localStorage 持久化回显、系统暗色解析、8 套主题预设完整性（含 Tremor）、index.html bgMap 冷启动同步、旧预设迁移映射、虚拟样式表 CSS 变量覆盖度以及平滑曲线路径生成。
  * Pos: 前端多主题系统与图表曲线工具的回归单元测试套件（tests/theme.test.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_THEME_MODE,
@@ -48,6 +50,7 @@ describe("theme system & virtual CSS tokens", () => {
 
     expect(THEME_PRESETS.map((p) => p.id)).toEqual([
       "classic",
+      "tremor",
       "mono",
       "tokyo",
       "claude",
@@ -64,6 +67,12 @@ describe("theme system & virtual CSS tokens", () => {
       expect(meta.swatches.paletteLight.length).toBe(4);
       expect(meta.swatches.paletteDark.length).toBe(4);
     }
+
+    const tremorMeta = getThemePresetMeta("tremor");
+    expect(tremorMeta.badge).toBe("Tremor");
+    expect(tremorMeta.radius).toBe(8);
+    expect(tremorMeta.swatches.lightBg).toBe("#f9fafb");
+    expect(tremorMeta.swatches.darkBg).toBe("#090e1a");
 
     // 旧版预设值平滑迁移至新预设
     expect(normalizeThemePreset("indigo")).toBe("linear");
@@ -145,6 +154,24 @@ describe("theme system & virtual CSS tokens", () => {
       expect(elAttrs.get("mitok-status-bar")?.get("content")).toBe("black-translucent");
       expect(elAttrs.get("mitok-favicon")?.get("href")).toBe("/favicon-dark.png");
 
+      persistThemePreset("tremor");
+      expect(resolveInitialThemePreset()).toBe("tremor");
+      expect(applyThemeToDocument("light", "tremor")).toBe("light");
+      expect(classes.has("dark")).toBe(false);
+      expect(root.dataset.theme).toBe("tremor");
+      expect(root.style.backgroundColor).toBe("#f9fafb");
+      expect(body.style.backgroundColor).toBe("#f9fafb");
+      expect(elAttrs.get("mitok-theme-color")?.get("content")).toBe("#f9fafb");
+      expect(elAttrs.get("mitok-favicon")?.get("href")).toBe("/favicon.png");
+
+      expect(applyThemeToDocument("dark", "tremor")).toBe("dark");
+      expect(classes.has("dark")).toBe(true);
+      expect(root.dataset.theme).toBe("tremor");
+      expect(root.style.backgroundColor).toBe("#090e1a");
+      expect(body.style.backgroundColor).toBe("#090e1a");
+      expect(elAttrs.get("mitok-theme-color")?.get("content")).toBe("#090e1a");
+      expect(elAttrs.get("mitok-favicon")?.get("href")).toBe("/favicon-dark.png");
+
       expect(applyThemeToDocument("light", "classic")).toBe("light");
       expect(root.style.backgroundColor).toBe("#f8fafc");
       expect(elAttrs.get("mitok-color-scheme")?.get("content")).toBe("light");
@@ -162,7 +189,7 @@ describe("theme system & virtual CSS tokens", () => {
     }
   });
 
-  it("generates virtual Tailwind v4 CSS covering all 6 light & dark theme presets", () => {
+  it("generates virtual Tailwind v4 CSS covering all 8 light & dark theme presets", () => {
     const css = buildVirtualThemeCss();
     expect(css).toContain('@import "tailwindcss";');
     expect(css).toContain("@custom-variant dark");
@@ -179,13 +206,63 @@ describe("theme system & virtual CSS tokens", () => {
     expect(css).toContain("--theme-radius-card");
     expect(css).toContain("--theme-canvas-overlay");
 
+    const extractBlockTokens = (selector: string): string[] => {
+      const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const match = css.match(new RegExp(`${escaped}\\s*\\{([^}]*)\\}`));
+      expect(match, `Missing CSS block for ${selector}`).not.toBeNull();
+      return Array.from(match![1].matchAll(/(--theme-[a-z0-9-]+)\s*:/g), (m) => m[1]).sort();
+    };
+
+    const classicLightTokens = extractBlockTokens(':root[data-theme="classic"]');
+    const classicDarkTokens = extractBlockTokens('.dark[data-theme="classic"]');
+    expect(classicLightTokens.length).toBe(38);
+    expect(classicDarkTokens).toEqual(classicLightTokens);
+
+    // Tremor 预设必须 1:1 完整覆盖 Classic 的全部 38 项 CSS 变量令牌
+    expect(extractBlockTokens(':root[data-theme="tremor"]')).toEqual(classicLightTokens);
+    expect(extractBlockTokens('.dark[data-theme="tremor"]')).toEqual(classicDarkTokens);
+
     for (const preset of THEME_PRESETS) {
-      expect(css).toContain(`:root[data-theme="${preset.id}"]`);
-      expect(css).toContain(`.dark[data-theme="${preset.id}"]`);
+      const lightTokens = extractBlockTokens(`:root[data-theme="${preset.id}"]`);
+      const darkTokens = extractBlockTokens(`.dark[data-theme="${preset.id}"]`);
+      expect(lightTokens.length).toBeGreaterThanOrEqual(36);
+      expect(darkTokens).toEqual(lightTokens);
     }
+
+    // Tremor 专属激活标签微调必须位于 @layer components 之外（非分层），确保高于 Tailwind v4 @layer utilities
+    const componentsIdx = css.indexOf("@layer components");
+    const keyframesIdx = css.indexOf("@keyframes mitok-hit-1");
+    const tremorLightTabIdx = css.indexOf(
+      ':root[data-theme="tremor"] [data-slot="tabs-trigger"][data-state="active"]'
+    );
+    const tremorDarkTabIdx = css.indexOf(
+      ':root.dark[data-theme="tremor"] [data-slot="tabs-trigger"][data-state="active"]'
+    );
+    expect(componentsIdx).toBeGreaterThan(-1);
+    expect(tremorLightTabIdx).toBeGreaterThan(componentsIdx);
+    expect(tremorDarkTabIdx).toBeGreaterThan(tremorLightTabIdx);
+    expect(keyframesIdx).toBeGreaterThan(tremorDarkTabIdx);
+    // 确认 @layer components 在 Tremor 非分层规则之前已经闭合
+    const betweenComponentsAndTremor = css.slice(componentsIdx, tremorLightTabIdx);
+    const openBraces = (betweenComponentsAndTremor.match(/\{/g) || []).length;
+    const closeBraces = (betweenComponentsAndTremor.match(/\}/g) || []).length;
+    expect(openBraces).toBe(closeBraces);
+
     // 移动端 / 触屏顶栏改为不透明实体色且移除 backdrop-filter，确保 iOS Safari 26 顶部状态栏采样与主题一致
     expect(css).toContain("@media (max-width: 639px), (hover: none)");
     expect(css).toContain("backdrop-filter: none");
+  });
+
+  it("keeps index.html FOUC bgMap in exact sync with all THEME_PRESETS swatches", () => {
+    const html = readFileSync(path.resolve(process.cwd(), "index.html"), "utf8");
+    for (const preset of THEME_PRESETS) {
+      const pattern = new RegExp(
+        `${preset.id}:\\s*\\["${preset.swatches.lightBg}",\\s*"${preset.swatches.darkBg}"\\]`
+      );
+      expect(html, `index.html bgMap missing or out of sync for preset "${preset.id}"`).toMatch(
+        pattern
+      );
+    }
   });
 
   it("replaces theme-color meta node in head only when chrome color changes", () => {

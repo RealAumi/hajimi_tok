@@ -14,6 +14,6 @@
 - `ConversationDetailDialog.tsx`｜单会话响应式明细弹窗（2×2 汇总格、Top6 可展开工具条、触摸可点单步缓存率曲线）
 - `ConversationStepList.tsx`｜会话单步明细响应式列表（移动端零横滑单步卡片流、桌面端零横滑精简表、TTL失效/工具快筛与分页加载）
 - `ResetCalendarPage.tsx`｜`/calendar` 配额重置月历与在线登记页（移动端色点月历 + 点击展开当日明细，支持 SPA 无缝切回主面板）
-- `ThemeSwitcher.tsx`｜顶栏主题配色弹窗（明暗切换、周期用量 6 档日夜头像装扮解锁栏、经典原版 + 6 套精简色卡实时预览、移动端视口安全定位）与一键明暗切换控件
+- `ThemeSwitcher.tsx`｜顶栏主题配色弹窗（明暗切换、周期用量 6 档日夜头像装扮解锁栏、经典原版 + 7 套风格主题 2×4 缩略卡实时预览、移动端视口安全定位）与一键明暗切换控件
 - `GithubRepoButton.tsx`｜顶栏右上角极简 GitHub 仓库跳转图标按钮（新标签页直达本项目 GitHub 仓库）
 - `ui/`｜`shadcn/ui` 基础无障碍组件

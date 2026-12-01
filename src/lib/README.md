@@ -10,6 +10,7 @@
 - `conversationGroups.ts`｜主会话表格分组聚合（递归折叠子代理与同一 T3 线程的多次运行）
 - `chartPath.ts`｜基于 Fritsch-Carlson 单调三次贝塞尔插值的平滑 SVG 曲线与面积路径生成器
 - `modelStyle.ts`｜全局共享的模型紧凑短名解析、联动 `--theme-chart-1..8` 主题色盘的系列配色与同图防撞色去重器
-- `theme.ts`｜经典原版（默认亮色）+ 6 套视觉主题预设（极简黑白 / 东京夜幕 / 暖陶纸感 / 星云紫 / 北欧霜蓝 / 终端绿）、即时 localStorage 持久化、bfcache 回同步与旧预设迁移钩子
-- `themeCss.ts`｜零物理 CSS 约束下的虚拟 Tailwind v4 样式与画布纹理/卡片材质/动态圆角/8 色数据图表色盘令牌生成器
+- `theme.ts`｜经典原版（默认亮色）+ 7 套视觉主题预设（清灰晴蓝 Tremor / 极简黑白 / 东京夜幕 / 暖陶纸感 / 星云紫 / 北欧霜蓝 / 终端绿）、即时 localStorage 持久化、bfcache 回同步与旧预设迁移钩子
+- `themePresetTokens.ts`｜8 套整站主题（浅/深双态独立画布色、氛围纹理、卡片材质、圆角几何与 8 色图表色盘）纯 CSS 变量令牌清单
+- `themeCss.ts`｜零物理 CSS 约束下的虚拟 Tailwind v4 样式组装器，整合 `themePresetTokens.ts` 与基础层/组件层及 Tremor/Terminal 专属交互样式
 - `resilientFetch.ts`｜抗 Safari/iOS WebKit 唤醒瞬断（`Load failed`）的退避重试、单次超时与后台中止静默过滤原语

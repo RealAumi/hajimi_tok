@@ -37,8 +37,8 @@ const MODE_OPTIONS: ReadonlyArray<{
 ];
 
 /**
- * 职责：渲染顶栏「外观与主题」弹出面板与「一键明暗切换」快捷按钮，支持 3 种明暗模式与经典原版（默认）+ 6 套整站主题实时预览切换。
- * 思路：每张主题预览卡真实还原该主题的画布底色、卡片材质、圆角几何与 4 色数据图表缩略条；移动端（<640px）自动以视口安全居中浮层展示，杜绝窄屏裁切出屏。
+ * 职责：渲染顶栏「外观与主题」弹出面板与「一键明暗切换」快捷按钮，支持 3 种明暗模式与经典原版（默认）+ 7 套整站主题实时预览切换。
+ * 思路：每张主题预览卡以 2×4 对称网格真实还原该主题的画布底色、卡片材质、圆角几何与 4 色数据图表缩略条；移动端（<640px）自动以视口安全居中浮层展示，杜绝窄屏裁切出屏。
  * 参数：props — theme 主题控制器实例。
  * 返回值：顶栏右侧主题操作按钮组节点。
  */
@@ -266,7 +266,7 @@ export function ThemeSwitcher({ theme, avatar }: ThemeSwitcherProps) {
             </div>
           )}
 
-          {/* 1.3. 经典原版（默认通栏）+ 6 套鲜明风格主题 2x3 缩略图卡片 */}
+          {/* 1.3. 经典原版（默认）+ 7 套鲜明风格主题 2x4 对称缩略图卡片 */}
           <div className="space-y-2">
             <div className="text-[11px] font-medium text-[var(--theme-text-muted)]">
               风格预设
@@ -274,7 +274,7 @@ export function ThemeSwitcher({ theme, avatar }: ThemeSwitcherProps) {
             <div className="grid grid-cols-2 gap-2.5">
               {THEME_PRESETS.map((item) => {
                 const selected = theme.preset === item.id;
-                const isClassic = item.id === "classic";
+                const isFlatCanvas = item.id === "classic" || item.id === "tremor";
                 const previewBg = isDark ? item.swatches.darkBg : item.swatches.lightBg;
                 const previewCard = isDark ? item.swatches.darkCard : item.swatches.lightCard;
                 const previewAccent = isDark ? item.swatches.accentDark : item.swatches.accent;
@@ -285,98 +285,17 @@ export function ThemeSwitcher({ theme, avatar }: ThemeSwitcherProps) {
                   ? "rgba(255,255,255,0.14)"
                   : "rgba(15,23,42,0.12)";
                 const miniRadius = Math.max(3, Math.round(item.radius * 0.45));
-                const previewOverlay = isClassic
+                const previewOverlay = isFlatCanvas
                   ? "none"
                   : item.id === "terminal"
                     ? `linear-gradient(${previewAccent}22 1px, transparent 1px), linear-gradient(90deg, ${previewAccent}22 1px, transparent 1px)`
                     : `radial-gradient(ellipse 90% 60% at 50% 0%, ${previewAccent}33, transparent 72%)`;
 
-                if (isClassic) {
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      aria-pressed={selected}
-                      onClick={() => theme.setPreset(item.id)}
-                      className={`group col-span-2 flex cursor-pointer items-center gap-3 rounded-xl border p-2.5 text-left transition-all ${
-                        selected
-                          ? "border-[var(--theme-accent)] bg-[var(--theme-accent-soft)] ring-1 ring-[var(--theme-accent)]"
-                          : "border-[var(--theme-border)] bg-[var(--theme-surface)] hover:border-[var(--theme-border-strong)]"
-                      }`}
-                    >
-                      <div
-                        className="flex h-10 w-20 shrink-0 flex-col justify-between border p-1.5"
-                        style={{
-                          backgroundColor: previewBg,
-                          borderColor: previewBorder,
-                          borderRadius: `${miniRadius}px`,
-                        }}
-                      >
-                        <div className="flex items-center justify-between gap-1">
-                          <span
-                            className="h-1.5 w-5 rounded-full"
-                            style={{ backgroundColor: previewAccent }}
-                          />
-                          <span className="flex items-center gap-0.5">
-                            {previewPalette.map((c, cIdx) => (
-                              <span
-                                key={cIdx}
-                                className="size-1.5 rounded-full"
-                                style={{ backgroundColor: c }}
-                              />
-                            ))}
-                          </span>
-                        </div>
-                        <div
-                          className="flex h-4 items-end gap-1 border px-1 pb-0.5"
-                          style={{
-                            backgroundColor: previewCard,
-                            borderColor: previewBorder,
-                            borderRadius: `${Math.max(2, miniRadius - 2)}px`,
-                          }}
-                        >
-                          {[60, 92, 52, 78].map((hPct, bIdx) => (
-                            <span
-                              key={bIdx}
-                              className="flex-1 rounded-t-[2px]"
-                              style={{
-                                height: `${hPct}%`,
-                                backgroundColor: previewPalette[bIdx],
-                              }}
-                            />
-                          ))}
-                        </div>
-                      </div>
-
-                      <div className="flex min-w-0 flex-1 items-center justify-between gap-2">
-                        <div className="flex items-center gap-1.5">
-                          <span className="text-xs font-semibold text-[var(--theme-text)]">
-                            {item.name}
-                          </span>
-                          <span className="rounded border border-[var(--theme-border)] bg-[var(--theme-surface-elevated)] px-1.5 py-0 text-[9.5px] font-medium text-[var(--theme-text-muted)]">
-                            {item.badge}
-                          </span>
-                        </div>
-                        {selected && (
-                          <span
-                            className="flex size-4 shrink-0 items-center justify-center rounded-full"
-                            style={{
-                              backgroundColor: previewAccent,
-                              color: "var(--theme-accent-contrast)",
-                            }}
-                          >
-                            <Check className="size-2.5 stroke-[2.8]" />
-                          </span>
-                        )}
-                      </div>
-                    </button>
-                  );
-                }
-
                 return (
                   <button
                     key={item.id}
                     type="button"
+                    data-theme-option={item.id}
                     aria-pressed={selected}
                     onClick={() => theme.setPreset(item.id)}
                     className={`group relative flex cursor-pointer flex-col gap-2 rounded-xl border p-2.5 text-left transition-all ${
@@ -471,7 +390,7 @@ export function ThemeSwitcher({ theme, avatar }: ThemeSwitcherProps) {
                           <Check className="size-2.5 stroke-[2.8]" />
                         </span>
                       ) : (
-                        <span className="font-mono text-[9.5px] text-[var(--theme-text-muted)]">
+                        <span className="shrink-0 font-mono text-[9.5px] text-[var(--theme-text-muted)]">
                           {item.badge}
                         </span>
                       )}
