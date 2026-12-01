@@ -59,27 +59,14 @@ const APP_HTML = SW_JS && APP_HTML_HEAD.includes("</body>")
 const PUBLIC_ROOT_PNG_RE = /^\/(?:mitok-logo(?:-[a-z0-9_]+)*|favicon(?:-dark)?|apple-touch-icon)\.png$/;
 
 const MANIFEST_JSON = JSON.stringify({
-  name: "MiTok",
-  short_name: "MiTok",
-  start_url: "/",
-  display: "standalone",
-  background_color: "#f8fafc",
-  theme_color: "#4f46e5",
-  icons: [
-    { src: "/mitok-logo.png", sizes: "256x256", type: "image/png" },
-    { src: "/apple-touch-icon.png", sizes: "180x180", type: "image/png" },
-  ],
+  name: "MiTok", short_name: "MiTok", start_url: "/", display: "standalone", background_color: "#f8fafc", theme_color: "#4f46e5",
+  icons: [{ src: "/mitok-logo.png", sizes: "256x256", type: "image/png" }, { src: "/apple-touch-icon.png", sizes: "180x180", type: "image/png" }],
 });
 
 const MIME_BY_EXT = {
-  ".js": "application/javascript; charset=utf-8",
-  ".mjs": "application/javascript; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
-  ".svg": "image/svg+xml; charset=utf-8",
-  ".png": "image/png",
-  ".ico": "image/x-icon",
-  ".json": "application/json; charset=utf-8",
-  ".woff2": "font/woff2",
+  ".js": "application/javascript; charset=utf-8", ".mjs": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml; charset=utf-8", ".png": "image/png",
+  ".ico": "image/x-icon", ".json": "application/json; charset=utf-8", ".woff2": "font/woff2",
 };
 
 function safeEqual(a, b) {
@@ -110,13 +97,7 @@ function extractPushToken(req) {
 
 function buildAuthCookie(req, clear = false) {
   const isHttps = req.headers["x-forwarded-proto"] === "https" || Boolean(process.env.K_SERVICE);
-  const attrs = [
-    `${COOKIE_NAME}=${clear ? "" : EXPECTED_COOKIE_VAL}`,
-    "Path=/",
-    "HttpOnly",
-    "SameSite=Lax",
-    `Max-Age=${clear ? 0 : COOKIE_MAX_AGE}`,
-  ];
+  const attrs = [`${COOKIE_NAME}=${clear ? "" : EXPECTED_COOKIE_VAL}`, "Path=/", "HttpOnly", "SameSite=Lax", `Max-Age=${clear ? 0 : COOKIE_MAX_AGE}`];
   if (isHttps) attrs.push("Secure");
   return attrs.join("; ");
 }
@@ -127,6 +108,12 @@ function formatBeijingTime(iso) {
   const p = (n) => String(n).padStart(2, "0");
   return `${p(bj.getUTCHours())}:${p(bj.getUTCMinutes())}:${p(bj.getUTCSeconds())}`;
 }
+
+// --- Remote quota refresh command queue (zero credentials in cloud, picked up by home pusher) ---
+const QUOTA_CMD_COOLDOWN_MS = 60_000;
+const QUOTA_CMD_TTL_MS = 180_000;
+let quotaCmd = null;
+const isQuotaCmdPending = (now = Date.now()) => Boolean(quotaCmd?.status === "pending" && now - quotaCmd.requestedAt < QUOTA_CMD_TTL_MS);
 
 // --- Dual storage backend: GCS (Cloud Run) or atomic local disk file (VPS / Docker) ---
 let cachedGcpToken = null;
@@ -467,14 +454,10 @@ const server = http.createServer(async (req, res) => {
     if (pathname === "/api/healthz") {
       const [snap, peerState] = await Promise.all([getSnapshot(false), peerStore.get(false)]);
       sendJson(res, 200, {
-        ok: true,
-        storage: GCS_BUCKET ? "gcs" : "disk",
-        hasSnapshot: Boolean(snap),
-        revision: snap?.revision || null,
-        syncedAt: snap?.syncedAt || null,
+        ok: true, storage: GCS_BUCKET ? "gcs" : "disk", hasSnapshot: Boolean(snap),
+        revision: snap?.revision || null, syncedAt: snap?.syncedAt || null,
         viewCount: snap?.summaries ? Object.keys(snap.summaries).length : 0,
-        peerCount: Object.keys(peerState?.peers || {}).length,
-        peerRevision: peerState?.revision || null,
+        peerCount: Object.keys(peerState?.peers || {}).length, peerRevision: peerState?.revision || null,
       });
       return;
     }
@@ -541,9 +524,25 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (pathname === "/api/peer-ledger" && req.method === "GET" && isQuotaCmdPending() && safeEqual(extractPushToken(req), PUSH_TOKEN)) {
+      res.setHeader("X-Quota-Refresh-Id", quotaCmd.id);
+      if (quotaCmd.source) res.setHeader("X-Quota-Refresh-Source", quotaCmd.source);
+    }
+
     if (await handlePeerLedgerRoute(req, res, pathname, peerStore, {
       extractToken: extractPushToken, isTokenValid: (t) => safeEqual(t, PUSH_TOKEN), readBody: (r) => readBody(r, MAX_BODY_BYTES), sendJson,
     })) return;
+
+    if (pathname === "/api/quota/refresh-ack" && req.method === "POST") {
+      if (!safeEqual(extractPushToken(req), PUSH_TOKEN)) { sendJson(res, 401, { error: "Unauthorized" }); return; }
+      let ack = {};
+      try { ack = JSON.parse((await readBody(req, 4096)).toString("utf8")); } catch { sendJson(res, 400, { error: "Invalid JSON" }); return; }
+      if (quotaCmd && ack?.id === quotaCmd.id) {
+        quotaCmd = { ...quotaCmd, status: "done", ok: ack.ok !== false, error: typeof ack.error === "string" ? ack.error.slice(0, 120) : "" };
+      }
+      sendJson(res, 200, { ok: true });
+      return;
+    }
 
     if (pathname === "/api/push" && req.method === "POST") {
       const token = extractPushToken(req);
@@ -686,6 +685,28 @@ const server = http.createServer(async (req, res) => {
       }
       sendJson(res, 403, { error: "远程看板为只读镜像，请在本机修改周校准" }, req);
       return;
+    }
+
+    if (pathname === "/api/quota/refresh") {
+      const now = Date.now();
+      if (req.method === "GET") {
+        const id = (url.searchParams.get("id") || "").trim();
+        const matched = Boolean(quotaCmd && (!id || quotaCmd.id === id));
+        const status = !matched ? "unknown" : quotaCmd.status === "pending" && now - quotaCmd.requestedAt >= QUOTA_CMD_TTL_MS ? "expired" : quotaCmd.status;
+        sendJson(res, 200, { ok: true, status, refreshOk: matched ? quotaCmd.ok : undefined, error: matched ? quotaCmd.error || undefined : undefined }, req);
+        return;
+      }
+      if (req.method === "POST") {
+        if (quotaCmd && quotaCmd.ok !== false && now - quotaCmd.requestedAt < QUOTA_CMD_COOLDOWN_MS) {
+          const retryAfterSec = Math.max(1, Math.ceil((QUOTA_CMD_COOLDOWN_MS - (now - quotaCmd.requestedAt)) / 1000));
+          sendJson(res, 429, { ok: false, throttled: true, retryAfterSec, error: `刷新过于频繁，请 ${retryAfterSec} 秒后再试` }, req, { "Retry-After": String(retryAfterSec) });
+          return;
+        }
+        const cleanSrc = sourceParam === "all" || sourceParam.startsWith("peer:") ? "" : sourceParam.slice(0, 64);
+        quotaCmd = { id: crypto.randomBytes(6).toString("hex"), source: cleanSrc, requestedAt: now, status: "pending" };
+        sendJson(res, 200, { ok: true, queued: true, requestId: quotaCmd.id }, req);
+        return;
+      }
     }
 
     if (pathname === "/api/summary" && req.method === "GET") {

@@ -1,6 +1,6 @@
 /**
  * Input: Node 22 内置 fs/os/path/crypto/zlib 模块、本地 127.0.0.1:4318 只读 API 与 ~/.config/mitok/remote-pusher.env 配置。
- * Output: 将本机脱敏后的统计汇总、重置记录与周校准按 gzip 增量补丁推送至个人 GCP Cloud Run 或自有 VPS 远程看板，并按会话 Delta Pull 增量拉回副机账本至 ~/.hamiji-sta/peers。
+ * Output: 将本机脱敏后的统计汇总、重置记录与周校准按 gzip 增量补丁推送至个人 GCP Cloud Run 或自有 VPS 远程看板，按会话 Delta Pull 增量拉回副机账本至 ~/.hamiji-sta/peers，并响应云端捎带的远程官方配额刷新指令回调本机刷新后回执确认。
  * Pos: 通用零密钥的远程看板本机双向增量同步守护脚本（scripts/remote-push.mjs，支持 --once 单次验证与常驻轮询）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -208,6 +208,35 @@ function mergePeerDeltaAccounts(prevAccounts, patchAccounts) {
 }
 
 let peerPullState = { epoch: "", seq: 0, etag: "", files: [] };
+let lastHandledQuotaRefreshId = "";
+let pendingQuotaRefresh = null;
+
+async function triggerLocalQuotaRefresh(source) {
+  try {
+    const qs = source && source !== "all" && !source.startsWith("peer:") ? `?source=${encodeURIComponent(source)}` : "";
+    const res = await fetch(`${LOCAL_BASE}/api/quota/refresh${qs}`, {
+      method: "POST",
+      signal: AbortSignal.timeout(30_000),
+    });
+    const data = await res.json().catch(() => null);
+    if (res.ok && data?.ok) return { ok: true, error: "" };
+    if (res.status === 429 && data?.throttled) return { ok: true, error: "" };
+    return { ok: false, error: data?.error || `HTTP ${res.status}` };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : "本机刷新失败" };
+  }
+}
+
+async function ackRemoteQuotaRefresh(id, ok, error = "") {
+  try {
+    await fetch(`${REMOTE_URL}/api/quota/refresh-ack`, {
+      method: "POST",
+      headers: { "X-Push-Token": PUSH_TOKEN, "Content-Type": "application/json" },
+      body: JSON.stringify({ id, ok, ...(error ? { error } : {}) }),
+      signal: AbortSignal.timeout(10_000),
+    });
+  } catch { /* 忽略确认回执网络波动 */ }
+}
 
 /** 从共享远程看板按会话 Delta Pull 增量拉取其他副机（如公司 Mac）的脱敏账本落盘至 ~/.hamiji-sta/peers */
 async function pullPeerLedgersToLocal(forceFull = false) {
@@ -223,6 +252,10 @@ async function pullPeerLedgersToLocal(forceFull = false) {
       },
       signal: AbortSignal.timeout(30_000),
     });
+    const qId = (res.headers.get("x-quota-refresh-id") || "").trim();
+    if (qId && qId !== lastHandledQuotaRefreshId) {
+      pendingQuotaRefresh = { id: qId, source: (res.headers.get("x-quota-refresh-source") || "").trim() };
+    }
     if (res.status === 304) {
       const etag = res.headers.get("etag") || "";
       if (etag && etag !== peerPullState.etag) {
@@ -428,8 +461,20 @@ async function sendFull(localState) {
 }
 
 async function tick(forceFull = false) {
+  let quotaReq = null;
+  let quotaRes = null;
+  let pushOk = false;
   try {
     const peerChanged = await pullPeerLedgersToLocal();
+    if (pendingQuotaRefresh && pendingQuotaRefresh.id !== lastHandledQuotaRefreshId) {
+      quotaReq = pendingQuotaRefresh;
+      pendingQuotaRefresh = null;
+      lastHandledQuotaRefreshId = quotaReq.id;
+      quotaRes = await triggerLocalQuotaRefresh(quotaReq.source);
+      console.log(
+        `[mitok-remote-push] ${new Date().toISOString()} QUOTA refresh id=${quotaReq.id} source=${quotaReq.source || "all"} => ok=${quotaRes.ok}${quotaRes.error ? ` (${quotaRes.error})` : ""}`
+      );
+    }
     const now = Date.now();
     const needHist = forceFull || peerChanged || !syncedState || now - lastHistoryScanAt >= HISTORY_REFRESH_MS;
     const localState = await fetchCurrentLocalState(needHist);
@@ -437,6 +482,7 @@ async function tick(forceFull = false) {
 
     if (forceFull || !syncedState) {
       await sendFull(localState);
+      pushOk = true;
       return;
     }
 
@@ -466,6 +512,7 @@ async function tick(forceFull = false) {
     const healthChanged = sha1(localState.health) !== syncedState.healthHash;
 
     if (!changedViews && !removedViewKeys.length && !sourcesChanged && !sbfChanged && !resetsChanged && !calsChanged && !healthChanged) {
+      pushOk = true;
       return;
     }
 
@@ -488,14 +535,20 @@ async function tick(forceFull = false) {
       const fullState = await fetchCurrentLocalState(true);
       lastHistoryScanAt = Date.now();
       await sendFull(fullState);
+      pushOk = true;
       return;
     }
     if (!r.ok) throw new Error(`Delta push HTTP ${r.status}: ${r.text.slice(0, 200)}`);
     commitSyncedState(nextRevision, localState);
+    pushOk = true;
     console.log(`[mitok-remote-push] ${new Date().toISOString()} DELTA ${r.gzLen}B gz (changed=${changedViews}, rev=${nextRevision})`);
   } catch (err) {
     console.error(`[mitok-remote-push] ${new Date().toISOString()} error:`, err.message);
     if (ONCE) process.exitCode = 1;
+  } finally {
+    if (quotaReq && quotaRes) {
+      await ackRemoteQuotaRefresh(quotaReq.id, quotaRes.ok && pushOk, quotaRes.error || (pushOk ? "" : "云端同步失败"));
+    }
   }
 }
 

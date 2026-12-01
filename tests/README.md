@@ -14,4 +14,4 @@
 - `remoteBoardCr.test.ts`｜远程看板 CR 专项回归单测（300 节点裁切防旧步双算、同 `accountKey` 首源优先、空闲 7d 与副机壳 `quotaWindow` 回填、GCS 412→503 不提前推进 generation、128MiB 持久化上限 413 护栏、畸形 `{}` 拒绝就绪、反代可信 IP 右侧跳提取及 Argon/Carbon 归入 `pool:gemini`）
 - `chartWidth.test.ts`｜图表容器宽度监听（同步测量、`ResizeObserver`、window resize 回退与清理）及 SVG `viewBox` / `max-w-full` 防溢出回归单测
 - `resilientFetch.test.ts`｜Safari/iOS `Load failed` 瞬断退避重试、503 恢复、挂起超时重试及后台/取消假错静默过滤回归单测
-- `quotaRefresh.test.ts`｜官方周剩手动刷新器单飞防重、成功冷却/失败免冷却及 `POST /api/quota/refresh` 路由状态码回归单测
+- `quotaRefresh.test.ts`｜官方周剩手动刷新器单飞防重、成功冷却/失败免冷却、`POST /api/quota/refresh` 路由状态码及远程看板无凭证指令队列/回执回归单测

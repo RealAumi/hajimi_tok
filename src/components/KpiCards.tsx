@@ -201,24 +201,60 @@ export const KpiCards = memo(function KpiCards({
     }, 4000);
   };
 
+  const canRefreshQuota = Boolean(
+    canWriteWeeklyCalibration || (isCalibrationReadOnly && isWeeklyPoolView && quotaWindow?.mode === "7d")
+  );
+
   const handleRefreshQuota = async () => {
-    if (refreshingQuota || !canWriteWeeklyCalibration) return;
+    if (refreshingQuota || !canRefreshQuota) return;
     setRefreshingQuota(true);
     setQuotaRefreshNotice("");
     try {
       const srcQ =
         activeSource && activeSource !== "all" ? `?source=${encodeURIComponent(activeSource)}` : "";
       const res = await fetch(`/api/quota/refresh${srcQ}`, { method: "POST" });
-      const payload = (await res.json().catch(() => null)) as { ok?: boolean; error?: string } | null;
+      const payload = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        queued?: boolean;
+        requestId?: string;
+        error?: string;
+      } | null;
       if (!res.ok || !payload?.ok) {
         if (mountedRef.current) {
           showQuotaNotice(payload?.error || (res.status === 429 ? "刷新过快，请稍后再试" : "刷新失败"));
         }
         return;
       }
+      if (payload.queued && payload.requestId) {
+        const deadline = Date.now() + 75_000;
+        while (mountedRef.current && Date.now() < deadline) {
+          await new Promise<void>((r) => { window.setTimeout(r, 4000); });
+          if (!mountedRef.current) return;
+          const poll = await fetch(`/api/quota/refresh?id=${encodeURIComponent(payload.requestId)}`).catch(() => null);
+          const state = (await poll?.json().catch(() => null)) as {
+            status?: string;
+            refreshOk?: boolean;
+            error?: string;
+          } | null;
+          if (state?.status === "done") {
+            if (state.refreshOk === false) {
+              if (mountedRef.current) showQuotaNotice(state.error || "刷新失败");
+              return;
+            }
+            await onRefreshLiveQuota?.();
+            return;
+          }
+          if (state?.status === "expired" || state?.status === "unknown") {
+            if (mountedRef.current) showQuotaNotice("本机未响应");
+            return;
+          }
+        }
+        if (mountedRef.current) showQuotaNotice("本机未响应");
+        return;
+      }
       await onRefreshLiveQuota?.();
     } catch {
-      if (mountedRef.current) showQuotaNotice("刷新失败，请检查本地服务");
+      if (mountedRef.current) showQuotaNotice("刷新失败，请检查服务连接");
     } finally {
       if (mountedRef.current) setRefreshingQuota(false);
     }
@@ -619,14 +655,14 @@ export const KpiCards = memo(function KpiCards({
               />
               <span>%</span>
             </label>
-            {canWriteWeeklyCalibration && (
+            {canRefreshQuota && (
               <button
                 type="button"
                 onClick={() => void handleRefreshQuota()}
                 disabled={refreshingQuota}
                 aria-label="手动刷新官方周剩余配额"
                 aria-busy={refreshingQuota}
-                title={refreshingQuota ? "正在刷新官方周剩..." : "立即刷新官方周剩"}
+                title={refreshingQuota ? "正在同步官方周剩..." : "立即刷新官方周剩"}
                 className="inline-flex size-5.5 shrink-0 cursor-pointer items-center justify-center rounded text-[var(--theme-text-muted)] transition-colors hover:bg-[var(--theme-surface-elevated)] hover:text-[var(--theme-text)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--theme-accent)] disabled:cursor-wait disabled:opacity-60"
               >
                 <RefreshCw className={`size-3 ${refreshingQuota ? "animate-spin" : ""}`} />
