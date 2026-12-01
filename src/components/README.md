@@ -5,7 +5,7 @@
 - `KpiCards.tsx`｜一体化建筑级四列核心指标条（含真实内联 Sparkline、3px 占比条、前三格点击跳转至对应图表与周剩余 `%` 手动刷新/满额反算）
 - `SvgChartPrimitives.tsx`｜SVG 折线图共享底座（容器宽度监听、路径构造、网格坐标轴、渐变定义、准星与防溢出浮窗）
 - `DailyUsageCard.tsx`｜按日分模型堆叠圆角柱状图（支持 Token / 费用切换）与今日单次消耗折线
-- `CacheHitRateCard.tsx`｜缓存命中率（今日 / 按日 / TTL 衰减切换，含无冲突模型配色与扁平图例）
+- `CacheHitRateCard.tsx`｜缓存命中率（今日 / 按日 / TTL 衰减切换，按日仅含今日单活跃日时默认切至今日，含无冲突模型配色与扁平图例）
 - `CacheTtlPanel.tsx`｜实测缓存 TTL 衰减曲线与各项目速览
 - `ModelCallChart.tsx`｜单次节点折线（消耗 / 缓存率含冷启动去噪 / TPS，大空窗断线、多系列去重叠面积与模型色彩去重器）
 - `ConversationExplorer.tsx`｜响应式主会话列表调度容器（搜索、极简图标筛选、移动端排序条与首屏分页展开）

@@ -422,7 +422,9 @@ describe("SVG chart overflow safeguards", () => {
     vi.stubGlobal("window", {
       localStorage: {
         getItem: (key: string) =>
-          key === "agy_chart_daily_granularity_v1" ? JSON.stringify("7d") : null,
+          key === "agy_chart_daily_granularity_v1" || key === "agy_chart_cache_granularity_v1"
+            ? JSON.stringify("7d")
+            : null,
         setItem: () => {},
       },
     });
@@ -430,10 +432,11 @@ describe("SVG chart overflow safeguards", () => {
     const pad = (n: number) => String(n).padStart(2, "0");
     const todayKey = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
     const singleTodayDaily: UsageTimeBucket[] = [{ ...sampleDaily[0], bucketKey: todayKey, label: todayKey.slice(5) }];
+    const todayTimeline = [{ ...sampleNodes[0], timestamp: now.toISOString() }];
     const dailyAutoTodayHtml = renderToStaticMarkup(
       createElement(DailyUsageCard, {
         dailyTrend: singleTodayDaily,
-        callTimeline: [{ ...sampleNodes[0], timestamp: now.toISOString() }],
+        callTimeline: todayTimeline,
         byModel: sampleModels,
         windowKey: "60",
         onWindowKeyChange: () => {},
@@ -443,5 +446,44 @@ describe("SVG chart overflow safeguards", () => {
       })
     );
     expect(dailyAutoTodayHtml).toContain("今日消耗");
+
+    const cacheAutoTodayHtml = renderToStaticMarkup(
+      createElement(CacheHitRateCard, {
+        dailyTrend: singleTodayDaily,
+        callTimeline: todayTimeline,
+        byModel: sampleModels,
+        cacheTtl: sampleTtl,
+        windowKey: "60",
+        onWindowKeyChange: () => {},
+        hoveredSeq: null,
+        onHoverSeq: () => {},
+        onSelectConversationId: () => {},
+      })
+    );
+    expect(cacheAutoTodayHtml).toContain("今日缓存率");
+
+    // 仅当原偏好为「按日」时才自动切至「今日」，不劫持「TTL 衰减」偏好
+    vi.stubGlobal("window", {
+      localStorage: {
+        getItem: (key: string) =>
+          key === "agy_chart_cache_granularity_v1" ? JSON.stringify("ttl") : null,
+        setItem: () => {},
+      },
+    });
+    const cacheKeepTtlHtml = renderToStaticMarkup(
+      createElement(CacheHitRateCard, {
+        dailyTrend: singleTodayDaily,
+        callTimeline: todayTimeline,
+        byModel: sampleModels,
+        cacheTtl: sampleTtl,
+        windowKey: "60",
+        onWindowKeyChange: () => {},
+        hoveredSeq: null,
+        onHoverSeq: () => {},
+        onSelectConversationId: () => {},
+      })
+    );
+    expect(cacheKeepTtlHtml).not.toContain("今日缓存率");
+    expect(cacheKeepTtlHtml).toContain('viewBox="0 0 560 152"');
   });
 });

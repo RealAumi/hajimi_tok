@@ -1,6 +1,6 @@
 /**
  * Input: UsageTimeBucket 每日趋势序列、CallNodePoint 调用节点序列、WorkspaceUsageBreakdown、CacheTtlSummary、DailyUsageCard 共享日期归并工具、ModelCallChart、CacheTtlPanel、SvgChartPrimitives 容器宽度钩子与 @/components/ui 组件。
- * Output: 导出 CacheHitRateCard 缓存命中率趋势折线卡片（默认展示「今日」单次节点缓存率，支持与「近7天」按日分模型及「TTL 衰减」一键切换）。
+ * Output: 导出 CacheHitRateCard 缓存命中率趋势折线卡片（默认展示「今日」单次节点缓存率，支持与「按日」分模型及「TTL 衰减」一键切换，按日仅含今日单活跃日时默认切至「今日」）。
  * Pos: 看板中部趋势可视化扩展卡片，专门追踪 Prompt 缓存命中率波动与实测缓存 TTL 衰减曲线（src/components/CacheHitRateCard.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -111,19 +111,23 @@ export const CacheHitRateCard = memo(function CacheHitRateCard({
   onHoverSeq,
   onSelectConversationId,
 }: CacheHitRateCardProps) {
-  // 0. 粒度模式（持久化至 localStorage，默认「今日」单次节点）、图例显隐集合与宽度测量
+  // 0. 粒度模式（持久化至 localStorage，默认「今日」单次节点；仅含今日单活跃日时「按日」默认切至「今日」）、图例显隐集合与宽度测量
   const [granularity, setGranularity] = useState<CacheTrendMode>(() => {
     const saved = readStoredJson<string>("agy_chart_cache_granularity_v1", "today");
     return saved === "7d" || saved === "ttl" ? saved : "today";
   });
-  useEffect(() => {
-    writeStoredJson("agy_chart_cache_granularity_v1", granularity);
-  }, [granularity]);
+  const [manualGranularity, setManualGranularity] = useState(false);
+  const isSingleTodayOnly = useMemo(() => {
+    const active = dailyTrend.filter((b) => b.inputTokens + b.cacheReadTokens > 0);
+    return active.length === 1 && active[0].bucketKey === toLocalDayKey(new Date());
+  }, [dailyTrend]);
+  const effectiveGranularity: CacheTrendMode =
+    !manualGranularity && granularity === "7d" && isSingleTodayOnly ? "today" : granularity;
   const [hiddenSeries, setHiddenSeries] = useState<Set<string>>(
     () => new Set(readStoredJson<string[]>("agy_chart_hidden_cache_rate_v1", []))
   );
   const [hoveredDayIdx, setHoveredDayIdx] = useState<number | null>(null);
-  const { containerRef, wrapRef, svgWidth } = useContainerWidth(granularity === "7d", 560);
+  const { containerRef, wrapRef, svgWidth } = useContainerWidth(effectiveGranularity === "7d", 560);
 
   useEffect(() => {
     writeStoredJson("agy_chart_hidden_cache_rate_v1", [...hiddenSeries]);
@@ -152,10 +156,10 @@ export const CacheHitRateCard = memo(function CacheHitRateCard({
   // 1.1. 仅在「今日」模式下遍历自然今日单次调用节点，并结合 dailyTrend 今日桶还原完整今日计数与缓存率
   const { todayNodes, todayByModel, todayTotalCalls } = useMemo(
     () =>
-      granularity === "today"
+      effectiveGranularity === "today"
         ? extractTodayCallSummary(callTimeline, byModel, dailyTrend)
         : { todayNodes: [], todayByModel: [], todayTotalCalls: 0 },
-    [granularity, callTimeline, byModel, dailyTrend]
+    [effectiveGranularity, callTimeline, byModel, dailyTrend]
   );
 
   // 1.2. 整理「近7天」按日整体与分模型家族缓存命中率序列
@@ -243,11 +247,16 @@ export const CacheHitRateCard = memo(function CacheHitRateCard({
     };
   }, [dailyTrend]);
 
-  // 1.3. 共享「按日 | 今日 | TTL 衰减」切换器（按日覆盖当前所选周期全部活跃日）
+  // 1.3. 共享「按日 | 今日 | TTL 衰减」切换器（仅含今日单活跃日时「按日」默认切至「今日」，手动点击后锁定本次偏好）
   const granularityTabs = (
     <Tabs
-      value={granularity}
-      onValueChange={(v) => setGranularity(v as CacheTrendMode)}
+      value={effectiveGranularity}
+      onValueChange={(v) => {
+        const next = v as CacheTrendMode;
+        setManualGranularity(true);
+        setGranularity(next);
+        writeStoredJson("agy_chart_cache_granularity_v1", next);
+      }}
       aria-label="缓存率趋势与 TTL 衰减视图切换"
     >
       <TabsList className="h-6 p-0.5">
@@ -265,7 +274,7 @@ export const CacheHitRateCard = memo(function CacheHitRateCard({
   );
 
   // 2.0. 「TTL 衰减」模式：展示空闲间隔衰减折线与各项目上次有效时长速览
-  if (granularity === "ttl") {
+  if (effectiveGranularity === "ttl") {
     return (
       <CacheTtlPanel
         cacheTtl={cacheTtl}
@@ -276,7 +285,7 @@ export const CacheHitRateCard = memo(function CacheHitRateCard({
   }
 
   // 2.1. 「今日」模式：复用 ModelCallChart 单次节点缓存率视图
-  if (granularity === "today") {
+  if (effectiveGranularity === "today") {
     return (
       <ModelCallChart
         variant="cacheRate"
