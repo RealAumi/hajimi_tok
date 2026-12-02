@@ -25,7 +25,9 @@ import {
   computeSharePercent,
   GroupExpandChip,
   INITIAL_VISIBLE_CHILDREN,
+  OrchestratorBadge,
   resolveChildLabel,
+  SwarmBadge,
   UsageShareBar,
   type ConversationSortKey,
 } from "@/components/ConversationMobileList";
@@ -168,6 +170,9 @@ export const ConversationDesktopTable = memo(function ConversationDesktopTable({
                           {root.firstPromptPreview || "点击查看单步明细"}
                         </TooltipContent>
                       </Tooltip>
+
+                      {root.swarm && <SwarmBadge memberCount={group.subagentChildCount} />}
+                      {root.orchestrator && <OrchestratorBadge models={group.allModels} />}
 
                       {hasSub && (
                         <GroupExpandChip

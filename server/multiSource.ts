@@ -620,8 +620,12 @@ export function createMultiSourceTelemetryService(
         }
       }
       const sources = buildSourcesList(perSourceFilter);
+      const lifetimeTotalTokens = mergedScanner
+        .scan(false)
+        .conversations.reduce((sum, c) => sum + c.totalTokens, 0);
       const assembled: DashboardSummaryPayload = {
         ...payload,
+        lifetimeTotalTokens,
         activeSource,
         sources,
       };

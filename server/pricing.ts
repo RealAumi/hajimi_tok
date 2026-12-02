@@ -11,8 +11,8 @@ const TOKENS_PER_MILLION = 1_000_000; // 每百万 Token 换算基数
 
 /**
  * AntiGravity 常见模型官方 API 标准单价表（USD / 1M Tokens，按具体型号优先顺序匹配）。
- * 来源核验（2026-11）：
- * - Google Gemini API / Vertex AI：Neon $3/$0.15/$15、Hydrogen $1.5/$0.075/$7.5、Argon/Carbon $2/$0.10/$10、3.1 Pro $2/$0.20/$12、3.8 Flash $0.75/$0.075/$3.75、2.5 Pro $1.25/$0.125/$10
+ * 来源核验（2026-12）：
+ * - Google Gemini API / Vertex AI：Neon $3/$0.15/$15、Hydrogen $1.5/$0.075/$7.5、Argon/Carbon $4/$0.20/$20（12/1 正式价）、3.1 Pro $2/$0.20/$12、3.8 Flash $0.75/$0.075/$3.75、2.5 Pro $1.25/$0.125/$10
  * - Anthropic Claude API：Fable 5 $10/$1/$50、Opus 5.5 $4/$0.20/$20、Opus 5/4.6~4.8 $5/$0.50/$25、Sonnet 5.5 $2/$0.10/$10、Sonnet 5 $2/$0.20/$10、Sonnet 4.6 $3/$0.30/$15、Haiku 4.5 $1/$0.10/$5
  */
 export const DEFAULT_MODEL_PRICING: ModelPriceRate[] = [
@@ -82,16 +82,16 @@ export const DEFAULT_MODEL_PRICING: ModelPriceRate[] = [
   {
     modelPattern: "argon",
     label: "Gemini 4 Argon",
-    inputPerMillion: 2.0,
-    cacheReadPerMillion: 0.1,
-    outputPerMillion: 10.0,
+    inputPerMillion: 4.0,
+    cacheReadPerMillion: 0.2,
+    outputPerMillion: 20.0,
   },
   {
     modelPattern: "carbon",
     label: "Gemini 4 Carbon",
-    inputPerMillion: 2.0,
-    cacheReadPerMillion: 0.1,
-    outputPerMillion: 10.0,
+    inputPerMillion: 4.0,
+    cacheReadPerMillion: 0.2,
+    outputPerMillion: 20.0,
   },
   {
     modelPattern: "3.1 pro",

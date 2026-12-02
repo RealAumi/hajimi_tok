@@ -26,11 +26,11 @@ import {
 import {
   AVATAR_MILESTONES,
   isAvatarMilestoneUnlocked,
+  normalizeAvatarPreference,
   resolveActiveAvatarMilestone,
   resolveHighestUnlockedAvatar,
-  resolveMilestoneCycleTokens,
+  resolveMilestoneLifetimeTokens,
   sumAllAccountsTokens,
-  type MilestoneCyclePeakCache,
 } from "../src/lib/avatarMilestones";
 import type { DashboardSummaryPayload } from "../src/types/telemetry";
 import { buildVirtualThemeCss } from "../src/lib/themeCss";
@@ -399,60 +399,65 @@ describe("model style & distinct chart palette resolution", () => {
   });
 });
 
-describe("cycle token avatar milestones", () => {
-  it("unlocks 500M / 1B / 1.5B / 2B / 3B tiers progressively with day & night assets", () => {
-    expect(AVATAR_MILESTONES.map((m) => m.id)).toEqual(["base", "500m", "1b", "1_5b", "2b", "3b"]);
+describe("global lifetime token avatar milestones", () => {
+  it("unlocks 12 global lifetime tiers (0 / 500M / 1B / 3B / 5B / 7B / 10B..25B) with day & night assets", () => {
+    expect(AVATAR_MILESTONES.map((m) => m.id)).toEqual([
+      "base", "500m", "1b", "3b", "5b", "7b", "10b", "12b", "15b", "17b", "20b", "25b",
+    ]);
     expect(resolveHighestUnlockedAvatar(0).id).toBe("base");
     expect(resolveHighestUnlockedAvatar(499_999_999).id).toBe("base");
     expect(resolveHighestUnlockedAvatar(500_000_000).id).toBe("500m");
     expect(resolveHighestUnlockedAvatar(1_000_000_000).id).toBe("1b");
-    expect(resolveHighestUnlockedAvatar(1_500_000_000).id).toBe("1_5b");
-    expect(resolveHighestUnlockedAvatar(2_360_000_000).id).toBe("2b");
     expect(resolveHighestUnlockedAvatar(3_000_000_000).id).toBe("3b");
+    expect(resolveHighestUnlockedAvatar(5_000_000_000).id).toBe("5b");
+    expect(resolveHighestUnlockedAvatar(7_540_000_000).id).toBe("7b");
+    expect(resolveHighestUnlockedAvatar(10_000_000_000).id).toBe("10b");
+    expect(resolveHighestUnlockedAvatar(12_000_000_000).id).toBe("12b");
+    expect(resolveHighestUnlockedAvatar(15_000_000_000).id).toBe("15b");
+    expect(resolveHighestUnlockedAvatar(17_000_000_000).id).toBe("17b");
+    expect(resolveHighestUnlockedAvatar(20_000_000_000).id).toBe("20b");
+    expect(resolveHighestUnlockedAvatar(25_000_000_000).id).toBe("25b");
 
-    // 已解锁档位可手动指定；未解锁档位安全回落至当前最高已解锁档位
-    expect(isAvatarMilestoneUnlocked("2b", 2_360_000_000)).toBe(true);
-    expect(isAvatarMilestoneUnlocked("3b", 2_360_000_000)).toBe(false);
-    expect(resolveActiveAvatarMilestone(2_360_000_000, "auto").id).toBe("2b");
-    expect(resolveActiveAvatarMilestone(2_360_000_000, "1b").id).toBe("1b");
-    expect(resolveActiveAvatarMilestone(2_360_000_000, "3b").id).toBe("2b");
-    expect(resolveActiveAvatarMilestone(120_000_000, "2b").id).toBe("base");
+    // 验证所有 12 档日夜双态头像文件均已落盘存在
+    for (const m of AVATAR_MILESTONES) {
+      expect(readFileSync(path.resolve(process.cwd(), "public", m.lightSrc.slice(1))).length).toBeGreaterThan(1000);
+      expect(readFileSync(path.resolve(process.cwd(), "public", m.darkSrc.slice(1))).length).toBeGreaterThan(1000);
+    }
+
+    // 已解锁档位可手动指定；未解锁档位安全回落至当前最高已解锁档位；旧 ID 自动迁移
+    expect(normalizeAvatarPreference("1_5b")).toBe("3b");
+    expect(normalizeAvatarPreference("2b")).toBe("5b");
+    expect(isAvatarMilestoneUnlocked("7b", 7_540_000_000)).toBe(true);
+    expect(isAvatarMilestoneUnlocked("10b", 7_540_000_000)).toBe(false);
+    expect(resolveActiveAvatarMilestone(7_540_000_000, "auto").id).toBe("7b");
+    expect(resolveActiveAvatarMilestone(7_540_000_000, "1b").id).toBe("1b");
+    expect(resolveActiveAvatarMilestone(7_540_000_000, "10b").id).toBe("7b");
   });
 
-  it("aggregates cycle tokens across all accounts regardless of single-account selection", () => {
-    const peak: MilestoneCyclePeakCache = { key: "", tokens: 0, current7dTokens: 0 };
-    const makeSummary = (activeSource: string, totals: number, sources: Array<{ id: string; totalTokens: number }>) =>
+  it("uses server authoritative lifetimeTotalTokens consistently across cycles, pools, and accounts", () => {
+    const makeSummary = (
+      lifetimeTotalTokens: number | undefined,
+      totals: number,
+      sources: Array<{ id: string; totalTokens: number }>
+    ) =>
       ({
-        activeSource,
+        lifetimeTotalTokens,
         totals: { totalTokens: totals },
         sources,
-        quotaWindow: { mode: "7d", windowStart: "2026-11-26T07:04:48.000Z" },
+        quotaWindow: { mode: "5h", windowStart: "2026-12-02T00:00:00.000Z" },
       }) as unknown as DashboardSummaryPayload;
 
-    // 账号 1 用量 1B + 账号 2 用量 500M：即使当前仅查看账号 2，仍按全部账号合并 1.5B 解锁花冠档位
-    const viewAccount2 = makeSummary("acc-2", 500_000_000, [
+    // 即使当前处于 5h/单账号窄筛选（仅 120M），仍严格按全机权威 lifetimeTotalTokens（7.54B）解锁 7B 档
+    const narrowed = makeSummary(7_540_000_000, 120_000_000, [{ id: "acc-1", totalTokens: 120_000_000 }]);
+    expect(resolveMilestoneLifetimeTokens(narrowed)).toBe(7_540_000_000);
+    expect(resolveHighestUnlockedAvatar(resolveMilestoneLifetimeTokens(narrowed)).id).toBe("7b");
+
+    // 兼容无 lifetimeTotalTokens 的旧快照：退回全账号合并口径
+    const legacy = makeSummary(undefined, 500_000_000, [
       { id: "acc-1", totalTokens: 1_000_000_000 },
       { id: "acc-2", totalTokens: 500_000_000 },
     ]);
-    expect(sumAllAccountsTokens(viewAccount2)).toBe(1_500_000_000);
-    const combinedTokens = resolveMilestoneCycleTokens(viewAccount2, "7d", peak, { isFiltered: false });
-    expect(combinedTokens).toBe(1_500_000_000);
-    expect(resolveHighestUnlockedAvatar(combinedTokens).id).toBe("1_5b");
-
-    // 同一周期内下钻单个模型池，保留全账号合并峰值 1.5B 不降级
-    const viewSinglePool = makeSummary("acc-2", 300_000_000, [
-      { id: "acc-1", totalTokens: 400_000_000 },
-      { id: "acc-2", totalTokens: 300_000_000 },
-    ]);
-    expect(resolveMilestoneCycleTokens(viewSinglePool, "7d", peak, { isFiltered: true })).toBe(1_500_000_000);
-
-    // 新周期重置后全池视图归落为 100M，头像同步回落至基础版
-    const freshCycle = makeSummary("all", 100_000_000, [
-      { id: "acc-1", totalTokens: 60_000_000 },
-      { id: "acc-2", totalTokens: 40_000_000 },
-    ]);
-    const resetTokens = resolveMilestoneCycleTokens(freshCycle, "7d", peak, { isFiltered: false });
-    expect(resetTokens).toBe(100_000_000);
-    expect(resolveHighestUnlockedAvatar(resetTokens).id).toBe("base");
+    expect(sumAllAccountsTokens(legacy)).toBe(1_500_000_000);
+    expect(resolveMilestoneLifetimeTokens(legacy)).toBe(1_500_000_000);
   });
 });

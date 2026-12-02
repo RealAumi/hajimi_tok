@@ -694,14 +694,13 @@ export function createTelemetryService(
       const payload: DashboardSummaryPayload = {
         health,
         totals,
+        lifetimeTotalTokens: allDetails.reduce((acc, c) => acc + c.totalTokens, 0),
         quotaWindow,
         callTimeline,
         dailyTrend: [...dayMap.values()]
           .map((b) => ({
             ...b,
-            models: b.models
-              ?.slice()
-              .sort((a, m2) => m2.estimatedCostUsd - a.estimatedCostUsd || m2.totalTokens - a.totalTokens),
+            models: b.models?.slice().sort((a, m2) => m2.estimatedCostUsd - a.estimatedCostUsd || m2.totalTokens - a.totalTokens),
           }))
           .sort((a, b) => a.bucketKey.localeCompare(b.bucketKey)),
         byModel,

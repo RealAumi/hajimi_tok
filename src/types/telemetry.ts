@@ -75,6 +75,8 @@ export interface ConversationUsageSummary {
   sourceLabel?: string; // 多数据源模式下归属源展示名称
   t3ThreadId?: string; // 归属的 T3 Code 线程脱敏分组键（供同线程多次 fresh_session 运行折叠合并）
   runTitle?: string; // 被 T3 正式标题替换前保留的单次运行原始标题（展开同线程历史运行时展示）
+  orchestrator?: boolean; // 是否为 Orchestrator 编排会话（plan_execute:true 或调用 Orchestrator 模型）
+  swarm?: boolean; // 是否为 Swarm 多 Agent 协同会话（含 swarm 工具调用或 monitor 子代理）
   cacheTtl?: CacheTtlSummary; // 基于会话内相邻间隔实测反推的缓存 TTL 摘要
 }
 
@@ -342,6 +344,7 @@ export interface LivePoolQuotaSnapshot {
 export interface DashboardSummaryPayload {
   health: DataSourceHealth; // 数据源健康状态
   totals: GlobalKpiTotals; // 顶部核心指标
+  lifetimeTotalTokens?: number; // 本机全账号全历史累计总 Token（不受周期/模型池/项目筛选影响，专供全局成就头像解锁）
   quotaWindow?: QuotaCycleInfo; // 当前选中配额池的 5h/7d 周期窗口与预计重置信息
   callTimeline: CallNodePoint[]; // 按时间升序排列的模型调用增量节点序列
   dailyTrend: UsageTimeBucket[]; // 按天趋势桶

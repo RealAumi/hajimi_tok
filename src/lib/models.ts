@@ -17,7 +17,7 @@ export interface ModelShortcutItem {
 }
 
 const CLAUDE_TOKENS = ["claude", "anthropic", "opus", "sonnet", "haiku", "fable"];
-const GEMINI_TOKENS = ["gemini", "argon", "carbon", "neon", "hydrogen", "lithium", "pro", "flash"];
+const GEMINI_TOKENS = ["gemini", "argon", "carbon", "neon", "hydrogen", "lithium", "pro", "flash", "orchestrator"];
 
 /** 剥离模型名称末尾的推理档位括号后缀（如 "(High)"、"(Medium)"） */
 export function stripModelReasoningSuffix(modelName: string): string {

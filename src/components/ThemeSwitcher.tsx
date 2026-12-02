@@ -1,6 +1,6 @@
 /**
- * Input: React 钩子、lucide-react 图标、@/lib/theme 主题预设与控制器类型、@/lib/avatarMilestones 6 档周期用量头像里程碑、@/lib/format Token 格式化、@/components/ui Button 与 Tooltip。
- * Output: 导出 ThemeSwitcher 顶栏主题配色弹窗与一键明暗切换组合控件（实时展示每套主题预览与周期用量头像装扮解锁栏）。
+ * Input: React 钩子、lucide-react 图标、@/lib/theme 主题预设与控制器类型、@/lib/avatarMilestones 12 档全机全局头像里程碑、@/lib/format Token 格式化、@/components/ui Button 与 Tooltip。
+ * Output: 导出 ThemeSwitcher 顶栏主题配色弹窗与一键明暗切换组合控件（实时展示每套主题预览与全机累计 12 档头像装扮解锁栏）。
  * Pos: 全局顶栏外观定制入口组件，供主看板（App.tsx）与重置日历页（ResetCalendarPage.tsx）共同复用（src/components/ThemeSwitcher.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -183,12 +183,12 @@ export function ThemeSwitcher({ theme, avatar }: ThemeSwitcherProps) {
             </div>
           </div>
 
-          {/* 1.2.1. 周期用量头像装扮解锁栏（白天 / 黑夜双套实时预览） */}
+          {/* 1.2.1. 全机全局头像装扮解锁栏（12 档 2×6 网格，白天 / 黑夜双套实时预览） */}
           {avatar && (
             <div className="mb-3.5 space-y-1.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] font-medium text-[var(--theme-text-muted)]">
-                  头像装扮
+                  头像装扮 · 全机累计 {formatTokens(avatar.lifetimeTokens)}
                 </span>
                 <div className="flex items-center gap-1.5">
                   {avatar.preference !== "auto" && (
@@ -201,22 +201,22 @@ export function ThemeSwitcher({ theme, avatar }: ThemeSwitcherProps) {
                     </button>
                   )}
                   <span className="font-mono text-[10px] tabular-nums text-[var(--theme-text-muted)]">
-                    {AVATAR_MILESTONES.filter((m) => isAvatarMilestoneUnlocked(m.id, avatar.cycleTokens)).length}/
+                    {AVATAR_MILESTONES.filter((m) => isAvatarMilestoneUnlocked(m.id, avatar.lifetimeTokens)).length}/
                     {AVATAR_MILESTONES.length}
                   </span>
                 </div>
               </div>
               <div
                 role="radiogroup"
-                aria-label="周期用量头像装扮"
+                aria-label="全机累计头像装扮"
                 className="grid grid-cols-6 gap-1.5"
               >
                 {AVATAR_MILESTONES.map((item) => {
-                  const unlocked = isAvatarMilestoneUnlocked(item.id, avatar.cycleTokens);
+                  const unlocked = isAvatarMilestoneUnlocked(item.id, avatar.lifetimeTokens);
                   const selected = avatar.active.id === item.id;
                   const tip = unlocked
                     ? `${item.name} · ${item.badge}`
-                    : `全账号本周期满 ${item.badge} 解锁（当前 ${formatTokens(avatar.cycleTokens)}）`;
+                    : `全机累计满 ${item.badge} 解锁（当前 ${formatTokens(avatar.lifetimeTokens)}）`;
                   return (
                     <Tooltip key={item.id}>
                       <TooltipTrigger asChild>

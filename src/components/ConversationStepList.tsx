@@ -15,6 +15,7 @@ import {
 } from "@/lib/format";
 import { formatCompactGap, type StepCacheTtlAnnotation } from "@/lib/cacheTtl";
 import { formatCompactModelName, stripModelBrandPrefix } from "@/lib/models";
+import { ensureDistinctColors, resolveModelStyle } from "@/lib/modelStyle";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -116,19 +117,26 @@ export const ConversationStepList = memo(function ConversationStepList({
       .reverse();
   }, [steps, annotations]);
 
-  const { expiredCount, toolStepCount, hasMultipleModels } = useMemo(() => {
+  const { expiredCount, toolStepCount, hasMultipleModels, modelColorByFamily } = useMemo(() => {
     let expired = 0;
     let withTools = 0;
     const models = new Set<string>();
+    const famMap = new Map<string, { familyKey: string; color: string }>();
     for (let i = 0; i < steps.length; i++) {
       if (annotations[i]?.status === "expired") expired += 1;
       if (steps[i].toolNames.length > 0) withTools += 1;
-      if (steps[i].modelName) models.add(steps[i].modelName);
+      if (steps[i].modelName) {
+        models.add(steps[i].modelName);
+        const st = resolveModelStyle(steps[i].modelName, i);
+        if (!famMap.has(st.familyKey)) famMap.set(st.familyKey, { familyKey: st.familyKey, color: st.color });
+      }
     }
+    const distinct = ensureDistinctColors([...famMap.values()]);
     return {
       expiredCount: expired,
       toolStepCount: withTools,
       hasMultipleModels: models.size > 1,
+      modelColorByFamily: new Map(distinct.map((m) => [m.familyKey, m.color])),
     };
   }, [steps, annotations]);
 
@@ -300,8 +308,16 @@ export const ConversationStepList = memo(function ConversationStepList({
                       {hasMultipleModels && step.modelName && (
                         <Badge
                           variant="outline"
-                          className="h-4 rounded px-1 font-mono text-[9.5px] text-[var(--theme-text-secondary)]"
+                          className="h-4 gap-1 rounded px-1 font-mono text-[9.5px] text-[var(--theme-text-secondary)]"
                         >
+                          <span
+                            className="inline-block size-1.5 shrink-0 rounded-full"
+                            style={{
+                              backgroundColor:
+                                modelColorByFamily.get(resolveModelStyle(step.modelName, 0).familyKey) ??
+                                resolveModelStyle(step.modelName, 0).color,
+                            }}
+                          />
                           {formatCompactModelName(step.modelName)}
                         </Badge>
                       )}
@@ -410,9 +426,19 @@ export const ConversationStepList = memo(function ConversationStepList({
                   {hasMultipleModels && (
                     <TableCell
                       title={step.modelName}
-                      className="max-w-28 truncate py-1.5 text-[11px] font-medium text-[var(--theme-text-secondary)]"
+                      className="max-w-32 truncate py-1.5 text-[11px] font-medium text-[var(--theme-text-secondary)]"
                     >
-                      {stripModelBrandPrefix(step.modelName)}
+                      <span className="inline-flex min-w-0 items-center gap-1.5">
+                        <span
+                          className="inline-block size-1.5 shrink-0 rounded-full"
+                          style={{
+                            backgroundColor:
+                              modelColorByFamily.get(resolveModelStyle(step.modelName, 0).familyKey) ??
+                              resolveModelStyle(step.modelName, 0).color,
+                          }}
+                        />
+                        <span className="truncate">{stripModelBrandPrefix(step.modelName)}</span>
+                      </span>
                     </TableCell>
                   )}
                   <TableCell className="py-1.5 text-right font-mono text-indigo-600 tabular-nums dark:text-indigo-400">

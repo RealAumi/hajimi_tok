@@ -252,19 +252,19 @@ function decodePbtxtString(raw: string): string {
     .replace(/\\"/g, '"').replace(/\\\\/g, "\\").replace(/\\n/g, " ").trim();
 }
 
-/** 职责：解析 annotations/<id>.pbtxt 获取备用标题、归档标记与父会话内嵌 /btw 旁路标题表。 */
-export function parsePbtxtAnnotation(pbtxtPath: string): { title: string; archived: boolean; sideQuestionTitles: Record<string, string> } {
+/** 职责：解析 annotations/<id>.pbtxt 获取备用标题、归档/编排标记与父会话内嵌 /btw 旁路标题表。 */
+export function parsePbtxtAnnotation(pbtxtPath: string): { title: string; archived: boolean; planExecute: boolean; sideQuestionTitles: Record<string, string> } {
   const sideQuestionTitles: Record<string, string> = {};
-  if (!fs.existsSync(pbtxtPath)) return { title: "", archived: false, sideQuestionTitles };
+  if (!fs.existsSync(pbtxtPath)) return { title: "", archived: false, planExecute: false, sideQuestionTitles };
   try {
-    const raw = fs.readFileSync(pbtxtPath, "utf8"), archived = /\barchived\s*:\s*true\b/i.test(raw);
+    const raw = fs.readFileSync(pbtxtPath, "utf8"), archived = /\barchived\s*:\s*true\b/i.test(raw), planExecute = /\bplan_execute\s*:\s*true\b/i.test(raw);
     for (const sm of raw.matchAll(/\bside_question_titles\s*:\s*\{\s*key\s*:\s*"([^"]+)"\s+value\s*:\s*"((?:[^"\\]|\\.)*)"\s*\}/g)) {
       const t = decodePbtxtString(sm[2]);
       if (sm[1] && t) sideQuestionTitles[sm[1]] = t;
     }
     const m = raw.match(/\btitle\s*:\s*"((?:[^"\\]|\\.)*)"/);
-    return { title: m ? decodePbtxtString(m[1]) : "", archived, sideQuestionTitles };
-  } catch { return { title: "", archived: false, sideQuestionTitles }; }
+    return { title: m ? decodePbtxtString(m[1]) : "", archived, planExecute, sideQuestionTitles };
+  } catch { return { title: "", archived: false, planExecute: false, sideQuestionTitles }; }
 }
 
 /**
@@ -660,6 +660,8 @@ export function createTelemetryScanner(
             ? rawTitle
             : undefined;
         const firstOwnAt = inheritedMaxStep >= 0 ? (ownJsonlSteps[0]?.timestamp || "") : jsonl.earliestAt;
+        const isOrchestrator = pbtxt.planExecute || steps.some((s) => /orchestrator/i.test(s.modelName) || /orchestrator/i.test(s.modelId));
+        const isSwarm = Boolean(toolUsageCounts.swarm);
         const detail: ConversationDetail = {
           conversationId: id, title: resolvedTitle,
           firstPromptPreview: jsonl.firstPromptPreview, workspaceUri: ws.workspaceUri, workspaceName: ws.workspaceName, workspacePath: ws.workspacePath,
@@ -673,6 +675,8 @@ export function createTelemetryScanner(
           totalLatencyMs, estimatedCostUsd, cacheSavedUsd, subagentCount: 0, steps, toolUsageCounts,
           ...(isRootConv && t3Link?.t3ThreadId ? { t3ThreadId: t3Link.t3ThreadId } : {}),
           ...(runTitle ? { runTitle } : {}),
+          ...(isOrchestrator ? { orchestrator: true } : {}),
+          ...(isSwarm ? { swarm: true } : {}),
         };
         if (hadConvReadError) {
           hadAnyReadError = true;
@@ -709,6 +713,7 @@ export function createTelemetryScanner(
         if (c.parentConversationId) {
           childCounts.set(c.parentConversationId, (childCounts.get(c.parentConversationId) ?? 0) + 1);
           const parent = activeById.get(c.parentConversationId) ?? byId.get(c.parentConversationId);
+          if (parent && c.agentName === "monitor") parent.swarm = true;
           if (c.agentName === "btw") {
             let sqMap = parentSideTitlesCache.get(c.parentConversationId);
             if (!sqMap) {

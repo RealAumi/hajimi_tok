@@ -270,6 +270,7 @@ describe("AntiGravity Token Engine", () => {
       "Claude Opus 5.5 (Medium)",
       "Gemini 4 Argon (High)",
       "Gemini 4 Carbon (Medium)",
+      "Orchestrator (Carbon)",
       "Claude Sonnet 5.5 (High)",
       "GPT-OSS 120B (Medium)",
     ]);
@@ -308,7 +309,8 @@ describe("AntiGravity Token Engine", () => {
 
     const hydrogenRate = matchModelRate("Gemini 4 Hydrogen (High)", "gemini-4-hydrogen");
     expect(hydrogenRate).toMatchObject({ inputPerMillion: 1.5, cacheReadPerMillion: 0.075, outputPerMillion: 7.5 });
-
+    expect(matchModelRate("Gemini 4 Argon (High)", "gemini-4-argon-d")).toMatchObject({ inputPerMillion: 4, cacheReadPerMillion: 0.2, outputPerMillion: 20 });
+    expect(matchModelRate("Gemini 4 Carbon (High)", "gemini-4-carbon")).toMatchObject({ inputPerMillion: 4, cacheReadPerMillion: 0.2, outputPerMillion: 20 });
     const opus5Rate = matchModelRate("Claude Opus 5", "claude-opus-5");
     expect(opus5Rate).toMatchObject({ inputPerMillion: 5, cacheReadPerMillion: 0.5, outputPerMillion: 25 });
   });

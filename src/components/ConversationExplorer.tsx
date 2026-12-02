@@ -1,13 +1,13 @@
 /**
  * Input: React 状态与记忆化钩子、ConversationUsageSummary 类型、@/lib/format 与 @/lib/cacheTtl 工具、@/lib/conversationGroups 分组器、ConversationDesktopTable、ConversationMobileList 与 @/components/ui 基础组件。
- * Output: 导出 ConversationExplorer 响应式主会话聚合列表容器（含极简图标筛选、搜索、移动端排序条与分页展开）及 groupByMainConversation。
+ * Output: 导出 ConversationExplorer 响应式主会话聚合列表容器（含极简图标筛选、Swarm/Orchestrator 模式对比快筛条、搜索、移动端排序条与分页展开）及 groupByMainConversation。
  * Pos: 主会话级 Token 汇总、同线程运行与子代理折叠展开及单步详情钻取核心调度容器（src/components/ConversationExplorer.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { Archive, ArrowDown, ArrowUp, Flame, RotateCcw, Search, X } from "lucide-react";
+import { Archive, ArrowDown, ArrowUp, Flame, Network, RotateCcw, Search, Workflow, X } from "lucide-react";
 import type { ConversationUsageSummary } from "@/types/telemetry";
-import { readStoredJson, writeStoredJson } from "@/lib/format";
+import { formatPercent, formatTokens, formatUsd, readStoredJson, writeStoredJson } from "@/lib/format";
 import { groupByMainConversation, type MainConversationGroup } from "@/lib/conversationGroups";
 import { resolveLiveCacheWarmth } from "@/lib/cacheTtl";
 import { ConversationDesktopTable } from "@/components/ConversationDesktopTable";
@@ -31,6 +31,14 @@ const MOBILE_SORT_OPTIONS: ReadonlyArray<{ key: ConversationSortKey; label: stri
   { key: "cost", label: "成本" },
   { key: "cacheRate", label: "缓存" },
 ];
+
+type ExecutionModeFilter = "all" | "swarm" | "orchestrator" | "normal";
+
+function resolveGroupMode(g: MainConversationGroup): Exclude<ExecutionModeFilter, "all"> {
+  if (g.root.swarm) return "swarm";
+  if (g.root.orchestrator) return "orchestrator";
+  return "normal";
+}
 
 /** ConversationExplorer 组件入参属性 */
 export interface ConversationExplorerProps {
@@ -69,6 +77,7 @@ export const ConversationExplorer = memo(function ConversationExplorer({
     []
   );
   const [searchQuery, setSearchQuery] = useState("");
+  const [modeFilter, setModeFilter] = useState<ExecutionModeFilter>("all");
   const [sortBy, setSortBy] = useState<ConversationSortKey>(initPrefs.sortBy ?? "recent");
   const [sortDir, setSortDir] = useState<"desc" | "asc">(
     initPrefs.sortDir === "asc" ? "asc" : "desc"
@@ -156,9 +165,9 @@ export const ConversationExplorer = memo(function ConversationExplorer({
     return ids;
   }, [allGroups, nowTick]);
 
-  const filteredGroups = useMemo(() => {
+  const baseGroups = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    const list = allGroups.filter((g) => {
+    return allGroups.filter((g) => {
       const c = g.root;
       if (!includeArchived && c.archived) return false;
       if (onlyWarm && !warmGroupIds.has(c.conversationId)) return false;
@@ -168,7 +177,9 @@ export const ConversationExplorer = memo(function ConversationExplorer({
         c.title.toLowerCase().includes(q) ||
         c.firstPromptPreview.toLowerCase().includes(q) ||
         c.conversationId.toLowerCase().includes(q) ||
-        c.workspaceName.toLowerCase().includes(q);
+        c.workspaceName.toLowerCase().includes(q) ||
+        Boolean(c.swarm && "swarm".includes(q)) ||
+        Boolean(c.orchestrator && "orchestrator".includes(q));
       const inChild = g.children.some(
         (ch) =>
           ch.title.toLowerCase().includes(q) ||
@@ -178,6 +189,44 @@ export const ConversationExplorer = memo(function ConversationExplorer({
       );
       return inRoot || inChild;
     });
+  }, [allGroups, includeArchived, onlyWarm, warmGroupIds, selectedWorkspace, searchQuery]);
+
+  // 1.2. 汇总 Swarm / Orchestrator / 普通会话横向对比（基于模式筛选前集合，便于点击对比切换）
+  const modeBreakdown = useMemo(() => {
+    const mk = () => ({ count: 0, cost: 0, tokens: 0, calls: 0, input: 0, cache: 0 });
+    const buckets = { swarm: mk(), orchestrator: mk(), normal: mk() };
+    for (const g of baseGroups) {
+      const b = buckets[resolveGroupMode(g)];
+      b.count += 1;
+      b.cost += g.rolledCostUsd;
+      b.tokens += g.rolledTotalTokens;
+      b.calls += g.rolledCallCount;
+      b.input += g.rolledInputTokens;
+      b.cache += g.rolledCacheReadTokens;
+    }
+    const toRow = (key: Exclude<ExecutionModeFilter, "all">, label: string) => {
+      const b = buckets[key];
+      const pSum = b.input + b.cache;
+      return {
+        key, label, count: b.count, totalCost: b.cost,
+        avgCost: b.count > 0 ? b.cost / b.count : 0,
+        totalTokens: b.tokens,
+        avgTokens: b.count > 0 ? b.tokens / b.count : 0,
+        avgCalls: b.count > 0 ? b.calls / b.count : 0,
+        cacheHitRate: pSum > 0 ? b.cache / pSum : 0,
+      };
+    };
+    return {
+      show: buckets.swarm.count > 0 || buckets.orchestrator.count > 0,
+      rows: [toRow("swarm", "Swarm"), toRow("orchestrator", "Orchestrator"), toRow("normal", "普通会话")],
+    };
+  }, [baseGroups]);
+
+  const filteredGroups = useMemo(() => {
+    const list =
+      modeFilter === "all"
+        ? baseGroups.slice()
+        : baseGroups.filter((g) => resolveGroupMode(g) === modeFilter);
 
     const dir = sortDir === "desc" ? 1 : -1;
     return list.sort((a, b) => {
@@ -190,16 +239,7 @@ export const ConversationExplorer = memo(function ConversationExplorer({
         dir
       );
     });
-  }, [
-    allGroups,
-    includeArchived,
-    onlyWarm,
-    warmGroupIds,
-    selectedWorkspace,
-    searchQuery,
-    sortBy,
-    sortDir,
-  ]);
+  }, [baseGroups, modeFilter, sortBy, sortDir]);
 
   const { maxTokens, maxCostUsd } = useMemo(() => {
     let tokens = 0;
@@ -214,7 +254,7 @@ export const ConversationExplorer = memo(function ConversationExplorer({
   const visibleGroups = showAllRows ? filteredGroups : filteredGroups.slice(0, INITIAL_VISIBLE_ROWS);
   const hiddenRowCount = Math.max(0, filteredGroups.length - visibleGroups.length);
   const hasActiveFilter = Boolean(
-    searchQuery.trim() || selectedWorkspace || selectedModel || !includeArchived || onlyWarm
+    searchQuery.trim() || selectedWorkspace || selectedModel || !includeArchived || onlyWarm || modeFilter !== "all"
   );
 
   const toggleExpand = (rootId: string) => {
@@ -236,6 +276,7 @@ export const ConversationExplorer = memo(function ConversationExplorer({
 
   const resetAllFilters = () => {
     setSearchQuery("");
+    setModeFilter("all");
     onWorkspaceChange("");
     onModelChange("");
     setIncludeArchived(true);
@@ -376,6 +417,89 @@ export const ConversationExplorer = memo(function ConversationExplorer({
               </kbd>
             )}
           </div>
+
+          {/* 执行模式对比与快筛条（单行 3 小块：Swarm / Orchestrator / 普通；仅当存在 Swarm 或 Orchestrator 时渲染） */}
+          {modeBreakdown.show && (
+            <div
+              role="group"
+              aria-label="执行模式消耗对比与筛选"
+              className="grid grid-cols-3 gap-1.5"
+            >
+              {modeBreakdown.rows.map((row) => {
+                const active = modeFilter === row.key;
+                const empty = row.count === 0;
+                const activeCls =
+                  row.key === "swarm"
+                    ? "border-teal-500/45 bg-teal-500/10"
+                    : row.key === "orchestrator"
+                      ? "border-indigo-500/45 bg-indigo-500/10"
+                      : "border-[var(--theme-accent-border)] bg-[var(--theme-accent-soft)]";
+                const iconCls =
+                  row.key === "swarm"
+                    ? "text-teal-600 dark:text-teal-400"
+                    : row.key === "orchestrator"
+                      ? "text-indigo-600 dark:text-indigo-400"
+                      : "text-[var(--theme-text-muted)]";
+                const shortLabel = row.key === "orchestrator" ? "Orch" : row.key === "normal" ? "普通" : "Swarm";
+                return (
+                  <Tooltip key={row.key}>
+                    <TooltipTrigger asChild>
+                      <button
+                        type="button"
+                        disabled={empty && !active}
+                        onClick={() => setModeFilter((prev) => (prev === row.key ? "all" : row.key))}
+                        aria-pressed={active}
+                        className={`flex min-w-0 flex-col gap-0.5 rounded-lg border px-2 py-1 text-left transition-colors tabular-nums ${
+                          active
+                            ? activeCls
+                            : empty
+                              ? "cursor-not-allowed border-[var(--theme-border)]/60 bg-[var(--theme-surface-muted)]/35 opacity-55"
+                              : "cursor-pointer border-[var(--theme-border)] bg-[var(--theme-surface-solid)] hover:border-[var(--theme-border-strong)] hover:bg-[var(--theme-row-hover)]"
+                        }`}
+                      >
+                        <div className="flex min-w-0 items-center justify-between gap-1 text-[10.5px]">
+                          <span className="inline-flex min-w-0 items-center gap-1 font-medium text-[var(--theme-text)]">
+                            {row.key === "swarm" ? (
+                              <Network className={`size-2.5 shrink-0 ${iconCls}`} />
+                            ) : row.key === "orchestrator" ? (
+                              <Workflow className={`size-2.5 shrink-0 ${iconCls}`} />
+                            ) : (
+                              <span className="inline-block size-1.5 shrink-0 rounded-full bg-[var(--theme-border-strong)]" />
+                            )}
+                            <span className="truncate sm:hidden">{shortLabel}</span>
+                            <span className="hidden truncate sm:inline">{row.label}</span>
+                          </span>
+                          <span className="shrink-0 font-mono text-[10px] text-[var(--theme-text-muted)]">
+                            {row.count}
+                          </span>
+                        </div>
+                        <div className="flex min-w-0 items-baseline justify-between gap-1 font-mono text-[10px]">
+                          <span className="truncate font-semibold text-[var(--theme-text)]">
+                            {empty ? "—" : formatUsd(row.totalCost)}
+                          </span>
+                          {!empty && (
+                            <span className="hidden truncate text-[var(--theme-text-muted)] sm:inline">
+                              均{formatUsd(row.avgCost)} · {formatTokens(row.avgTokens)}
+                            </span>
+                          )}
+                          {!empty && (
+                            <span className="shrink-0 text-[9.5px] text-[var(--theme-text-muted)] sm:hidden">
+                              均{formatUsd(row.avgCost)}
+                            </span>
+                          )}
+                        </div>
+                      </button>
+                    </TooltipTrigger>
+                    <TooltipContent className="font-mono text-[11px]">
+                      {empty
+                        ? `${row.label}：当前范围暂无会话`
+                        : `${row.label}（${row.count} 个）· 总 ${formatUsd(row.totalCost)} · 均 ${formatUsd(row.avgCost)}/次 · 均 ${formatTokens(row.avgTokens)} · 均 ${Math.round(row.avgCalls)}轮 · 缓存 ${formatPercent(row.cacheHitRate)}`}
+                    </TooltipContent>
+                  </Tooltip>
+                );
+              })}
+            </div>
+          )}
 
           <div
             role="group"

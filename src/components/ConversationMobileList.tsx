@@ -1,11 +1,11 @@
 /**
  * Input: MainConversationGroup 分组数据、ConversationUsageSummary 类型、@/lib/format 与 @/lib/cacheTtl 格式化工具、@/lib/modelStyle 配色解析器与 @/components/ui/tooltip。
- * Output: 导出 ConversationMobileList 移动端零横滑双行主会话列表组件，以及桌面/移动端复用的 GroupExpandChip、UsageShareBar、cacheRateTone、computeSharePercent、resolveChildLabel 与常量。
+ * Output: 导出 ConversationMobileList 移动端零横滑双行主会话列表组件，以及桌面/移动端复用的 OrchestratorBadge、SwarmBadge、GroupExpandChip、UsageShareBar、cacheRateTone、computeSharePercent、resolveChildLabel 与常量。
  * Pos: 主会话列表的移动端（<768px）响应式视图与共享视觉原语模块，配合 ConversationExplorer.tsx 保持单文件简洁（src/components/ConversationMobileList.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { memo } from "react";
-import { Archive, Bot, ChevronDown, ChevronRight, History } from "lucide-react";
+import { Archive, Bot, ChevronDown, ChevronRight, History, Network, Workflow } from "lucide-react";
 import type { ConversationUsageSummary } from "@/types/telemetry";
 import type { MainConversationGroup } from "@/lib/conversationGroups";
 import {
@@ -18,7 +18,7 @@ import {
   resolveContextHealth,
 } from "@/lib/format";
 import { resolveLiveCacheWarmth } from "@/lib/cacheTtl";
-import { formatCompactModelName } from "@/lib/models";
+import { formatCompactModelName, stripModelBrandPrefix } from "@/lib/models";
 import { resolveModelStyle } from "@/lib/modelStyle";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
@@ -50,6 +50,51 @@ export function resolveChildLabel(
     ? sub.agentName || "子代理"
     : sub.runTitle || `历史运行 ${formatDateTime(sub.lastModifiedAt).slice(5, 16)}`;
   return { isSubagent, label };
+}
+
+/** Orchestrator 编排模式统一紧凑徽章（主会话列表与详情弹窗共享） */
+export function OrchestratorBadge({ models = [] }: { models?: string[] }) {
+  const uniqueModels = [...new Set(models.filter(Boolean).map(stripModelBrandPrefix))];
+  const tip =
+    uniqueModels.length > 0
+      ? `Orchestrator 编排模式（${uniqueModels.join(" + ")}）`
+      : "Orchestrator 编排模式";
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <span
+          onClick={(e) => e.stopPropagation()}
+          className="inline-flex h-4.5 shrink-0 cursor-default items-center gap-1 rounded border border-indigo-500/35 bg-indigo-500/10 px-1.5 font-mono text-[10px] font-medium text-indigo-700 dark:border-indigo-400/35 dark:bg-indigo-400/15 dark:text-indigo-300"
+        >
+          <Workflow className="size-2.5 shrink-0" strokeWidth={2.2} />
+          <span>Orchestrator</span>
+        </span>
+      </TooltipTrigger>
+      <TooltipContent className="max-w-xs">{tip}</TooltipContent>
+    </Tooltip>
+  );
+}
+
+/** Swarm 多 Agent 协同模式统一紧凑徽章（主会话列表与详情弹窗共享） */
+export function SwarmBadge({ memberCount = 0 }: { memberCount?: number }) {
+  const tip =
+    memberCount > 0
+      ? `Swarm 多 Agent 协同模式（含 ${memberCount} 个成员会话）`
+      : "Swarm 多 Agent 协同模式";
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <span
+          onClick={(e) => e.stopPropagation()}
+          className="inline-flex h-4.5 shrink-0 cursor-default items-center gap-1 rounded border border-teal-500/35 bg-teal-500/10 px-1.5 font-mono text-[10px] font-medium text-teal-700 dark:border-teal-400/35 dark:bg-teal-400/15 dark:text-teal-300"
+        >
+          <Network className="size-2.5 shrink-0" strokeWidth={2.2} />
+          <span>Swarm</span>
+        </span>
+      </TooltipTrigger>
+      <TooltipContent className="max-w-xs">{tip}</TooltipContent>
+    </Tooltip>
+  );
 }
 
 /** 紧凑图标化展开徽章（以 History / Bot 图标加计数替代冗长中文说明） */
@@ -271,9 +316,11 @@ export const ConversationMobileList = memo(function ConversationMobileList({
                 </span>
               </div>
 
-              {/* 仅在含子项、高上下文告警或归档时渲染紧凑状态与展开条，避免 390px 横向挤压 */}
-              {(hasSub || (ctxHealth && ctxHealth.level !== "ok") || root.archived) && (
+              {/* 仅在 Swarm、Orchestrator、含子项、高上下文告警或归档时渲染紧凑状态与展开条，避免 390px 横向挤压 */}
+              {(root.swarm || root.orchestrator || hasSub || (ctxHealth && ctxHealth.level !== "ok") || root.archived) && (
                 <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                  {root.swarm && <SwarmBadge memberCount={group.subagentChildCount} />}
+                  {root.orchestrator && <OrchestratorBadge models={group.allModels} />}
                   {hasSub && (
                     <GroupExpandChip
                       group={group}

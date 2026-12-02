@@ -4,6 +4,9 @@
  * Pos: 图表容器宽度监听与防 SVG 右侧溢出回归测试套件（tests/chartWidth.test.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -12,10 +15,19 @@ import { ModelCallChart } from "../src/components/ModelCallChart";
 import { DailyUsageCard } from "../src/components/DailyUsageCard";
 import { CacheHitRateCard } from "../src/components/CacheHitRateCard";
 import { CacheTtlPanel } from "../src/components/CacheTtlPanel";
+import { ConversationCacheRateChart } from "../src/components/ConversationDetailDialog";
+import { ConversationDesktopTable } from "../src/components/ConversationDesktopTable";
+import { ConversationExplorer } from "../src/components/ConversationExplorer";
+import { ConversationMobileList } from "../src/components/ConversationMobileList";
+import { TooltipProvider } from "../src/components/ui/tooltip";
+import { analyzeStepCacheTtl } from "../src/lib/cacheTtl";
+import { parsePbtxtAnnotation } from "../server/scanner";
 import type {
   CacheTtlSummary,
   CallNodePoint,
+  ConversationUsageSummary,
   ModelUsageBreakdown,
+  StepUsageRecord,
   UsageTimeBucket,
 } from "../src/types/telemetry";
 
@@ -485,5 +497,205 @@ describe("SVG chart overflow safeguards", () => {
     );
     expect(cacheKeepTtlHtml).not.toContain("今日缓存率");
     expect(cacheKeepTtlHtml).toContain('viewBox="0 0 560 152"');
+  });
+
+  it("detects plan_execute:true as orchestrator, shows Orchestrator badge in lists, and highlights multi-model phases in detail chart", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mitok-pbtxt-"));
+    try {
+      const orchPbtxt = path.join(tmpDir, "orch.pbtxt");
+      fs.writeFileSync(orchPbtxt, 'title:"Orchestrator Demo" plan_execute:true\n', "utf8");
+      expect(parsePbtxtAnnotation(orchPbtxt).planExecute).toBe(true);
+      const normalPbtxt = path.join(tmpDir, "normal.pbtxt");
+      fs.writeFileSync(normalPbtxt, 'title:"普通会话"\n', "utf8");
+      expect(parsePbtxtAnnotation(normalPbtxt).planExecute).toBe(false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    const baseConv: ConversationUsageSummary = {
+      conversationId: "orch-demo-0001",
+      title: "Orchestrator Plan & Execute Demo",
+      firstPromptPreview: "Plan and execute demo",
+      workspaceUri: "file:///repo",
+      workspaceName: "demo-workspace",
+      workspacePath: "/repo",
+      parentConversationId: "",
+      nestingDepth: 0,
+      agentName: "",
+      archived: false,
+      status: "IDLE",
+      createdAt: "2026-12-02T01:36:00.000Z",
+      lastModifiedAt: "2026-12-02T02:20:00.000Z",
+      models: ["Gemini 4 Neon (XHigh)", "Gemini 4 Hydrogen (High)"],
+      primaryModel: "Gemini 4 Neon (XHigh)",
+      callCount: 4,
+      stepCount: 10,
+      inputTokens: 10_000,
+      cacheReadTokens: 90_000,
+      outputTokens: 2_000,
+      thinkingTokens: 800,
+      responseTokens: 1_200,
+      totalTokens: 102_000,
+      cacheHitRate: 0.9,
+      peakContextUsed: 100_000,
+      contextLimit: 512_000,
+      totalLatencyMs: 8_000,
+      estimatedCostUsd: 1.2,
+      cacheSavedUsd: 4.5,
+      subagentCount: 0,
+      orchestrator: true,
+    };
+    const mkGroup = (root: ConversationUsageSummary) => ({
+      root,
+      children: [],
+      siblingRunCount: 1,
+      subagentChildCount: 0,
+      rolledCallCount: root.callCount,
+      rolledInputTokens: root.inputTokens,
+      rolledCacheReadTokens: root.cacheReadTokens,
+      rolledOutputTokens: root.outputTokens,
+      rolledTotalTokens: root.totalTokens,
+      rolledCacheHitRate: root.cacheHitRate,
+      rolledCostUsd: root.estimatedCostUsd,
+      rolledLastModifiedAt: root.lastModifiedAt,
+      allModels: root.models,
+    });
+    const tableHtml = renderToStaticMarkup(
+      createElement(
+        TooltipProvider,
+        null,
+        createElement(ConversationDesktopTable, {
+          groups: [mkGroup(baseConv)],
+          sortBy: "recent",
+          sortDir: "desc",
+          maxTokens: 102_000,
+          maxCostUsd: 1.2,
+          selectedWorkspace: "",
+          expandedRootIds: new Set<string>(),
+          expandedAllChildrenIds: new Set<string>(),
+          onToggleSort: () => {},
+          onWorkspaceChange: () => {},
+          onToggleExpand: () => {},
+          onExpandAllChildren: () => {},
+          onInspectConversation: () => {},
+        })
+      )
+    );
+    expect(tableHtml).toContain("Orchestrator");
+
+    const mobileHtml = renderToStaticMarkup(
+      createElement(
+        TooltipProvider,
+        null,
+        createElement(ConversationMobileList, {
+          groups: [mkGroup(baseConv)],
+          sortBy: "recent",
+          maxTokens: 102_000,
+          maxCostUsd: 1.2,
+          selectedWorkspace: "",
+          expandedRootIds: new Set<string>(),
+          expandedAllChildrenIds: new Set<string>(),
+          onWorkspaceChange: () => {},
+          onToggleExpand: () => {},
+          onExpandAllChildren: () => {},
+          onInspectConversation: () => {},
+        })
+      )
+    );
+    expect(mobileHtml).toContain("Orchestrator");
+
+    const orchSteps: StepUsageRecord[] = [
+      { callIndex: 0, stepIndex: 2, timestamp: "2026-12-02T01:36:00.000Z", modelName: "Gemini 4 Neon (XHigh)", modelId: "gemini-4-neon", inputTokens: 30_000, cacheReadTokens: 0, outputTokens: 500, thinkingTokens: 200, responseTokens: 300, totalTokens: 30_500, contextUsed: 30_000, contextLimit: 512_000, latencyMs: 2_000, ttftMs: 400, estimatedCostUsd: 0.1, cacheSavedUsd: 0, toolNames: [], dataSource: "db" },
+      { callIndex: 1, stepIndex: 6, timestamp: "2026-12-02T01:37:00.000Z", modelName: "Gemini 4 Neon (XHigh)", modelId: "gemini-4-neon", inputTokens: 3_000, cacheReadTokens: 30_000, outputTokens: 400, thinkingTokens: 100, responseTokens: 300, totalTokens: 33_400, contextUsed: 33_000, contextLimit: 512_000, latencyMs: 1_500, ttftMs: 300, estimatedCostUsd: 0.03, cacheSavedUsd: 0.1, toolNames: ["exit_plan_mode"], dataSource: "db" },
+      { callIndex: 2, stepIndex: 10, timestamp: "2026-12-02T01:38:00.000Z", modelName: "Gemini 4 Hydrogen (High)", modelId: "gemini-4-hydrogen", inputTokens: 35_000, cacheReadTokens: 0, outputTokens: 500, thinkingTokens: 150, responseTokens: 350, totalTokens: 35_500, contextUsed: 35_000, contextLimit: 512_000, latencyMs: 1_800, ttftMs: 320, estimatedCostUsd: 0.06, cacheSavedUsd: 0, toolNames: ["write_file"], dataSource: "db" },
+      { callIndex: 3, stepIndex: 14, timestamp: "2026-12-02T01:39:00.000Z", modelName: "Gemini 4 Neon (XHigh)", modelId: "gemini-4-neon", inputTokens: 5_000, cacheReadTokens: 33_000, outputTokens: 400, thinkingTokens: 100, responseTokens: 300, totalTokens: 38_400, contextUsed: 38_000, contextLimit: 512_000, latencyMs: 1_400, ttftMs: 280, estimatedCostUsd: 0.04, cacheSavedUsd: 0.1, toolNames: [], dataSource: "db" },
+    ];
+    const ttl = analyzeStepCacheTtl(orchSteps, false);
+    const chartHtml = renderToStaticMarkup(
+      createElement(ConversationCacheRateChart, {
+        steps: orchSteps,
+        annotations: ttl.annotations,
+        ttlSummary: ttl.summary,
+        overallCacheHitRate: 0.72,
+        onSelectCallIndex: () => {},
+      })
+    );
+    expect(chartHtml).toContain("Neon");
+    expect(chartHtml).toContain("Hydrogen");
+    expect(chartHtml).toContain("切模 2 次");
+    expect(chartHtml).toContain('fill-opacity="0.09"');
+    expect(chartHtml).not.toContain('type="range"');
+
+    // <=150 轮会话不显示滑块；>150 轮超长会话仅显示精简区间滑块（无近60/近150按钮）
+    const midSteps: StepUsageRecord[] = Array.from({ length: 120 }, (_, idx) => ({
+      ...orchSteps[0],
+      callIndex: idx,
+      stepIndex: idx * 2 + 1,
+      timestamp: new Date(Date.parse("2026-12-02T01:00:00.000Z") + idx * 30_000).toISOString(),
+      inputTokens: 2_000,
+      cacheReadTokens: 48_000,
+    }));
+    const midTtl = analyzeStepCacheTtl(midSteps, false);
+    const midChartHtml = renderToStaticMarkup(
+      createElement(ConversationCacheRateChart, {
+        steps: midSteps,
+        annotations: midTtl.annotations,
+        ttlSummary: midTtl.summary,
+        overallCacheHitRate: 0.96,
+        onSelectCallIndex: () => {},
+      })
+    );
+    expect(midChartHtml).not.toContain('type="range"');
+
+    const longSteps: StepUsageRecord[] = Array.from({ length: 180 }, (_, idx) => ({
+      ...orchSteps[0],
+      callIndex: idx,
+      stepIndex: idx * 2 + 1,
+      timestamp: new Date(Date.parse("2026-12-02T01:00:00.000Z") + idx * 30_000).toISOString(),
+      inputTokens: 2_000,
+      cacheReadTokens: 48_000,
+    }));
+    const longTtl = analyzeStepCacheTtl(longSteps, false);
+    const longChartHtml = renderToStaticMarkup(
+      createElement(ConversationCacheRateChart, {
+        steps: longSteps,
+        annotations: longTtl.annotations,
+        ttlSummary: longTtl.summary,
+        overallCacheHitRate: 0.96,
+        onSelectCallIndex: () => {},
+      })
+    );
+    expect(longChartHtml).toContain('type="range"');
+    expect(longChartHtml).not.toContain("近60");
+    expect(longChartHtml).toContain("#1–#180 (180轮)");
+
+    // 主会话列表渲染 Swarm vs Orchestrator vs 普通会话模式对比快筛条与 Swarm 徽章
+    const swarmConv: ConversationUsageSummary = {
+      ...baseConv,
+      conversationId: "swarm-demo-0001",
+      title: "Swarm Demo",
+      orchestrator: false,
+      swarm: true,
+      estimatedCostUsd: 12.5,
+      totalTokens: 5_000_000,
+    };
+    const explorerHtml = renderToStaticMarkup(
+      createElement(
+        TooltipProvider,
+        null,
+        createElement(ConversationExplorer, {
+          conversations: [baseConv, swarmConv],
+          selectedWorkspace: "",
+          onWorkspaceChange: () => {},
+          selectedModel: "",
+          onModelChange: () => {},
+          onInspectConversation: () => {},
+        })
+      )
+    );
+    expect(explorerHtml).toContain("执行模式消耗对比与筛选");
+    expect(explorerHtml).toContain("Swarm");
+    expect(explorerHtml).toContain("Orchestrator");
+    expect(explorerHtml).toContain("$12.50");
   });
 });

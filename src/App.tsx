@@ -126,8 +126,9 @@ export function App() {
   const [cycle, setCycle] = useState<QuotaCycleMode>(resolveInitialCycle);
   const [selectedWorkspace, setSelectedWorkspace] = useState<string>(initViewPrefs.selectedWorkspace ?? "");
   const [appliedWorkspace, setAppliedWorkspace] = useState<string>(initViewPrefs.selectedWorkspace ?? "");
-  const [selectedModel, setSelectedModel] = useState<string>(initViewPrefs.selectedModel ?? "");
-  const [appliedModel, setAppliedModel] = useState<string>(initViewPrefs.selectedModel ?? "");
+  const initSelectedModel = initViewPrefs.selectedModel === "orchestrator" ? "" : (initViewPrefs.selectedModel ?? "");
+  const [selectedModel, setSelectedModel] = useState<string>(initSelectedModel);
+  const [appliedModel, setAppliedModel] = useState<string>(initSelectedModel);
   const theme = useThemeState();
   // 首屏秒开快照（SWR）：先瞬显本地缓存的上次视图，再在后台无感拉取最新数据覆盖
   const bootSnapshot = useMemo(() => {
@@ -150,7 +151,7 @@ export function App() {
       : "60"
   );
   const [hoveredNodeSeq, setHoveredNodeSeq] = useState<number | null>(null);
-  const avatar = useDashboardAvatarMilestone(summary, cycle, Boolean(appliedModel || appliedWorkspace), theme.resolvedMode);
+  const avatar = useDashboardAvatarMilestone(summary, theme.resolvedMode);
   const summaryCacheRef = useRef<Map<string, DashboardSummaryPayload>>(new Map()); // 前端切池瞬显缓存（SWR）
   const etagCacheRef = useRef<Map<string, string>>(new Map()); // 前端 ETag 缓存，数据未变时 304 零重绘
   const abortRef = useRef<AbortController | null>(null); // 取消过期在途请求，防止慢响应反覆盖新切池
@@ -326,7 +327,6 @@ export function App() {
           if (cancelled) return;
           if (etag) etagCacheRef.current.set(key, etag);
           summaryCacheRef.current.set(key, data);
-          if (m === "" && !selectedWorkspace) avatar.ingestAllPoolsSummary(cycle, data);
         } catch {
           /* 预热失败静默忽略 */
         }
