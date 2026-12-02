@@ -1,6 +1,6 @@
 /**
  * Input: radix-ui Dialog 原语、lucide-react 图标与 @/lib/utils。
- * Output: 导出 Dialog、DialogContent、DialogHeader、DialogTitle、DialogDescription 组件。
+ * Output: 导出 Dialog、DialogContent（移动端底部安全抽屉 + 桌面端居中弹窗 + 圆形线性关闭按钮）、DialogHeader、DialogTitle、DialogDescription 组件。
  * Pos: src/components/ui/dialog.tsx，会话单步推理详情模态弹窗基础 UI 组件。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -28,7 +28,7 @@ function DialogContent({
       <DialogPrimitive.Content
         data-slot="dialog-content"
         className={cn(
-          "fixed top-[50%] left-[50%] z-50 grid w-full max-w-[calc(100%-2rem)] translate-x-[-50%] translate-y-[-50%] gap-4 rounded-[var(--theme-radius-card)] border border-[var(--theme-border)] bg-[var(--theme-surface-solid)] p-6 text-[var(--theme-text)] shadow-2xl duration-200 outline-none data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=closed]:zoom-out-95 data-[state=open]:animate-in data-[state=open]:fade-in-0 data-[state=open]:zoom-in-95 sm:max-w-lg",
+          "fixed right-0 bottom-0 left-0 z-50 grid max-h-[80svh] w-full gap-4 rounded-t-2xl rounded-b-none border-t border-[var(--theme-border)] bg-[var(--theme-surface-solid)] p-4 pb-[calc(env(safe-area-inset-bottom)+1rem)] text-[var(--theme-text)] shadow-2xl duration-200 outline-none data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:animate-in data-[state=open]:fade-in-0 sm:top-[50%] sm:right-auto sm:bottom-auto sm:left-[50%] sm:max-h-[88dvh] sm:w-full sm:max-w-lg sm:translate-x-[-50%] sm:translate-y-[-50%] sm:rounded-[var(--theme-radius-card)] sm:border sm:p-6 sm:pb-6 sm:data-[state=closed]:zoom-out-95 sm:data-[state=open]:zoom-in-95",
           className
         )}
         {...props}
@@ -37,10 +37,11 @@ function DialogContent({
         {showCloseButton && (
           <DialogPrimitive.Close
             data-slot="dialog-close"
-            className="absolute top-4 right-4 rounded-xs text-[var(--theme-text-muted)] opacity-75 transition-opacity hover:text-[var(--theme-text)] hover:opacity-100 focus:outline-hidden disabled:pointer-events-none [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4"
+            aria-label="关闭"
+            className="absolute top-3 right-3 z-10 inline-flex size-8 cursor-pointer items-center justify-center rounded-full border border-[var(--theme-border)] bg-[var(--theme-surface-elevated)] text-[var(--theme-text-secondary)] transition-colors hover:border-[var(--theme-border-strong)] hover:text-[var(--theme-text)] active:scale-95 focus:outline-hidden disabled:pointer-events-none sm:top-3.5 sm:right-3.5 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4"
           >
-            <XIcon />
-            <span className="sr-only">Close</span>
+            <XIcon strokeWidth={2} />
+            <span className="sr-only">关闭</span>
           </DialogPrimitive.Close>
         )}
       </DialogPrimitive.Content>

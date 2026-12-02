@@ -1,6 +1,6 @@
 /**
  * Input: React 钩子、ConversationDetail/StepUsageRecord 类型、@/lib/format 与 @/lib/cacheTtl 工具、SvgChartPrimitives 共享绘图原语、ConversationMobileList 编排徽章、ConversationStepList 与 @/components/ui 组件。
- * Output: 导出 ConversationDetailDialog 单会话逐轮 LLM 推理时间线模态框与 ConversationCacheRateChart 触摸友好单步缓存率折线图组件（支持多模型分相带/切模标记与长会话滑块缩放）。
+ * Output: 导出 ConversationDetailDialog 单会话逐轮 LLM 推理时间线弹窗（移动端 76svh 底部安全抽屉 + 固定顶栏关闭、桌面端居中弹窗）与 ConversationCacheRateChart 触摸友好单步缓存率折线图组件（支持多模型分相带/切模标记与长会话滑块缩放）。
  * Pos: 会话级单步 Token、缓存命中率变化曲线、上下文窗口、耗时与数据源溯源详情弹窗（src/components/ConversationDetailDialog.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -569,8 +569,8 @@ export function ConversationDetailDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="flex max-h-[92vh] w-[calc(100vw-1rem)] max-w-[calc(100vw-1rem)] flex-col gap-2 overflow-hidden p-3 sm:w-[calc(100vw-2rem)] sm:max-w-6xl sm:p-4">
-        <DialogHeader className="min-w-0 shrink-0 space-y-0.5 pr-6 text-left">
+      <DialogContent className="flex max-h-[76svh] flex-col gap-2 overflow-hidden p-3 pb-[calc(env(safe-area-inset-bottom)+0.75rem)] sm:max-h-[88dvh] sm:w-[calc(100vw-2rem)] sm:max-w-6xl sm:p-4 sm:pb-4">
+        <DialogHeader className="min-w-0 shrink-0 space-y-0.5 border-b border-[var(--theme-border)]/70 pr-10 pb-2 text-left">
           <div className="flex flex-wrap items-center gap-1.5">
             <DialogTitle className="truncate text-sm font-semibold sm:text-base">
               {detail?.title || "会话明细"}
@@ -628,7 +628,7 @@ export function ConversationDetailDialog({
             </Button>
           </div>
         ) : detail && ttlAnalysis ? (
-          <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-2 overflow-y-auto md:overflow-hidden">
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-2 overflow-y-auto overscroll-contain pb-12 md:overflow-hidden md:pb-0">
             {/* 响应式汇总格（移动端 2x2 对齐，桌面端单行平铺；金额深色加粗为主） */}
             {(() => {
               const ctx = resolveContextHealth(

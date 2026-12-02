@@ -1,6 +1,6 @@
 /**
  * Input: StepUsageRecord 列表、StepCacheTtlAnnotation 标注数组、@/lib/format 与 @/lib/cacheTtl 格式化工具、@/lib/models 模型精简函数及 @/components/ui 基础组件。
- * Output: 导出 ConversationStepList 响应式单步明细列表组件（移动端零横滑紧凑卡片流、桌面端零横滑精简表格、支持全部/TTL失效/含工具快筛与分页加载）及 formatShortToolName 工具短名函数。
+ * Output: 导出 ConversationStepList 响应式单步明细列表组件（移动端单层滚动 15 轮首屏卡片流、桌面端零横滑精简表格、支持全部/TTL失效/含工具快筛与分页加载）及 formatShortToolName 工具短名函数。
  * Pos: 会话单步明细弹窗的核心步骤清单视图，解决长会话 600+ 轮全量渲染卡顿与 390px 11 列横向溢出问题（src/components/ConversationStepList.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -27,7 +27,14 @@ import {
   TableRow,
 } from "@/components/ui/table";
 
-const STEP_PAGE_SIZE = 50; // 默认首屏仅渲染最新 50 轮，避免 600+ 轮长会话阻塞渲染
+const DESKTOP_STEP_PAGE_SIZE = 50; // 桌面端首屏默认渲染最新 50 轮，避免 600+ 轮长会话阻塞渲染
+const MOBILE_STEP_PAGE_SIZE = 15; // 移动端首屏精简渲染最新 15 轮，避免详情抽屉单次展开过长
+
+function resolveStepPageSize(): number {
+  return typeof window !== "undefined" && window.matchMedia?.("(max-width: 767px)").matches
+    ? MOBILE_STEP_PAGE_SIZE
+    : DESKTOP_STEP_PAGE_SIZE;
+}
 
 type StepFilterMode = "all" | "expired" | "tools";
 
@@ -108,7 +115,8 @@ export const ConversationStepList = memo(function ConversationStepList({
   onClearFocus,
 }: ConversationStepListProps) {
   const [filter, setFilter] = useState<StepFilterMode>("all");
-  const [visibleLimit, setVisibleLimit] = useState(STEP_PAGE_SIZE);
+  const [pageSize] = useState(resolveStepPageSize);
+  const [visibleLimit, setVisibleLimit] = useState(pageSize);
 
   // 0. 切换会话或聚焦指定轮次时重置筛选并确保目标轮次在可见范围内
   const reversedItems = useMemo(() => {
@@ -170,7 +178,7 @@ export const ConversationStepList = memo(function ConversationStepList({
   const remainingCount = Math.max(0, filteredItems.length - visibleItems.length);
 
   return (
-    <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-1.5">
+    <div className="flex min-w-0 flex-col gap-1.5 md:min-h-0 md:flex-1">
       {/* 极简快筛条（全部 / TTL 失效 / 含工具） */}
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 text-[11px]">
         <div className="flex flex-wrap items-center gap-1">
@@ -190,7 +198,7 @@ export const ConversationStepList = memo(function ConversationStepList({
                   type="button"
                   onClick={() => {
                     setFilter(item.key);
-                    setVisibleLimit(STEP_PAGE_SIZE);
+                    setVisibleLimit(pageSize);
                     onClearFocus?.();
                   }}
                   aria-pressed={active}
@@ -213,8 +221,8 @@ export const ConversationStepList = memo(function ConversationStepList({
         </span>
       </div>
 
-      {/* 移动端（<768px）：零横滑单步卡片流 */}
-      <div className="min-h-[260px] flex-1 overflow-y-auto rounded-lg border border-[var(--theme-border)] bg-[var(--theme-surface-solid)] md:hidden">
+      {/* 移动端（<768px）：零横滑单步卡片流（由外层抽屉统一滚动，避免双层嵌套滚动锁死） */}
+      <div className="rounded-lg border border-[var(--theme-border)] bg-[var(--theme-surface-solid)] md:hidden">
         {visibleItems.length === 0 ? (
           <div className="py-10 text-center text-xs text-[var(--theme-text-muted)]">
             暂无匹配步骤
@@ -351,12 +359,12 @@ export const ConversationStepList = memo(function ConversationStepList({
               type="button"
               size="xs"
               variant="outline"
-              onClick={() => setVisibleLimit((n) => n + STEP_PAGE_SIZE)}
+              onClick={() => setVisibleLimit((n) => n + pageSize)}
               className="h-7 rounded-md px-2.5 text-[11px]"
             >
               加载更多（剩 {remainingCount} 轮）
             </Button>
-            {remainingCount > STEP_PAGE_SIZE && (
+            {remainingCount > pageSize && (
               <Button
                 type="button"
                 size="xs"
@@ -517,12 +525,12 @@ export const ConversationStepList = memo(function ConversationStepList({
               type="button"
               size="xs"
               variant="outline"
-              onClick={() => setVisibleLimit((n) => n + STEP_PAGE_SIZE)}
+              onClick={() => setVisibleLimit((n) => n + pageSize)}
               className="h-7 rounded-md px-3 text-xs"
             >
               加载更多（剩 {remainingCount} 轮）
             </Button>
-            {remainingCount > STEP_PAGE_SIZE && (
+            {remainingCount > pageSize && (
               <Button
                 type="button"
                 size="xs"
