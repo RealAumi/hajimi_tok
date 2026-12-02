@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Input: Antigravity PreInvocation / Stop Hook stdin JSON（含 hookEventName、transcriptPath、modelName 等），或命令行参数 --install / --auto-install / --uninstall / --status。
- * Output: 上下文 Prompt（input_tokens + cache_read_tokens）在当前压缩周期首次达到 400K 时，通过 PreInvocation 注入纯 systemMessage 引导模型在回复末尾渲染醒目压缩卡片与 `/compact` 指令（省略 metadata 规避宿主 scrubMessage panic），并由 Stop Hook 兜底确保长轮次遗漏时补发一次可见卡片（绝不死循环、绝不熔断）；提供安全无侵入安装/卸载、遗留旧脚本自迁移与配置/日志健康体检（供看板状态灯与一键自修复用）。
+ * Output: 上下文 Prompt（input_tokens + cache_read_tokens）在当前压缩周期首次达到 400K 时，通过 PreInvocation 注入纯 systemMessage 引导模型在回复末尾原样渲染醒目压缩卡片与纯裸 `/compact` 代码块（确保桌面端粘贴即可呼出斜杠菜单；省略 metadata 规避宿主 scrubMessage panic），并由 Stop Hook 兜底确保长轮次遗漏时补发一次可见卡片（绝不死循环、绝不熔断）；提供安全无侵入安装/卸载、遗留旧脚本自迁移与配置/日志健康体检（供看板状态灯与一键自修复用）。
  * Pos: Antigravity 全局 400K 上下文压缩软提醒 Hook 脚本（service:install 自动无侵入注册，支持随时卸载）（scripts/compact-reminder-hook.mjs）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -165,17 +165,18 @@ function isOwnedHookConfig(existing, expectedCmd, hooksDir, allowLegacy = true) 
   return true;
 }
 
-/** 构造统一可见 Markdown 压缩提醒卡片模板（桌面端、T3 Code 桌面/移动端与 CLI 均直接可见） */
+/** 构造统一可见 Markdown 压缩提醒卡片模板（仅保留裸 `/compact` 以确保桌面端粘贴后自动呼出斜杠菜单） */
 export function buildCompactCardMarkdown(usedK, limitSuffix) {
   return [
     "---",
     `### ***${CARD_HEADING_PREFIX}${usedK}K${limitSuffix}）***`,
     "",
     "> [!WARNING]",
-    "> ***当前上下文已超过 400K 提醒线。建议立即复制下方 `/compact` 指令压缩续跑，避免拖到约 510K 触顶卡顿或掉缓存冷读（本压缩周期仅提醒一次，不中断当前任务）。***",
+    "> ***上下文超 400K，继续拖到 ~510K 易触顶卡顿、掉缓存费额度，建议现在压缩。***",
+    "> ***复制下方 `/compact` → 粘贴后按 `Tab` 选中弹窗 → 回车发送（勿直接点发送键）。***",
     "",
     "```text",
-    "/compact 保留<本阶段核心结论、关键文件路径与约束>；接下来继续<下一步明确动作>",
+    "/compact",
     "```",
     "---",
   ].join("\n");
@@ -317,7 +318,7 @@ export function handlePreInvocation(payload) {
 
   const systemMessage =
     `${REMINDER_MARKER} 当前会话上下文已达 ${usedK}K${limitSuffix}（≥400K 纯软提醒，严禁因此停工、中断或拒答）。` +
-    "请正常完成本轮全部工作，并在最终回复的最末尾原样附上以下可见提示卡片（仅把代码块内的 `/compact` 占位内容替换为结合本会话上下文的真实可复制指令）：\n\n" +
+    "请正常完成本轮全部工作，并在最终回复的最末尾原样附上以下可见提示卡片（严禁在代码块内的 `/compact` 后追加任何额外文字，否则桌面端粘贴后无法呼出斜杠命令菜单）：\n\n" +
     buildCompactCardMarkdown(usedK, limitSuffix);
 
   // shortcut: 省略 metadata.user_markdown，因 Antigravity 宿主 utils.scrubMessage 会对 map<string,string> panic；改由正文卡片 + Stop 兜底保证可见
@@ -359,7 +360,7 @@ export function handleStop(payload) {
     decision: "continue",
     reason:
       `${STOP_REMINDER_MARKER} 当前会话上下文已达 ${usedK}K${limitSuffix}（≥400K 纯软提醒），且上一条回复未包含压缩提醒卡片。` +
-      "严禁调用任何工具，也不要重复上一条回复内容；请直接单独输出下方完整可见卡片（仅把代码块内的 `/compact` 占位内容替换为结合本会话上下文的真实可复制指令）：\n\n" +
+      "严禁调用任何工具，也不要重复上一条回复内容；请直接单独原样输出下方完整可见卡片（严禁在代码块内的 `/compact` 后追加任何额外文字，否则桌面端粘贴后无法呼出斜杠命令菜单）：\n\n" +
       buildCompactCardMarkdown(usedK, limitSuffix),
   };
 }

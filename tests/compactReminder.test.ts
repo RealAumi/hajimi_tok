@@ -92,6 +92,8 @@ describe("400K Context Compact Soft-Reminder Hook", () => {
     expect(res1.injectSteps).toHaveLength(1);
     expect(res1.injectSteps[0].systemMessage.systemMessage.startsWith(mod.REMINDER_MARKER)).toBe(true);
     expect(res1.injectSteps[0].systemMessage.systemMessage).toContain("405K / 512K");
+    expect(res1.injectSteps[0].systemMessage.systemMessage).toContain("```text\n/compact\n```");
+    expect(res1.injectSteps[0].systemMessage.systemMessage).toContain("Tab");
     expect(res1.injectSteps[0].systemMessage.metadata).toBeUndefined();
 
     // 3. 同压缩周期涨到 470K 或立即重试均不重复提醒
@@ -172,6 +174,7 @@ describe("400K Context Compact Soft-Reminder Hook", () => {
     expect(stopRes.decision).toBe("continue");
     expect(stopRes.reason).toContain(mod.STOP_REMINDER_MARKER);
     expect(stopRes.reason).toContain(`${mod.CARD_HEADING_PREFIX}426K / 512K`);
+    expect(stopRes.reason).toContain("```text\n/compact\n```");
 
     // 2. 防死循环硬门禁：executionNum > 0、continuationActive=true、非 NO_TOOL_CALL 均放行停止
     expect(
@@ -210,7 +213,7 @@ describe("400K Context Compact Soft-Reminder Hook", () => {
         type: "PLANNER_RESPONSE",
         input_tokens: 6_000,
         cache_read_tokens: 420_000,
-        content: `已完成。\n### ***${mod.CARD_HEADING_PREFIX}426K / 512K）***\n/compact 保留核心结论`,
+        content: `已完成。\n### ***${mod.CARD_HEADING_PREFIX}426K / 512K）***\n\`\`\`text\n/compact\n\`\`\``,
       },
     ]);
     expect(
