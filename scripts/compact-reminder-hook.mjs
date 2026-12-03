@@ -733,14 +733,6 @@ export function inspectCompactReminderHookHealth(options = {}) {
         logExtra
       );
     }
-    if (configNewerThanServer) {
-      return base(
-        "warn",
-        "配置已更新，待重启 Antigravity",
-        "hooks.json 更新晚于当前 Antigravity 启动时间；完全退出并重开 Antigravity 后新版配置才会加载生效。",
-        { needsRestart: true }
-      );
-    }
   }
 
   return base("ok", "400K 提醒运行正常", "PreInvocation 与 Stop 兜底配置完整，当前 Antigravity 日志无报错。");

@@ -449,6 +449,14 @@ describe("400K Context Compact Soft-Reminder Hook", () => {
     expect(ok.recentErrorCount).toBe(0);
     expect(ok.needsRestart).toBe(false);
 
+    // 6.5 无运行报错时即使共享 hooks.json 被其他 Hook 或重复落盘刷新 mtime，也不得误报待重启
+    const touchedHooksTime = new Date(2026, 11, 1, 19, 8, 30);
+    fs.utimesSync(hooksPath, touchedHooksTime, touchedHooksTime);
+    const stillOk = mod.inspectCompactReminderHookHealth({ geminiDir, hooksPath, optOutPath, logPath, nowMs: now });
+    expect(stillOk.status).toBe("ok");
+    expect(stillOk.needsRestart).toBe(false);
+    fs.utimesSync(hooksPath, hooksTime, hooksTime);
+
     // 7. 当前已加载配置的 Antigravity 运行期报 panic -> error (红灯 + 捕获报错摘要)
     fs.appendFileSync(
       logPath,
