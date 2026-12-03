@@ -20,7 +20,7 @@ import { ConversationDesktopTable } from "../src/components/ConversationDesktopT
 import { ConversationExplorer } from "../src/components/ConversationExplorer";
 import { ConversationMobileList } from "../src/components/ConversationMobileList";
 import { TooltipProvider } from "../src/components/ui/tooltip";
-import { analyzeStepCacheTtl } from "../src/lib/cacheTtl";
+import { analyzeStepCacheTtl, resolveCallNodeCacheMeta } from "../src/lib/cacheTtl";
 import { parsePbtxtAnnotation } from "../server/scanner";
 import type {
   CacheTtlSummary,
@@ -697,5 +697,58 @@ describe("SVG chart overflow safeguards", () => {
     expect(explorerHtml).toContain("Swarm");
     expect(explorerHtml).toContain("Orchestrator");
     expect(explorerHtml).toContain("$12.50");
+  });
+
+  it("shows prev-step gap & TTL status in ModelCallChart tooltip and marks cross-window /compact as purple (not red cache miss)", () => {
+    const base = sampleNodes[0];
+    const compactedNode: CallNodePoint = {
+      ...base, seq: 4158, conversationId: "conv-compact", conversationTitle: "图例显示异常问题排查",
+      callIndex: 290, timestamp: "2026-12-03T02:22:23.000Z", modelName: "Gemini 4 Neon (XHigh)",
+      inputTokens: 39_602, cacheReadTokens: 0, outputTokens: 500, totalTokens: 40_102,
+      prevStepGapMs: 64_843_000, cacheTtlStatus: "compacted",
+    };
+    const expiredNode: CallNodePoint = {
+      ...base, seq: 4059, conversationId: "conv-rl", conversationTitle: "Report Lab Experiment Confusion",
+      callIndex: 62, timestamp: "2026-12-03T01:46:26.000Z", modelName: "Gemini 4 Neon (XHigh)",
+      inputTokens: 459_169, cacheReadTokens: 0, outputTokens: 1_400, totalTokens: 460_569,
+      prevStepGapMs: 40_000, cacheTtlStatus: "expired",
+    };
+    const shortMissNode: CallNodePoint = { ...expiredNode, seq: 4060, callIndex: 63, timestamp: "2026-12-03T01:46:41.000Z", prevStepGapMs: 15_000, cacheTtlStatus: undefined };
+    const switchNode: CallNodePoint = { ...expiredNode, seq: 4061, callIndex: 64, timestamp: "2026-12-03T01:47:42.000Z", modelName: "Gemini 4 Hydrogen (High)", prevStepGapMs: 61_000, cacheTtlStatus: "model-switch" };
+    const all = [expiredNode, shortMissNode, switchNode, compactedNode];
+
+    expect(resolveCallNodeCacheMeta(all, all).map((m) => [m.kind, m.ttlStatus, m.gapMs])).toEqual([
+      ["miss", "expired", 40_000],
+      ["miss", "normal", 15_000],
+      ["model-switch", "model-switch", 61_000],
+      ["compacted", "compacted", 64_843_000],
+    ]);
+
+    // 仅传跨日压缩单点（前步不在窗内）：紫点 #8b5cf6、上下文压缩、距上步 +18h，且不计入掉缓存
+    const renderChart = (nodes: CallNodePoint[], hoveredSeq: number) =>
+      renderToStaticMarkup(createElement(ModelCallChart, { variant: "cacheRate", nodes, byModel: sampleModels, totalCallCount: nodes.length, hoveredSeq, onSelectConversationId: () => {} }));
+
+    const compactHtml = renderChart([compactedNode], 4158);
+    expect(compactHtml).toContain("#8b5cf6");
+    expect(compactHtml).toContain("上下文压缩");
+    expect(compactHtml).toContain("距上步 +18h");
+    expect(compactHtml).not.toContain("真掉缓存");
+    expect(compactHtml).not.toContain("掉 1 次");
+
+    // 真实 TTL 失效（+40s）与短间隔失效（+15s），排除 compacted 与 model-switch
+    const expiredHtml = renderChart(all, 4059);
+    expect(expiredHtml).toContain("掉 2 次");
+    expect(expiredHtml).toContain("真掉缓存");
+    expect(expiredHtml).toContain("距上步 +40s");
+    expect(expiredHtml).toContain("TTL 失效");
+
+    const shortMissHtml = renderChart([expiredNode, shortMissNode], 4060);
+    expect(shortMissHtml).toContain("距上步 +15s");
+    expect(shortMissHtml).toContain("短间隔失效");
+
+    // 历史快照缺失服务端字段时，基于全量 nodes 回退推导同会话间隔与压缩
+    const legacyPrev: CallNodePoint = { ...compactedNode, seq: 1, callIndex: 10, timestamp: "2026-12-03T01:00:00.000Z", inputTokens: 3_000, cacheReadTokens: 300_000, prevStepGapMs: undefined, cacheTtlStatus: undefined };
+    const legacyCompact: CallNodePoint = { ...compactedNode, seq: 2, callIndex: 11, timestamp: "2026-12-03T01:05:00.000Z", inputTokens: 40_000, cacheReadTokens: 0, prevStepGapMs: undefined, cacheTtlStatus: undefined };
+    expect(resolveCallNodeCacheMeta([legacyPrev, legacyCompact], [legacyCompact])).toEqual([{ kind: "compacted", gapMs: 300_000, ttlStatus: "compacted" }]);
   });
 });

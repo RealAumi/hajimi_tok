@@ -156,6 +156,8 @@ export interface CallNodePoint {
   ttftMs: number; // 本次调用首包延迟 TTFT（毫秒）
   outputTps: number; // 本次调用节点当下的端到端输出 TPS（tok/s）
   estimatedCostUsd: number; // 本次调用等效成本（USD）
+  prevStepGapMs?: number; // 同会话距上一步的空闲间隔（毫秒；首步或时间无效时省略）
+  cacheTtlStatus?: "normal" | "kept" | "expired" | "model-switch" | "compacted"; // 基于完整会话原序判定的缓存状态
 }
 
 /** 按模型维度聚合项 */

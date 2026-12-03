@@ -1,12 +1,13 @@
 /**
- * Input: @/types/telemetry 中的 StepUsageRecord、CacheTtlBucket 与 CacheTtlSummary 类型定义。
- * Output: 导出缓存 TTL 实测反推引擎（analyzeStepCacheTtl、aggregateCacheTtlObservations、formatCompactGap、resolveLiveCacheWarmth）。
+ * Input: @/types/telemetry 中的 CallNodePoint、StepUsageRecord、CacheTtlBucket 与 CacheTtlSummary 类型定义。
+ * Output: 导出缓存 TTL 实测反推引擎（analyzeStepCacheTtl、aggregateCacheTtlObservations、resolveCallNodeCacheMeta、formatCompactGap、resolveLiveCacheWarmth）。
  * Pos: 前后端共享的 Prompt 缓存有效期（TTL）实测统计与失效节点判定纯函数模块（src/lib/cacheTtl.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import type {
   CacheTtlBucket,
   CacheTtlSummary,
+  CallNodePoint,
   StepUsageRecord,
 } from "../types/telemetry";
 
@@ -287,6 +288,76 @@ export function analyzeStepCacheTtl(
     observations,
     summary: aggregateCacheTtlObservations(observations, includeBuckets),
   };
+}
+
+/** 单次调用折线图节点缓存分类（区分冷启动、上下文压缩、模型切换与真实掉缓存） */
+export type CallCacheKind = "normal" | "cold-start" | "compacted" | "model-switch" | "miss";
+
+/** 单次调用折线图节点的缓存归因与同会话距上步间隔 */
+export interface CallNodeCacheMeta {
+  kind: CallCacheKind;
+  gapMs: number | null;
+  ttlStatus: StepCacheTtlAnnotation["status"];
+}
+
+/**
+ * 职责：为单次调用折线图节点解析缓存归因与同会话距上步间隔。
+ * 思路：优先采信服务端基于完整原始步序算出的 prevStepGapMs/cacheTtlStatus（避免跨日或窗口截断把 /compact 误判为红点）；历史快照缺省时按全量 nodes 同会话回退推导。
+ * 参数：allNodes — 当前可用全量调用节点（未截断/未隐藏系列）；activeNodes — 当前实际绘制节点子集。
+ * 返回值：与 activeNodes 等长的 CallNodeCacheMeta 数组。
+ */
+export function resolveCallNodeCacheMeta(
+  allNodes: CallNodePoint[],
+  activeNodes: CallNodePoint[]
+): CallNodeCacheMeta[] {
+  const fallbackByNode = new Map<CallNodePoint, { gapMs: number | null; ttlStatus: StepCacheTtlAnnotation["status"] }>();
+  const prevByConv = new Map<string, { tsMs: number; family: string; promptTokens: number }>();
+
+  for (const n of allNodes) {
+    const promptTokens = Math.max(0, n.inputTokens || 0) + Math.max(0, n.cacheReadTokens || 0);
+    const tsMs = Date.parse(n.timestamp);
+    if (promptTokens <= 0 || !Number.isFinite(tsMs) || tsMs <= 0) continue;
+    const hitRate = Math.max(0, n.cacheReadTokens || 0) / promptTokens;
+    const family = normalizeModelFamily(n.modelName);
+    const prev = n.callIndex === 0 ? undefined : prevByConv.get(n.conversationId);
+    if (prev) {
+      const rawGap = tsMs - prev.tsMs;
+      if (Number.isFinite(rawGap) && rawGap >= 0) {
+        const modelSwitched = Boolean(family && prev.family && family !== prev.family);
+        const isCompacted =
+          !modelSwitched &&
+          prev.promptTokens >= MIN_PREV_PROMPT_TOKENS &&
+          promptTokens < prev.promptTokens * COMPACT_SHRINK_RATIO;
+        let ttlStatus: StepCacheTtlAnnotation["status"] = modelSwitched
+          ? "model-switch"
+          : isCompacted
+            ? "compacted"
+            : "normal";
+        if (!modelSwitched && !isCompacted && prev.promptTokens >= MIN_PREV_PROMPT_TOKENS && rawGap >= MIN_SAMPLE_GAP_MS) {
+          if (hitRate < EXPIRED_HIT_THRESHOLD) ttlStatus = "expired";
+          else if (hitRate >= KEPT_HIT_THRESHOLD && rawGap >= EVENT_REPORT_GAP_MS) ttlStatus = "kept";
+        }
+        fallbackByNode.set(n, { gapMs: rawGap, ttlStatus });
+      }
+    }
+    prevByConv.set(n.conversationId, { tsMs, family, promptTokens });
+  }
+
+  return activeNodes.map((n) => {
+    const prompt = Math.max(0, n.inputTokens || 0) + Math.max(0, n.cacheReadTokens || 0);
+    const rate = prompt > 0 ? Math.max(0, n.cacheReadTokens || 0) / prompt : 0;
+    const fb = fallbackByNode.get(n);
+    const hasServerGap = typeof n.prevStepGapMs === "number" && Number.isFinite(n.prevStepGapMs) && n.prevStepGapMs >= 0;
+    const gapMs = hasServerGap ? n.prevStepGapMs! : (fb?.gapMs ?? null);
+    const ttlStatus: StepCacheTtlAnnotation["status"] =
+      n.cacheTtlStatus ?? (hasServerGap ? "normal" : (fb?.ttlStatus ?? "normal"));
+    let kind: CallCacheKind = "normal";
+    if (n.callIndex === 0 && rate < KEPT_HIT_THRESHOLD) kind = "cold-start";
+    else if (ttlStatus === "compacted" && rate < KEPT_HIT_THRESHOLD) kind = "compacted";
+    else if (ttlStatus === "model-switch" && rate < KEPT_HIT_THRESHOLD) kind = "model-switch";
+    else if (ttlStatus === "expired" || (rate < EXPIRED_HIT_THRESHOLD && prompt >= MIN_PREV_PROMPT_TOKENS)) kind = "miss";
+    return { kind, gapMs, ttlStatus };
+  });
 }
 
 /**

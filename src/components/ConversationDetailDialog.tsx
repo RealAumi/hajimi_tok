@@ -371,23 +371,30 @@ export function ConversationCacheRateChart({
           {chart.plotted.map((pt, idx) => {
             const isHovered = hoveredIdx === idx;
             const isExpired = pt.ttl.status === "expired";
+            const isCompacted = pt.ttl.status === "compacted";
             const isModelSwitch = chart.hasMultiModel && pt.ttl.modelSwitched;
-            const dotColor = isExpired ? "#f43f5e" : chart.hasMultiModel ? pt.modelColor : "#10b981";
+            const dotColor = isExpired
+              ? "#f43f5e"
+              : isCompacted
+                ? "#8b5cf6"
+                : chart.hasMultiModel
+                  ? pt.modelColor
+                  : "#10b981";
             return (
               <g key={`${pt.step.callIndex}-${pt.step.stepIndex}`}>
-                {(isHovered || isExpired || isModelSwitch) && (
+                {(isHovered || isExpired || isCompacted || isModelSwitch) && (
                   <circle
                     cx={pt.x}
                     cy={pt.stepY}
                     r={isHovered ? 6 : 4.8}
-                    fill={isModelSwitch && !isExpired ? "#f59e0b" : dotColor}
+                    fill={isModelSwitch && !isExpired && !isCompacted ? "#f59e0b" : dotColor}
                     fillOpacity={isHovered ? 0.24 : 0.22}
                   />
                 )}
                 <circle
                   cx={pt.x}
                   cy={pt.stepY}
-                  r={isHovered ? 3.8 : isExpired || isModelSwitch ? Math.max(dotRadius, 2.8) : dotRadius}
+                  r={isHovered ? 3.8 : isExpired || isCompacted || isModelSwitch ? Math.max(dotRadius, 2.8) : dotRadius}
                   fill={dotColor}
                   className="stroke-white stroke-[1.1] dark:stroke-slate-950"
                 />

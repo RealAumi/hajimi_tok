@@ -40,12 +40,14 @@ import {
   aggregateCacheTtlObservations,
   analyzeStepCacheTtl,
   type CacheTtlObservation,
+  type StepCacheTtlAnnotation,
 } from "../src/lib/cacheTtl";
 
 export { matchesModelQuery, resolveQuotaCycleBlocks };
 
 const MAX_CALL_TIMELINE_NODES = 5000; // 折线图返回的调用节点上限，确保几千轮长程工作也能完整查看全量节点曲线
-const RAW_TTL_CACHE = new WeakMap<StepUsageRecord[], ReturnType<typeof analyzeStepCacheTtl>>(); // 按会话原始步骤引用缓存 TTL 解析结果
+type CachedRawTtl = ReturnType<typeof analyzeStepCacheTtl> & { byStep: Map<StepUsageRecord, StepCacheTtlAnnotation> };
+const RAW_TTL_CACHE = new WeakMap<StepUsageRecord[], CachedRawTtl>(); // 按会话原始步骤引用缓存 TTL 解析与单步标注索引
 
 const BUCKET_KEY_CACHE = new Map<number, { dayKey: string; dayLabel: string }>(); // 15 分钟槽 -> 本地日桶键缓存（兼容 15/45 分钟偏移时区）
 
@@ -365,12 +367,7 @@ export function createTelemetryService(
         return cur;
       };
 
-      const rawStepEntries: Array<{
-        conv: ConversationDetail;
-        rootConv: ConversationDetail;
-        step: StepUsageRecord;
-        tsMs: number;
-      }> = [];
+      const rawStepEntries: Array<{ conv: ConversationDetail; rootConv: ConversationDetail; step: StepUsageRecord; tsMs: number; ttlAnn?: StepCacheTtlAnnotation }> = [];
       const todayKey = toLocalBucketKeys(nowMs)?.dayKey ?? "";
       const dayMap = new Map<string, UsageTimeBucket>();
       const modelAgg = new Map<
@@ -417,11 +414,19 @@ export function createTelemetryService(
         if (conv.lastModifiedAt > curWs.lastActiveAt) curWs.lastActiveAt = conv.lastModifiedAt;
         wsAgg.set(wk, curWs);
 
-        // 2.1.1. 基于会话未过滤原始步序判定缓存 TTL（避免筛选单模型后把隔着模型切换的两步误判为连续），再按当前视图过滤观测样本
+        // 2.1.1. 基于会话未过滤原始步序判定缓存 TTL（避免筛选单模型或跨日截断误判），再按当前视图过滤观测样本
         const rawConv = allById.get(conv.conversationId) ?? conv;
+        let convStepTtlMap: Map<StepUsageRecord, StepCacheTtlAnnotation> | undefined;
         if (rawConv.steps.length >= 2) {
           let ttlRes = RAW_TTL_CACHE.get(rawConv.steps);
-          if (!ttlRes) { ttlRes = analyzeStepCacheTtl(rawConv.steps, false); RAW_TTL_CACHE.set(rawConv.steps, ttlRes); }
+          if (!ttlRes) {
+            const analyzed = analyzeStepCacheTtl(rawConv.steps, false);
+            const byStep = new Map<StepUsageRecord, StepCacheTtlAnnotation>();
+            rawConv.steps.forEach((st, i) => byStep.set(st, analyzed.annotations[i]));
+            ttlRes = { ...analyzed, byStep };
+            RAW_TTL_CACHE.set(rawConv.steps, ttlRes);
+          }
+          convStepTtlMap = ttlRes.byStep;
           const matchedObs = ttlRes.observations.filter((obs) => {
             const mName = obs.modelName ?? "";
             const mId = obs.modelId ?? "";
@@ -448,12 +453,7 @@ export function createTelemetryService(
         for (let stepIdx = 0; stepIdx < conv.steps.length; stepIdx++) {
           const s = conv.steps[stepIdx];
           const safeTsMs = convTsList[stepIdx];
-          rawStepEntries.push({
-            conv,
-            rootConv,
-            step: s,
-            tsMs: safeTsMs,
-          });
+          rawStepEntries.push({ conv, rootConv, step: s, tsMs: safeTsMs, ttlAnn: convStepTtlMap?.get(s) });
           const mk = s.modelName || "Unknown Model";
           const bk = toLocalBucketKeys(safeTsMs);
           if (bk) {
@@ -609,7 +609,7 @@ export function createTelemetryService(
         let runningAllTokens = 0;
         const runningByFamily = new Map<string, number>();
         for (let idx = 0; idx < rawStepEntries.length; idx++) {
-          const { conv, rootConv, step } = rawStepEntries[idx];
+          const { conv, rootConv, step, ttlAnn } = rawStepEntries[idx];
           const modelLabel = step.modelName || "Unknown Model";
           const familyKey = modelLabel.replace(/\s*\([^)]*\)\s*$/g, "").trim().toLowerCase();
           runningAllTokens += step.totalTokens;
@@ -640,6 +640,8 @@ export function createTelemetryService(
             ttftMs: step.ttftMs,
             outputTps,
             estimatedCostUsd: step.estimatedCostUsd,
+            ...(ttlAnn && ttlAnn.gapMs !== null ? { prevStepGapMs: ttlAnn.gapMs } : {}),
+            ...(ttlAnn && ttlAnn.status !== "normal" ? { cacheTtlStatus: ttlAnn.status } : {}),
           });
         }
       }
@@ -762,20 +764,13 @@ export function createTelemetryService(
     },
 
     /** 职责：读取全部已持久化的周剩余%校准快照。 */
-    getCalibrations() {
-      return calibrationStore ? calibrationStore.list() : {};
-    },
+    getCalibrations() { return calibrationStore ? calibrationStore.list() : {}; },
 
     /** 职责：严格读取周校准存储状态，文件损坏时明确返回错误而非折成已初始化空表。 */
-    getCalibrationsState() {
-      if (!calibrationStore) return { ok: true as const, calibrations: {}, initialized: false };
-      return calibrationStore.readState();
-    },
+    getCalibrationsState() { return calibrationStore ? calibrationStore.readState() : { ok: true as const, calibrations: {}, initialized: false }; },
 
     /** 职责：判断服务端周校准存储文件是否已初始化（用于阻止旧客户端回填复活已删除记录）。 */
-    isCalibrationsInitialized() {
-      return calibrationStore ? calibrationStore.isInitialized() : false;
-    },
+    isCalibrationsInitialized() { return calibrationStore ? calibrationStore.isInitialized() : false; },
 
     /** 职责：写入或更新一条周剩余%校准快照（服务端按时间戳保护较新校准）。 */
     setCalibration(key, value, options) {

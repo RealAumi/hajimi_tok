@@ -1,12 +1,13 @@
 /**
- * Input: React 钩子与引用、CallNodePoint 类型、@/lib/format 格式化工具、SvgChartPrimitives 容器宽度钩子、@/components/ui 卡片/徽章/选项卡组件与 lucide-react 图标。
+ * Input: React 钩子与引用、CallNodePoint 类型、@/lib/format 格式化工具、@/lib/cacheTtl 缓存归因与间隔格式化工具、SvgChartPrimitives 容器宽度钩子、@/components/ui 卡片/徽章/选项卡组件与 lucide-react 图标。
  * Output: 导出 ModelCallChart 模型调用节点折线图组件与 resolveModelStyle 模型图例样式解析器。
- * Pos: 看板中部紧凑趋势可视化层，将每次增量读取的模型推理调用渲染为可交互 Token 或 TPS 折线节点（src/components/ModelCallChart.tsx）。
+ * Pos: 看板中部紧凑趋势可视化层，将每次增量读取的模型推理调用渲染为可交互 Token、缓存率或 TPS 折线节点（src/components/ModelCallChart.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { memo, type ReactNode, useEffect, useMemo, useState } from "react";
 import { Gauge, Percent, TrendingUp } from "lucide-react";
 import type { CallNodePoint, ModelUsageBreakdown } from "@/types/telemetry";
+import { formatCompactGap, resolveCallNodeCacheMeta, type CallCacheKind, type CallNodeCacheMeta } from "@/lib/cacheTtl";
 import {
   calcCacheHitRate,
   computeAdaptiveLinearBounds,
@@ -57,6 +58,23 @@ const PAD_LEFT = 48; // 左侧 Y 轴刻度留白
 const PAD_RIGHT = 14; // 右侧边缘留白
 const PAD_TOP = 12; // 顶部圆点防裁切留白
 const PAD_BOTTOM = 22; // 底部 X 轴日期-时间留白
+
+const CACHE_KIND_STYLE: Record<CallCacheKind, { pillCls: string; rateCls: string; label: string }> = {
+  miss: { pillCls: "bg-rose-500/12 text-rose-600 dark:text-rose-300", rateCls: "font-mono font-bold text-rose-600 dark:text-rose-400", label: "真掉缓存" },
+  compacted: { pillCls: "bg-violet-500/12 text-violet-600 dark:text-violet-300", rateCls: "font-mono font-bold text-violet-600 dark:text-violet-400", label: "上下文压缩" },
+  "model-switch": { pillCls: "bg-amber-500/12 text-amber-600 dark:text-amber-300", rateCls: "font-mono font-bold text-amber-600 dark:text-amber-400", label: "切换模型" },
+  "cold-start": { pillCls: "bg-[var(--theme-surface-muted)] text-[var(--theme-text-muted)]", rateCls: "font-mono font-semibold text-[var(--theme-text-muted)]", label: "新会话首轮" },
+  normal: { pillCls: "", rateCls: "font-mono font-bold text-emerald-600 dark:text-emerald-400", label: "" },
+};
+
+const TTL_FOOTER_STYLE = {
+  expired: { cls: "font-semibold text-rose-600 dark:text-rose-400", label: "TTL 失效" },
+  "short-miss": { cls: "font-semibold text-rose-600 dark:text-rose-400", label: "短间隔失效" },
+  kept: { cls: "font-medium text-emerald-600 dark:text-emerald-400", label: "缓存保活" },
+  compacted: { cls: "font-medium text-violet-600 dark:text-violet-400", label: "上下文压缩" },
+  "model-switch": { cls: "font-medium text-amber-600 dark:text-amber-400", label: "切换模型" },
+  normal: { cls: "text-[var(--theme-text-muted)]", label: "连续调用" },
+} as const;
 
 /**
  * 职责：渲染高信息密度的模型调用增量节点曲线图。
@@ -184,26 +202,12 @@ export const ModelCallChart = memo(function ModelCallChart({
           ? n.outputTps
           : n.totalTokens;
 
-    // 方案 A：区分新会话首轮冷启动（脱线灰圈）、上下文压缩（紫点）与老会话真掉缓存（红点）
-    type CacheNodeKind = "normal" | "cold-start" | "compacted" | "miss";
-    const cacheKindList: CacheNodeKind[] = [];
-    let realMissCount = 0;
-    if (isCacheRate) {
-      const prevPromptByConv = new Map<string, number>();
-      for (const n of activeNodes) {
-        const prompt = n.inputTokens + n.cacheReadTokens;
-        const rate = calcCacheHitRate(n.inputTokens, n.cacheReadTokens);
-        const prevPrompt = prevPromptByConv.get(n.conversationId);
-        let kind: CacheNodeKind = "normal";
-        if (n.callIndex === 0 && rate < 0.5) kind = "cold-start";
-        else if (prevPrompt !== undefined && prevPrompt >= 10_000 && prompt < prevPrompt * 0.6 && rate < 0.5) kind = "compacted";
-        else if (rate < 0.3 && prompt >= 10_000) { kind = "miss"; realMissCount += 1; }
-        cacheKindList.push(kind);
-        if (n.callIndex > 0 || !prevPromptByConv.has(n.conversationId)) prevPromptByConv.set(n.conversationId, prompt);
-      }
-    }
+    // 方案 A：复用完整会话原序 TTL 标注，区分冷启动（灰圈）、上下文压缩（紫点）、切换模型（琥珀点）与真掉缓存（红点）
+    const defaultMeta: CallNodeCacheMeta = { kind: "normal", gapMs: null, ttlStatus: "normal" };
+    const cacheMetaList = isCacheRate ? resolveCallNodeCacheMeta(nodes, activeNodes) : [];
+    const realMissCount = cacheMetaList.reduce((acc, m) => acc + (m.kind === "miss" ? 1 : 0), 0);
 
-    const boundSource = isCacheRate ? activeNodes.filter((_, i) => cacheKindList[i] !== "cold-start") : activeNodes;
+    const boundSource = isCacheRate ? activeNodes.filter((_, i) => cacheMetaList[i]?.kind !== "cold-start") : activeNodes;
     const bounds = isCacheRate
       ? computeAdaptivePercentBounds((boundSource.length > 0 ? boundSource : activeNodes).map(valueOf))
       : computeAdaptiveLinearBounds(activeNodes.map(valueOf), isTps ? 100 : 1000);
@@ -216,11 +220,12 @@ export const ModelCallChart = memo(function ModelCallChart({
     const plotted = activeNodes.map((node, idx) => {
       const fk = resolveModelStyle(node.modelName, 0).familyKey;
       const style = distinctStyleMap.get(fk) ?? resolveModelStyle(node.modelName, 0);
-      const cacheKind: CacheNodeKind = isCacheRate ? (cacheKindList[idx] ?? "normal") : "normal";
+      const cacheMeta = isCacheRate ? (cacheMetaList[idx] ?? defaultMeta) : defaultMeta;
+      const cacheKind = cacheMeta.kind;
       const x = activeNodes.length === 1 ? PAD_LEFT + plotW / 2 : PAD_LEFT + (idx / (activeNodes.length - 1)) * plotW;
       const val = valueOf(node);
       const y = cacheKind === "cold-start" ? PAD_TOP + plotH : PAD_TOP + plotH - Math.min(1, Math.max(0, (val - minY) / ySpan)) * plotH;
-      return { node, style, x, y, val, cacheKind, plotIdx: idx };
+      return { node, style, x, y, val, cacheKind, cacheMeta, plotIdx: idx };
     });
 
     // 按模型家族分组并仅在跨大段异模型区间或长时静默空窗时断线，避免双模型并行混跑被切碎成散点与短横
@@ -294,7 +299,7 @@ export const ModelCallChart = memo(function ModelCallChart({
       windowAvgTps,
       windowPeakTps,
     };
-  }, [visibleNodes, byModel, isTps, isCacheRate, hiddenFamilies, svgWidth]);
+  }, [nodes, visibleNodes, byModel, isTps, isCacheRate, hiddenFamilies, svgWidth]);
 
   const hoveredIdx = useMemo(() => {
     if (hoveredSeq !== undefined) {
@@ -593,20 +598,21 @@ export const ModelCallChart = memo(function ModelCallChart({
                 />
               )}
 
-              {/* 仅突出悬停点、最新点、稀疏点与异常掉缓存/压缩告警点，杜绝密集圆点噪点 */}
+              {/* 仅突出悬停点、最新点、稀疏点与异常掉缓存/压缩/切模型点，杜绝密集圆点噪点 */}
               {chartData.plotted.map((pt, idx) => {
                 const isLatest = idx === chartData.plotted.length - 1;
                 const isHovered = hoveredIdx === idx;
                 const isCold = pt.cacheKind === "cold-start";
                 const isCompacted = pt.cacheKind === "compacted";
+                const isModelSwitch = pt.cacheKind === "model-switch";
                 const isMiss = pt.cacheKind === "miss";
-                if (!isHovered && !isLatest && !isMiss && !isCompacted && !isSparse && !isCold) {
+                if (!isHovered && !isLatest && !isMiss && !isCompacted && !isModelSwitch && !isSparse && !isCold) {
                   return null;
                 }
-                const fillColor = isMiss ? "#f43f5e" : isCompacted ? "#8b5cf6" : pt.style.color;
+                const fillColor = isMiss ? "#f43f5e" : isCompacted ? "#8b5cf6" : isModelSwitch ? "#f59e0b" : pt.style.color;
                 return (
                   <g key={pt.node.seq}>
-                    {(isLatest || isHovered || isMiss) && (
+                    {(isLatest || isHovered || isMiss || isCompacted || isModelSwitch) && (
                       <circle
                         cx={pt.x}
                         cy={pt.y}
@@ -628,7 +634,7 @@ export const ModelCallChart = memo(function ModelCallChart({
                       <circle
                         cx={pt.x}
                         cy={pt.y}
-                        r={isHovered ? 4.2 : isMiss ? 3.2 : 2.5}
+                        r={isHovered ? 4.2 : isMiss || isCompacted ? 3.2 : isModelSwitch ? 2.8 : 2.5}
                         fill={fillColor}
                         stroke="var(--theme-surface)"
                         strokeWidth={1.4}
@@ -665,49 +671,57 @@ export const ModelCallChart = memo(function ModelCallChart({
                 </div>
                 {isCacheRate ? (
                   <>
-                    <div className="mt-2 flex items-baseline justify-between border-t border-[var(--theme-border)] pt-1.5 tabular-nums">
-                      <span className="inline-flex items-center gap-1 text-[var(--theme-text-muted)]">
-                        <span>当次缓存率</span>
-                        {activePoint.cacheKind !== "normal" && (
-                          <span
-                            className={`rounded px-1 py-0.5 text-[9.5px] font-medium ${
-                              activePoint.cacheKind === "miss"
-                                ? "bg-rose-500/12 text-rose-600 dark:text-rose-300"
-                                : activePoint.cacheKind === "compacted"
-                                  ? "bg-violet-500/12 text-violet-600 dark:text-violet-300"
-                                  : "bg-[var(--theme-surface-muted)] text-[var(--theme-text-muted)]"
-                            }`}
-                          >
-                            {activePoint.cacheKind === "miss"
-                              ? "真掉缓存"
-                              : activePoint.cacheKind === "compacted"
-                                ? "上下文压缩"
-                                : activePoint.node.agentName === "btw"
-                                  ? "/btw 旁路"
-                                  : "新会话首轮"}
-                          </span>
-                        )}
-                      </span>
-                      <span
-                        className={
-                          activePoint.cacheKind === "miss"
-                            ? "font-mono font-bold text-rose-600 dark:text-rose-400"
-                            : activePoint.cacheKind === "cold-start"
-                              ? "font-mono font-semibold text-[var(--theme-text-muted)]"
-                              : "font-mono font-bold text-emerald-600 dark:text-emerald-400"
-                        }
-                      >
-                        {formatPercent(calcCacheHitRate(activePoint.node.inputTokens, activePoint.node.cacheReadTokens))}
-                      </span>
-                    </div>
-                    <div className="mt-1 flex items-center justify-between text-[10.5px] text-[var(--theme-text-muted)] tabular-nums">
-                      <span>读缓存 {formatTokens(activePoint.node.cacheReadTokens)}</span>
-                      <span>新输入 {formatTokens(activePoint.node.inputTokens)}</span>
-                    </div>
-                    <div className="mt-0.5 flex items-center justify-between text-[10.5px] text-[var(--theme-text-muted)] tabular-nums">
-                      <span>输出 {formatTokens(activePoint.node.outputTokens)}</span>
-                      <span className="font-mono">{formatUsd(activePoint.node.estimatedCostUsd)}</span>
-                    </div>
+                    {(() => {
+                      const kindUi = CACHE_KIND_STYLE[activePoint.cacheKind];
+                      const badgeText =
+                        activePoint.cacheKind === "cold-start" && activePoint.node.agentName === "btw"
+                          ? "/btw 旁路"
+                          : kindUi.label;
+                      const footerKey =
+                        activePoint.cacheMeta.ttlStatus === "expired"
+                          ? "expired"
+                          : activePoint.cacheKind === "miss"
+                            ? "short-miss"
+                            : activePoint.cacheMeta.ttlStatus === "kept"
+                              ? "kept"
+                              : activePoint.cacheMeta.ttlStatus === "compacted" || activePoint.cacheKind === "compacted"
+                                ? "compacted"
+                                : activePoint.cacheMeta.ttlStatus === "model-switch" || activePoint.cacheKind === "model-switch"
+                                  ? "model-switch"
+                                  : "normal";
+                      const footerUi = TTL_FOOTER_STYLE[footerKey];
+                      return (
+                        <>
+                          <div className="mt-2 flex items-baseline justify-between border-t border-[var(--theme-border)] pt-1.5 tabular-nums">
+                            <span className="inline-flex items-center gap-1 text-[var(--theme-text-muted)]">
+                              <span>当次缓存率</span>
+                              {activePoint.cacheKind !== "normal" && (
+                                <span className={`rounded px-1 py-0.5 text-[9.5px] font-medium ${kindUi.pillCls}`}>
+                                  {badgeText}
+                                </span>
+                              )}
+                            </span>
+                            <span className={kindUi.rateCls}>
+                              {formatPercent(calcCacheHitRate(activePoint.node.inputTokens, activePoint.node.cacheReadTokens))}
+                            </span>
+                          </div>
+                          <div className="mt-1 flex items-center justify-between text-[10.5px] text-[var(--theme-text-muted)] tabular-nums">
+                            <span>读缓存 {formatTokens(activePoint.node.cacheReadTokens)}</span>
+                            <span>新输入 {formatTokens(activePoint.node.inputTokens)}</span>
+                          </div>
+                          <div className="mt-0.5 flex items-center justify-between text-[10.5px] text-[var(--theme-text-muted)] tabular-nums">
+                            <span>输出 {formatTokens(activePoint.node.outputTokens)}</span>
+                            <span className="font-mono">{formatUsd(activePoint.node.estimatedCostUsd)}</span>
+                          </div>
+                          {activePoint.cacheMeta.gapMs !== null && (
+                            <div className="mt-1.5 flex items-center justify-between border-t border-[var(--theme-border)] pt-1 text-[10.5px] tabular-nums">
+                              <span className="text-[var(--theme-text-muted)]">距上步 +{formatCompactGap(activePoint.cacheMeta.gapMs)}</span>
+                              <span className={footerUi.cls}>{footerUi.label}</span>
+                            </div>
+                          )}
+                        </>
+                      );
+                    })()}
                   </>
                 ) : isTps ? (
                   <>

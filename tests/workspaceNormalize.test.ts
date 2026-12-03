@@ -444,6 +444,30 @@ describe("scanner workspace normalization, empty-shell filtering, and cross-sour
     expect(todayByModel.reduce((acc, m) => acc + m.totalTokens, 0)).toBe(5 * 5200);
   });
 
+  it("attaches full-history prevStepGapMs and cacheTtlStatus onto callTimeline even when nodeLimit slices out the prior step", () => {
+    const dataDir = makeTempDir("hajimi-compact-gap-");
+    const convId = "ffff6666-6666-4666-8666-666666666666";
+    const logDir = path.join(dataDir, "brain", convId, ".system_generated", "logs");
+    fs.mkdirSync(logDir, { recursive: true });
+    const tPrev = "2026-12-02T08:21:40.000Z";
+    const tCompact = "2026-12-03T02:22:23.000Z"; // +18h0m43s, prompt 315K -> 39.6K
+    const tMiss = "2026-12-03T02:23:03.000Z"; // +40s, prompt 41K -> 0% cache (TTL expired)
+    const lines = [
+      JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", created_at: tPrev, input_tokens: 2737, cache_read_tokens: 312542, output_tokens: 300 }),
+      JSON.stringify({ step_index: 2, type: "PLANNER_RESPONSE", created_at: tCompact, input_tokens: 39602, cache_read_tokens: 0, output_tokens: 500 }),
+      JSON.stringify({ step_index: 3, type: "PLANNER_RESPONSE", created_at: tMiss, input_tokens: 41000, cache_read_tokens: 0, output_tokens: 200 }),
+    ];
+    fs.writeFileSync(path.join(logDir, "transcript.jsonl"), `${lines.join("\n")}\n`, "utf8");
+
+    const svc = createTelemetryService(dataDir, undefined, { isolated: true });
+    const summary = svc.getSummary({ cycle: "all", nodeLimit: 2, nowMs: Date.parse("2026-12-03T03:00:00.000Z") });
+    expect(summary.callTimeline).toHaveLength(2);
+    expect(summary.callTimeline[0].cacheTtlStatus).toBe("compacted");
+    expect(summary.callTimeline[0].prevStepGapMs).toBe(Date.parse(tCompact) - Date.parse(tPrev));
+    expect(summary.callTimeline[1].cacheTtlStatus).toBe("expired");
+    expect(summary.callTimeline[1].prevStepGapMs).toBe(40_000);
+  });
+
   it("fast-scans large GENERIC JSONL lines without full JSON.parse while preserving stepCount and timestamps", () => {
     const dataDir = makeTempDir("hajimi-jsonl-fast-");
     const convId = "ffff6666-6666-4666-8666-666666666666";
