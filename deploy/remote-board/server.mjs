@@ -745,15 +745,19 @@ const server = http.createServer(async (req, res) => {
       }
       const syncLabel = `远程只读镜像 · 同步于 ${formatBeijingTime(snap.syncedAt || snap.receivedAt)}`;
       const filterSources =
-        snap.sourcesByFilter?.[`${cycle}|${model}`] ||
-        snap.sourcesByFilter?.[`${cycle}|`] ||
-        snap.sources ||
-        templateBase.sources ||
-        [];
+        (sourceParam !== "all" ? snap.sourcesByFilter?.[`single|${cycle}|${model}`] || snap.sourcesByFilter?.[`single|${cycle}|`] : null) ||
+        snap.sourcesByFilter?.[`${cycle}|${model}`] || snap.sourcesByFilter?.[`${cycle}|`] || snap.sources || templateBase.sources || [];
       const hydrated = sourceParam.startsWith("peer:")
         ? buildEmptyPeerViewShell(templateBase, filterSources, syncLabel, cycle)
         : { ...templateBase, sources: filterSources, health: { ...(snap.health?.[sourceParam] || templateBase.health || {}), dataDir: syncLabel } };
-      const merged = mergePeerLedgersIntoSummary(hydrated, peerState, { sourceParam, model });
+      const sourceWindows = {};
+      if (sourceParam === "all" && (cycle === "7d" || cycle === "prev-7d")) {
+        for (const s of filterSources) {
+          const qw = (snap.summaries[`${s.id}|${cycle}|${model}`] || snap.summaries[`${s.id}|${cycle}|`])?.quotaWindow;
+          if (qw?.windowStart && qw?.windowEnd) sourceWindows[s.id] = { startMs: Date.parse(qw.windowStart), endMs: Date.parse(qw.windowEnd) };
+        }
+      }
+      const merged = mergePeerLedgersIntoSummary(hydrated, peerState, { sourceParam, model, sourceWindows });
       sendJson(res, 200, filterSummaryInMemory(merged, workspace, search, includeArchived, nodeLimit), req, { ETag: etag, "X-Hamiji-Build": BUILD_ID });
       return;
     }

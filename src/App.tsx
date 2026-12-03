@@ -150,6 +150,8 @@ export function App() {
       ? initViewPrefs.chartWindow
       : "60"
   );
+  const chartWindowRef = useRef<NodeWindowKey>(chartWindow);
+  chartWindowRef.current = chartWindow;
   const [hoveredNodeSeq, setHoveredNodeSeq] = useState<number | null>(null);
   const avatar = useDashboardAvatarMilestone(summary, theme.resolvedMode);
   const summaryCacheRef = useRef<Map<string, DashboardSummaryPayload>>(new Map()); // 前端切池瞬显缓存（SWR）
@@ -248,9 +250,10 @@ export function App() {
         const nextEtag = res.headers.get("ETag");
         if (nextEtag) etagCacheRef.current.set(cacheKey, nextEtag);
         summaryCacheRef.current.set(cacheKey, data);
+        const bootKeep = chartWindowRef.current === "60" ? 60 : chartWindowRef.current === "150" ? 150 : 300;
         writeStoredJson("agy_dashboard_boot_snap_v1", {
           key: `${resolvedSource}|${cycle}|${selectedWorkspace}|${selectedModel}`,
-          data: { ...data, callTimeline: data.callTimeline.slice(-60), conversations: data.conversations.slice(0, 30) },
+          data: { ...data, callTimeline: data.callTimeline.slice(-bootKeep), conversations: data.conversations.slice(0, 30) },
         });
         if (summaryCacheRef.current.size > 24) {
           const oldest = summaryCacheRef.current.keys().next().value;

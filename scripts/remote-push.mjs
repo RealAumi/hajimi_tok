@@ -346,8 +346,10 @@ async function fetchCurrentLocalState(includeHistorical) {
   const models = ["", "pool:claude", "pool:gemini"];
 
   const recordFilterSources = (sid, cyc, mod, raw) => {
-    if (sid !== "all" || !Array.isArray(raw?.sources)) return;
-    sourcesByFilter[`${cyc}|${mod}`] = raw.sources.map((s) => ({ ...s, dataDir: "" }));
+    if (!Array.isArray(raw?.sources)) return;
+    const key = sid === "all" ? `${cyc}|${mod}` : `single|${cyc}|${mod}`;
+    if (sid !== "all" && sourcesByFilter[key]) return;
+    sourcesByFilter[key] = raw.sources.map((s) => ({ ...s, dataDir: "" }));
   };
 
   for (const sid of sourceIds) {
@@ -390,8 +392,9 @@ async function fetchCurrentLocalState(includeHistorical) {
         const key = `${sid}|${cyc}|${mod}`;
         if (!includeHistorical && syncedState?.summaries?.[key]) {
           summaries[key] = syncedState.summaries[key];
-          if (sid === "all" && syncedState?.sourcesByFilter?.[`${cyc}|${mod}`]) {
-            sourcesByFilter[`${cyc}|${mod}`] = syncedState.sourcesByFilter[`${cyc}|${mod}`];
+          const sfKey = sid === "all" ? `${cyc}|${mod}` : `single|${cyc}|${mod}`;
+          if (!sourcesByFilter[sfKey] && syncedState?.sourcesByFilter?.[sfKey]) {
+            sourcesByFilter[sfKey] = syncedState.sourcesByFilter[sfKey];
           }
           continue;
         }

@@ -8,34 +8,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type {
-  CallNodePoint,
-  ConversationDetail,
-  ConversationUsageSummary,
-  DashboardSummaryPayload,
-  GlobalKpiTotals,
-  ModelPriceRate,
-  ModelUsageBreakdown,
-  QuotaCycleMode,
-  StepUsageRecord,
-  TelemetryFilterOptions,
-  TelemetryProvider,
-  UsageTimeBucket,
-  WorkspaceUsageBreakdown,
+  CallNodePoint, ConversationDetail, ConversationUsageSummary, DashboardSummaryPayload,
+  GlobalKpiTotals, LivePoolQuotaSnapshot, ModelPriceRate, ModelUsageBreakdown, QuotaCycleMode,
+  StepUsageRecord, TelemetryFilterOptions, TelemetryProvider, UsageTimeBucket, WorkspaceUsageBreakdown,
 } from "../src/types/telemetry";
 import { DEFAULT_MODEL_PRICING } from "./pricing";
-import {
-  computeQuotaCycleWindow,
-  getStepsTimestampMs,
-  matchesModelQuery,
-  resolveQuotaCycleBlocks,
-  type PoolWindowsOverride,
-} from "./quotaCycle";
+import { computeQuotaCycleWindow, getStepsTimestampMs, matchesModelQuery, resolveQuotaCycleBlocks, type PoolWindowsOverride } from "./quotaCycle";
 import { createTelemetryScanner, TEMP_CHAT_WORKSPACE } from "./scanner";
-import {
-  createCalibrationStore,
-  createResetStore,
-  readLiveQuotaSnapshots,
-} from "./resetStore";
+import { createCalibrationStore, createResetStore, mergeLiveQuotaSnapshots, readLiveQuotaSnapshots } from "./resetStore";
 import {
   aggregateCacheTtlObservations,
   analyzeStepCacheTtl,
@@ -193,9 +173,10 @@ function projectConversationSteps(
   };
 }
 
-/** 服务端内部扩展查询选项（支持多账号聚合下按配额池覆写全局 5h/prev-5h 时间窗） */
+/** 服务端内部扩展查询选项（支持多账号聚合下按配额池或按源覆写周期时间窗） */
 export interface SummaryQueryOptions extends TelemetryFilterOptions {
   poolWindowsOverride?: PoolWindowsOverride;
+  perSourceWindowOverride?: Record<string, { startMs: number; endMs: number } | null>;
 }
 
 /** 服务端内部 TelemetryProvider（兼容公共契约，额外支持按池覆写时间窗） */
@@ -210,6 +191,7 @@ export interface TelemetryServiceOptions {
   sharedResetsPath?: string; // 可选公共强制重置种子文件路径（多账号模式下显式透传仓库 shared-resets.json）
   calibrationsPath?: string; // 可选自定义 calibrations.json 路径
   liveQuotaPath?: string; // 可选自定义 live-quota.json 路径
+  peerLiveQuota?: { sig: () => string; read: (nowMs: number) => Record<string, LivePoolQuotaSnapshot> }; // 可选同账号副机实时配额源
   expectedAccountEmail?: string; // 可选预期账号邮箱（防 live-quota.json 串号）
   useEnvAnchors?: boolean; // 是否读取环境变量锚点（默认非隔离态启用）
   t3UserdataDir?: string | null; // 可选 T3 userdata 目录（null 表示禁用 statev2 线程归并）
@@ -254,11 +236,19 @@ export function createTelemetryService(
   const SUMMARY_CACHE_TTL_MS = 15_000, SUMMARY_CACHE_MAX = 16;
   let cachedScanVersion = -1, lastLiveSyncedSig = "";
   const summaryCache = new Map<string, { payload: DashboardSummaryPayload; expiresAt: number }>();
+  const readMergedLiveQuota = (nowMs: number): Record<string, LivePoolQuotaSnapshot> => {
+    const local = !isolated || serviceOpts.liveQuotaPath
+      ? readLiveQuotaSnapshots(serviceOpts.liveQuotaPath, nowMs, serviceOpts.expectedAccountEmail)
+      : {};
+    return mergeLiveQuotaSnapshots(local, serviceOpts.peerLiveQuota?.read(nowMs));
+  };
   const syncLiveResets = (nowMs: number): string => {
-    const sig = !isolated || serviceOpts.liveQuotaPath ? getLiveQuotaFileSig(serviceOpts.liveQuotaPath) : "";
-    if (resetStore && sig && sig !== "0" && sig !== lastLiveSyncedSig) {
+    const localSig = !isolated || serviceOpts.liveQuotaPath ? getLiveQuotaFileSig(serviceOpts.liveQuotaPath) : "";
+    const peerSig = serviceOpts.peerLiveQuota?.sig() ?? "";
+    const sig = peerSig ? `${localSig}|${peerSig}` : localSig;
+    if (resetStore && ((localSig && localSig !== "0") || peerSig) && sig !== lastLiveSyncedSig) {
       lastLiveSyncedSig = sig;
-      resetStore.syncFromLiveQuota(readLiveQuotaSnapshots(serviceOpts.liveQuotaPath, nowMs, serviceOpts.expectedAccountEmail), nowMs);
+      resetStore.syncFromLiveQuota(readMergedLiveQuota(nowMs), nowMs);
     }
     return sig;
   };
@@ -286,7 +276,8 @@ export function createTelemetryService(
       const resetsSig = registeredResets.map((r) => `${r.timestamp}:${r.pool}`).join(",");
       const cacheKey = JSON.stringify([
         cycleMode, options.days ?? 0, options.workspace ?? "", modelQuery, q, includeArchived,
-        options.nodeLimit ?? -1, options.nowMs ?? 0, resetsSig, liveQuotaSig, options.poolWindowsOverride ?? null,
+        options.nodeLimit ?? -1, options.nowMs ?? 0, resetsSig, liveQuotaSig,
+        options.poolWindowsOverride ?? null, options.perSourceWindowOverride ?? null,
       ]);
       if (!options.forceRefresh) {
         const cached = summaryCache.get(cacheKey);
@@ -326,14 +317,20 @@ export function createTelemetryService(
       });
 
       // 1.2. 若启用了模型筛选或配额周期时间窗，按单步级别精确裁剪，并保留有匹配子代理的顶层父会话壳
+      const perSrcWin = options.perSourceWindowOverride;
+      const filterForConv = (c: ConversationDetail) => {
+        if (!perSrcWin) return stepTimeFilter;
+        const r = c.sourceId ? perSrcWin[c.sourceId] : null;
+        return r && r.endMs > r.startMs ? (_mn: string, _mi: string, tsMs: number) => tsMs >= r.startMs && tsMs < r.endMs : () => false;
+      };
       let filtered: ConversationDetail[];
-      if (!modelQuery && !stepTimeFilter) {
+      if (!modelQuery && !stepTimeFilter && !perSrcWin) {
         filtered = baseFiltered;
       } else {
         const baseById = new Map(baseFiltered.map((c) => [c.conversationId, c]));
         const projectedMap = new Map<string, ConversationDetail>();
         for (const c of baseFiltered) {
-          const proj = projectConversationSteps(c, modelQuery, stepTimeFilter, false);
+          const proj = projectConversationSteps(c, modelQuery, filterForConv(c), false);
           if (proj) projectedMap.set(c.conversationId, proj);
         }
         for (const proj of [...projectedMap.values()]) {
@@ -342,12 +339,8 @@ export function createTelemetryService(
           while (curParentId && !seen.has(curParentId)) {
             seen.add(curParentId);
             if (!projectedMap.has(curParentId) && baseById.has(curParentId)) {
-              const shell = projectConversationSteps(
-                baseById.get(curParentId)!,
-                modelQuery,
-                stepTimeFilter,
-                true
-              );
+              const parentConv = baseById.get(curParentId)!;
+              const shell = projectConversationSteps(parentConv, modelQuery, filterForConv(parentConv), true);
               if (shell) projectedMap.set(curParentId, shell);
             }
             curParentId = baseById.get(curParentId)?.parentConversationId || "";
@@ -429,13 +422,14 @@ export function createTelemetryService(
             RAW_TTL_CACHE.set(rawConv.steps, ttlRes);
           }
           convStepTtlMap = ttlRes.byStep;
+          const convTimeFilter = filterForConv(conv);
           const matchedObs = ttlRes.observations.filter((obs) => {
             const mName = obs.modelName ?? "";
             const mId = obs.modelId ?? "";
             if (modelQuery && !matchesModelQuery(mName, mId, modelQuery)) return false;
-            if (stepTimeFilter) {
+            if (convTimeFilter) {
               const ts = Date.parse(obs.timestamp);
-              if (Number.isNaN(ts) || !stepTimeFilter(mName, mId, ts)) return false;
+              if (Number.isNaN(ts) || !convTimeFilter(mName, mId, ts)) return false;
             }
             return true;
           });
@@ -648,11 +642,8 @@ export function createTelemetryService(
         }
       }
 
-      // 3.2. 读取官方 statusLine 实时周剩余快照，并在服务端对齐“采样时刻的整池累计消耗”作为校准分母
-      const rawLiveQuota =
-        !isolated || serviceOpts.liveQuotaPath
-          ? readLiveQuotaSnapshots(serviceOpts.liveQuotaPath, nowMs, serviceOpts.expectedAccountEmail)
-          : {};
+      // 3.2. 读取官方 statusLine 与同账号副机实时周剩余快照，并在服务端对齐“采样时刻的整池累计消耗”作为校准分母
+      const rawLiveQuota = readMergedLiveQuota(nowMs);
       const liveQuota: typeof rawLiveQuota = {};
       for (const [poolKey, snap] of Object.entries(rawLiveQuota)) {
         const liveMs = Date.parse(snap.updatedAt);

@@ -1,6 +1,6 @@
 /**
  * Input: node:fs、node:os、node:path、node:crypto、node:url 与 ../src/types/telemetry 中的 QuotaResetEvent / WeeklyQuotaCalibration 类型。
- * Output: 导出 createResetStore()（合并仓库与远端缓存 shared-resets.json、本机 resets.json，并支持从 live-quota 自动落盘新周期重置）、fetchAndCacheRemoteSharedResets()、createCalibrationStore() 与 readLiveQuotaSnapshots()。
+ * Output: 导出 createResetStore()（合并仓库与远端缓存 shared-resets.json、本机 resets.json，并支持从 live-quota 自动落盘新周期重置）、fetchAndCacheRemoteSharedResets()、createCalibrationStore()、readLiveQuotaSnapshots() 与 mergeLiveQuotaSnapshots()。
  * Pos: 服务端配额重置记录与周剩余%校准快照的轻量本地存储层（server/resetStore.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -293,7 +293,8 @@ export function createResetStore(
       for (const [poolKey, snap] of Object.entries(liveSnapshots)) {
         const pool: "gemini" | "claude" | null =
           poolKey === "pool:gemini" ? "gemini" : poolKey === "pool:claude" ? "claude" : null;
-        if (!pool || !snap?.resetTime) continue;
+        // 满血未消耗（100%）时官方 resetTime 随查询时刻向后滑动为 now+7d，非真实锚点，跳过防止反复写入假重置
+        if (!pool || !snap?.resetTime || snap.remainingPct >= 100) continue;
         const resetMs = Date.parse(snap.resetTime);
         if (!Number.isFinite(resetMs) || resetMs <= nowMs || resetMs - nowMs > SEVEN_DAYS_MS + 600_000) continue;
         const cycleStartMs = resetMs - SEVEN_DAYS_MS;
@@ -314,6 +315,8 @@ export function createResetStore(
 
         const iso = new Date(cycleStartMs).toISOString();
         const isEarly = latestActiveMs > 0 && cycleStartMs < latestActiveMs + SEVEN_DAYS_MS - AUTO_RESET_JITTER_MS;
+        // 已有旧重置且已自然到期超过 7 天时无需补写冗余锚点（防官方响应晚数秒切掉首调，且避免单池自然起算时间拦腰截断「全部」池的另一活跃池）
+        if (latestActiveMs > 0 && !isEarly) continue;
         const entry: StoredLocalResetEvent = {
           id: `${AUTO_LIVE_ID_PREFIX}${pool}:${iso}`,
           timestamp: iso,
@@ -629,6 +632,24 @@ export function readLiveQuotaSnapshots(
   } catch {
     return {};
   }
+}
+
+/** 合并多来源实时周配额快照（如本机 live-quota.json 与同账号副机快照），同池保留 updatedAt 更新的一份。 */
+export function mergeLiveQuotaSnapshots(
+  primary: Record<string, LivePoolQuotaSnapshot>,
+  extra?: Record<string, LivePoolQuotaSnapshot>
+): Record<string, LivePoolQuotaSnapshot> {
+  if (!extra || Object.keys(extra).length === 0) return primary;
+  const out: Record<string, LivePoolQuotaSnapshot> = { ...primary };
+  for (const [poolKey, snap] of Object.entries(extra)) {
+    const prev = out[poolKey];
+    const prevMs = prev ? Date.parse(prev.updatedAt) : -1;
+    const nextMs = Date.parse(snap.updatedAt);
+    if (!prev || (Number.isFinite(nextMs) && (!Number.isFinite(prevMs) || nextMs > prevMs))) {
+      out[poolKey] = snap;
+    }
+  }
+  return out;
 }
 
 /** 静默从远端公共仓库按 ETag 拉取最新 shared-resets.json 并原子缓存到本地（离线/异常零报错降级）。 */

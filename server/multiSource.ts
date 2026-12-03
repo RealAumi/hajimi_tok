@@ -26,9 +26,16 @@ import {
   type TelemetryServiceOptions,
 } from "./aggregator";
 import { DEFAULT_MODEL_PRICING } from "./pricing";
-import { createPeerLedgerScanner, hashAccountEmail, resolvePeersDir } from "./peerLedger";
+import {
+  createPeerLedgerScanner,
+  getPeerFilesSignature,
+  hashAccountEmail,
+  readPeerLiveQuotaSnapshots,
+  resolvePeersDir,
+  type PeerAccountMatch,
+} from "./peerLedger";
 import { computePerPoolQuotaRanges } from "./quotaCycle";
-import { readLiveQuotaSnapshots, resolveSharedResetsPath } from "./resetStore";
+import { mergeLiveQuotaSnapshots, readLiveQuotaSnapshots, resolveSharedResetsPath } from "./resetStore";
 import { resolveScanCachePath } from "./scanCache";
 import { createTelemetryScanner, openSqliteSafe } from "./scanner";
 import { createT3ThreadIndex, type T3ThreadIndex } from "./t3Threads";
@@ -51,6 +58,7 @@ interface SourceEntry {
   scanner: TelemetryScannerInstance;
   provider: InternalTelemetryProvider;
   liveQuotaPath?: string;
+  peerLiveQuota?: TelemetryServiceOptions["peerLiveQuota"];
 }
 
 /** 升级兼容：目标状态文件缺失时按优先级从旧目录非破坏复制到新目录（保留原件不动） */
@@ -262,9 +270,11 @@ function resolveSourceWeeklyQuota(
   let rawLiveCache: ReturnType<typeof readLiveQuotaSnapshots> | null = null;
   const getRawLive = () => {
     if (rawLiveCache === null) {
-      rawLiveCache = entry.liveQuotaPath
-        ? readLiveQuotaSnapshots(entry.liveQuotaPath, explicitNowMs ?? Date.now(), entry.meta.accountEmail)
+      const nowMs = explicitNowMs ?? Date.now();
+      const local = entry.liveQuotaPath
+        ? readLiveQuotaSnapshots(entry.liveQuotaPath, nowMs, entry.meta.accountEmail)
         : {};
+      rawLiveCache = mergeLiveQuotaSnapshots(local, entry.peerLiveQuota?.read(nowMs));
     }
     return rawLiveCache;
   };
@@ -401,14 +411,19 @@ export function createMultiSourceTelemetryService(
   const sharedResetsPath =
     options.sharedResetsPath ?? (!isolatedState ? (resolveSharedResetsPath() ?? undefined) : undefined);
 
+  const makePeerLiveQuota = (match: PeerAccountMatch | null): TelemetryServiceOptions["peerLiveQuota"] =>
+    peersDir && match
+      ? { sig: () => getPeerFilesSignature(peersDir), read: (ms: number) => readPeerLiveQuotaSnapshots(peersDir, match, ms) }
+      : undefined;
+
   // 0. 单账号退化路径：与历史单源行为完全一致；单 T3 账号绑定 stateDir（不覆盖显式配置/环境变量，并无损继承旧状态）
   if (discovered.length <= 1) {
     const only = discovered[0];
     const targetDirs = only ? [only.dataDir, ...(only.extraDataDirs ?? [])] : [];
-    const singlePeerScanner =
-      peersDir && only
-        ? createPeerLedgerScanner(peersDir, { accountKey: hashAccountEmail(only.accountEmail), sourceId: only.id, matchAll: !only.accountEmail })
-        : null;
+    const singlePeerMatch: PeerAccountMatch | null =
+      peersDir && only ? { accountKey: hashAccountEmail(only.accountEmail), sourceId: only.id, matchAll: !only.accountEmail } : null;
+    const singlePeerScanner = peersDir && singlePeerMatch ? createPeerLedgerScanner(peersDir, singlePeerMatch) : null;
+    const singlePeerLiveQuota = makePeerLiveQuota(singlePeerMatch);
     const envResets = !isolatedState ? process.env.AGY_RESETS_FILE?.trim() : "";
     const envCalibrations = !isolatedState ? process.env.AGY_CALIBRATIONS_FILE?.trim() : "";
     const envLiveQuota = !isolatedState ? process.env.AGY_LIVE_QUOTA_FILE?.trim() : "";
@@ -455,6 +470,7 @@ export function createMultiSourceTelemetryService(
       ...(singleResetsPath !== undefined ? { resetsPath: singleResetsPath } : {}),
       ...(singleCalibrationsPath !== undefined ? { calibrationsPath: singleCalibrationsPath } : {}),
       ...(singleLiveQuotaPath ? { liveQuotaPath: singleLiveQuotaPath } : {}),
+      ...(singlePeerLiveQuota ? { peerLiveQuota: singlePeerLiveQuota } : {}),
       ...(only?.accountEmail && !options.expectedAccountEmail ? { expectedAccountEmail: only.accountEmail } : {}),
     };
     return createTelemetryService(only?.dataDir ?? customDataDir, pricing, singleOpts);
@@ -481,9 +497,9 @@ export function createMultiSourceTelemetryService(
     }
     const acctKey = hashAccountEmail(meta.accountEmail);
     const isPrimaryOwner = !acctKey || primaryOwnerByAccountKey.get(acctKey) === meta.id;
-    const peerScanner = peersDir
-      ? createPeerLedgerScanner(peersDir, { accountKey: isPrimaryOwner ? acctKey : "", sourceId: meta.id })
-      : null;
+    const peerMatch: PeerAccountMatch | null = peersDir ? { accountKey: isPrimaryOwner ? acctKey : "", sourceId: meta.id } : null;
+    const peerScanner = peersDir && peerMatch ? createPeerLedgerScanner(peersDir, peerMatch) : null;
+    const peerLiveQuota = makePeerLiveQuota(peerMatch);
     const rawScanner = createAccountDirScanner(dirs, pricing, t3DirForScanner, sharedT3ThreadIndex, scanCacheRootDir, peerScanner);
     const taggedScanner = createTaggedScanner(rawScanner, meta);
     const resolvedLiveQuotaPath =
@@ -500,6 +516,7 @@ export function createMultiSourceTelemetryService(
           }
         : {}),
       ...(resolvedLiveQuotaPath ? { liveQuotaPath: resolvedLiveQuotaPath } : {}),
+      ...(peerLiveQuota ? { peerLiveQuota } : {}),
       ...(meta.accountEmail ? { expectedAccountEmail: meta.accountEmail } : {}),
     };
     return {
@@ -507,6 +524,7 @@ export function createMultiSourceTelemetryService(
       scanner: rawScanner,
       provider: createTelemetryService(meta.dataDir, pricing, sourceOpts),
       liveQuotaPath: resolvedLiveQuotaPath,
+      peerLiveQuota,
     };
   });
 
@@ -539,7 +557,7 @@ export function createMultiSourceTelemetryService(
 
   const getCachedWeeklyQuota = (entry: SourceEntry, explicitNowMs?: number): DataSourceInfo["weeklyQuota"] => {
     const scanVersion = entry.scanner.scan(false).version;
-    const liveSig = getFileStatSig(entry.liveQuotaPath);
+    const liveSig = `${getFileStatSig(entry.liveQuotaPath)}|${entry.peerLiveQuota?.sig() ?? ""}`;
     const timeBucket = explicitNowMs !== undefined ? explicitNowMs : Math.floor(Date.now() / 60_000);
     const memoKey = `${entry.meta.id}|${scanVersion}|${liveSig}|${stateMutationGen}|${timeBucket}`;
     if (weeklyQuotaMemo.has(memoKey)) return weeklyQuotaMemo.get(memoKey);
@@ -559,7 +577,7 @@ export function createMultiSourceTelemetryService(
   };
 
   const getLiveQuotaFilesSig = (): string =>
-    entries.map((e) => getFileStatSig(e.liveQuotaPath)).join("|");
+    entries.map((e) => `${getFileStatSig(e.liveQuotaPath)}:${e.peerLiveQuota?.sig() ?? ""}`).join("|");
 
   const invalidateMultiCache = () => {
     stateMutationGen += 1;
@@ -605,35 +623,61 @@ export function createMultiSourceTelemetryService(
         }
       }
 
-      const payload = targetEntry
-        ? targetEntry.provider.getSummary(baseOpts)
-        : mergedProvider.getSummary(baseOpts);
-      // 合并视图下：5h/prev-5h 复用全局分池窗口（避免各账号重算独立 5h 窗导致加总偏差），其余单一窗口按 window:start:end 切分
       const cycle = baseOpts.cycle;
-      let perSourceFilter: SummaryQueryOptions = baseOpts;
-      if (activeSource === "all" && (cycle === "5h" || cycle === "prev-5h")) {
-        const poolWindowsOverride = computePerPoolQuotaRanges(
-          mergedScanner.scan(false).conversations,
-          baseOpts.model ?? "",
-          cycle,
-          nowMs,
-          false,
-          mergedProvider.getResets?.() ?? []
-        );
-        perSourceFilter = { ...baseOpts, poolWindowsOverride };
-      } else if (
-        activeSource === "all" &&
-        cycle &&
-        cycle !== "all" &&
-        (cycle === "7d" || cycle === "prev-7d" || cycle === "today" || cycle.startsWith("window:"))
-      ) {
-        const startMs = payload.quotaWindow?.windowStart ? Date.parse(payload.quotaWindow.windowStart) : NaN;
-        const endMs = payload.quotaWindow?.windowEnd ? Date.parse(payload.quotaWindow.windowEnd) : NaN;
-        if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs) {
-          perSourceFilter = { ...baseOpts, cycle: `window:${startMs}:${endMs}` as QuotaCycleMode };
+      let payload: DashboardSummaryPayload;
+      let sources: DataSourceInfo[];
+      if (activeSource === "all" && (cycle === "7d" || cycle === "prev-7d")) {
+        // 全部账号的 7d/prev-7d 按各账号各自独立重置周期汇总，既确保「全部账号 = 各账号加总」又杜绝切换全部/单账号时顶栏金额跳变
+        const perEntry = entries.map((entry) => ({
+          entry,
+          sum: entry.provider.getSummary({ ...baseOpts, nodeLimit: 0 }),
+        }));
+        const perSourceWindowOverride: Record<string, { startMs: number; endMs: number } | null> = {};
+        let sumActive7d = 0;
+        let sumActive5h = 0;
+        for (const { entry, sum } of perEntry) {
+          const qw = sum.quotaWindow;
+          sumActive7d += qw?.active7dTokens ?? 0;
+          sumActive5h += qw?.active5hTokens ?? 0;
+          const sMs = qw?.windowStart ? Date.parse(qw.windowStart) : NaN;
+          const eMs = qw?.windowEnd ? Date.parse(qw.windowEnd) : NaN;
+          perSourceWindowOverride[entry.meta.id] =
+            !qw?.isIdleReset && Number.isFinite(sMs) && Number.isFinite(eMs) && eMs > sMs
+              ? { startMs: sMs, endMs: eMs }
+              : null;
         }
+        const mergedRaw = mergedProvider.getSummary({ ...baseOpts, perSourceWindowOverride });
+        payload = mergedRaw.quotaWindow
+          ? { ...mergedRaw, quotaWindow: { ...mergedRaw.quotaWindow, active7dTokens: sumActive7d, active5hTokens: sumActive5h } }
+          : mergedRaw;
+        sources = perEntry
+          .map(({ entry, sum }) => buildSourceInfo(entry, sum, getCachedWeeklyQuota(entry, baseOpts.nowMs)))
+          .sort((a, b) => b.estimatedCostUsd - a.estimatedCostUsd || b.totalTokens - a.totalTokens);
+      } else {
+        payload = targetEntry
+          ? targetEntry.provider.getSummary(baseOpts)
+          : mergedProvider.getSummary(baseOpts);
+        // 合并视图下：5h/prev-5h 复用全局分池窗口，today 与指定历史 window:start:end 按同一窗口切分各账号
+        let perSourceFilter: SummaryQueryOptions = baseOpts;
+        if (activeSource === "all" && (cycle === "5h" || cycle === "prev-5h")) {
+          const poolWindowsOverride = computePerPoolQuotaRanges(
+            mergedScanner.scan(false).conversations,
+            baseOpts.model ?? "",
+            cycle,
+            nowMs,
+            false,
+            mergedProvider.getResets?.() ?? []
+          );
+          perSourceFilter = { ...baseOpts, poolWindowsOverride };
+        } else if (activeSource === "all" && cycle && (cycle === "today" || cycle.startsWith("window:"))) {
+          const startMs = payload.quotaWindow?.windowStart ? Date.parse(payload.quotaWindow.windowStart) : NaN;
+          const endMs = payload.quotaWindow?.windowEnd ? Date.parse(payload.quotaWindow.windowEnd) : NaN;
+          if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs) {
+            perSourceFilter = { ...baseOpts, cycle: `window:${startMs}:${endMs}` as QuotaCycleMode };
+          }
+        }
+        sources = buildSourcesList(perSourceFilter);
       }
-      const sources = buildSourcesList(perSourceFilter);
       const lifetimeTotalTokens = mergedScanner
         .scan(false)
         .conversations.reduce((sum, c) => sum + c.totalTokens, 0);

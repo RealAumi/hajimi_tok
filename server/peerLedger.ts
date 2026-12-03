@@ -1,6 +1,6 @@
 /**
  * Input: node:crypto、node:fs、node:os、node:path 与 ../src/types/telemetry 领域类型契约。
- * Output: 导出 hashAccountEmail、sanitizePeerId、sanitizeConversationForPeer、resolvePeersDir、writePeerLedgersToDir 与 createPeerLedgerScanner，支撑多机脱敏账本读写与本机合并扫描。
+ * Output: 导出 hashAccountEmail、sanitizePeerId、sanitizeConversationForPeer、resolvePeersDir、writePeerLedgersToDir、getPeerFilesSignature、readPeerLiveQuotaSnapshots 与 createPeerLedgerScanner，支撑多机脱敏账本读写、同账号副机实时配额合并与本机合并扫描。
  * Pos: 服务端跨机同步脱敏账本层（server/peerLedger.ts），按匿名邮箱单向哈希归并副机（如公司 Mac）的纯统计会话明细，零正文、零本地路径、零明文邮箱泄露。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -161,13 +161,75 @@ function listPeerFilesSignature(peersDir: string): { sig: string; files: string[
   }
 }
 
+/** 副机账号匹配条件（优先 accountKey，其次 targetSourceId/sourceId，matchAll=true 匹配全部） */
+export interface PeerAccountMatch {
+  accountKey?: string;
+  sourceId?: string;
+  matchAll?: boolean;
+}
+
+function matchesPeerAccount(acc: PeerLedgerAccount, match: PeerAccountMatch): boolean {
+  if (match.matchAll) return true;
+  const accKey = typeof acc.accountKey === "string" ? acc.accountKey.trim() : "";
+  const matchKey = typeof match.accountKey === "string" ? match.accountKey.trim() : "";
+  if (accKey) return Boolean(matchKey) && accKey === matchKey;
+  return Boolean(
+    match.sourceId &&
+      (acc.targetSourceId ? acc.targetSourceId === match.sourceId : acc.sourceId === match.sourceId)
+  );
+}
+
+/** 返回 peersDir 内全部副机账本文件的轻量指纹，供缓存失效与配额同步检测复用 */
+export function getPeerFilesSignature(peersDir: string): string {
+  return listPeerFilesSignature(peersDir).sig;
+}
+
+/** 只读提取 peersDir 中匹配指定账号的副机 liveQuota 实时配额快照（按 updatedAt 择新、过滤超 7 天过期项） */
+export function readPeerLiveQuotaSnapshots(
+  peersDir: string,
+  match: PeerAccountMatch,
+  nowMs = Date.now()
+): Record<string, LivePoolQuotaSnapshot> {
+  const { files } = listPeerFilesSignature(peersDir);
+  if (files.length === 0) return {};
+  const out: Record<string, LivePoolQuotaSnapshot> = {};
+  const cutoffMs = nowMs - 7 * 86_400_000;
+  for (const file of files) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as PeerLedgerPayload;
+      if (!parsed || !Array.isArray(parsed.accounts)) continue;
+      for (const acc of parsed.accounts) {
+        if (!acc || !acc.liveQuota || typeof acc.liveQuota !== "object") continue;
+        if (!matchesPeerAccount(acc, match)) continue;
+        for (const [poolKey, item] of Object.entries(acc.liveQuota)) {
+          if (!item || typeof item !== "object") continue;
+          const pct = Number(item.remainingPct);
+          const updMs = Date.parse(typeof item.updatedAt === "string" ? item.updatedAt : "");
+          if (!Number.isFinite(pct) || pct < 0 || pct > 100 || !Number.isFinite(updMs) || updMs < cutoffMs) continue;
+          const prevMs = out[poolKey] ? Date.parse(out[poolKey].updatedAt) : -1;
+          if (!out[poolKey] || updMs > prevMs) {
+            out[poolKey] = {
+              remainingPct: pct,
+              resetTime: typeof item.resetTime === "string" ? item.resetTime : "",
+              updatedAt: new Date(updMs).toISOString(),
+            };
+          }
+        }
+      }
+    } catch {
+      /* 单个损坏副机文件静默跳过 */
+    }
+  }
+  return out;
+}
+
 /**
  * 职责：将本机 peersDir 中属于指定账号的副机脱敏账本包装为标准只读扫描器，供 multiSource.ts 直接并入 combineScanners。
  * 参数：peersDir — 副机账本目录；match — 目标账号匹配条件（优先 accountKey，其次 targetSourceId/sourceId，matchAll=true 时合入全部）。
  */
 export function createPeerLedgerScanner(
   peersDir: string,
-  match: { accountKey?: string; sourceId?: string; matchAll?: boolean }
+  match: PeerAccountMatch
 ) {
   let lastSig = "__init__";
   let version = 0;
@@ -192,17 +254,7 @@ export function createPeerLedgerScanner(
           if (!parsed || !Array.isArray(parsed.accounts)) continue;
           for (const acc of parsed.accounts) {
             if (!acc || !Array.isArray(acc.conversations)) continue;
-            const accKey = typeof acc.accountKey === "string" ? acc.accountKey.trim() : "";
-            const matchKey = typeof match.accountKey === "string" ? match.accountKey.trim() : "";
-            const matched =
-              Boolean(match.matchAll) ||
-              (accKey
-                ? Boolean(matchKey) && accKey === matchKey
-                : Boolean(
-                    match.sourceId &&
-                      (acc.targetSourceId ? acc.targetSourceId === match.sourceId : acc.sourceId === match.sourceId)
-                  ));
-            if (!matched) continue;
+            if (!matchesPeerAccount(acc, match)) continue;
             for (const c of acc.conversations) {
               if (!c || typeof c.conversationId !== "string" || !Array.isArray(c.steps)) continue;
               conversations.push(c);

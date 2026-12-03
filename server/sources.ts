@@ -35,7 +35,6 @@ export interface DiscoverSourcesOptions {
 
 const LOG_FAST_READ_BYTES = 16 * 1024; // 实测 applyAuthResult 位于前 10KB，优先读 16KB 减少一半 I/O，未命中再补读至 32KB
 const LOG_HEAD_READ_BYTES = 32 * 1024;
-const ISOLATED_UNANIMOUS_EARLY_STOP = 10; // 最新连续 10 份隔离日志指向同一邮箱时提前结束抽样
 const AUTH_EMAIL_RE = /applyAuthResult:\s*email=([^\s,]+@[^\s,]+)/i;
 const SIMPLE_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -90,24 +89,9 @@ function readLogAuthHint(filePath: string): { email: string; isolatedFileStorage
   }
 }
 
-/** 从投票桶中选出票数最高（平票取最新）的邮箱 */
-function pickMajorityEmail(counts: Map<string, { count: number; firstIndex: number }>): string | undefined {
-  let winner = "";
-  let bestCount = -1;
-  let bestFirst = Infinity;
-  for (const [email, stat] of counts.entries()) {
-    if (stat.count > bestCount || (stat.count === bestCount && stat.firstIndex < bestFirst)) {
-      winner = email;
-      bestCount = stat.count;
-      bestFirst = stat.firstIndex;
-    }
-  }
-  return winner || undefined;
-}
-
 /**
- * 职责：从候选数据目录的普通启动日志（cli.log / log/*.log）只读推断归属 Google 账号邮箱。
- * 思路：抽样最新最多 50 份日志做多数投票（优先采纳明确启用文件隔离存储的日志，免疫 agy 1.5.16~1.5.18 钥匙串回退串号）。
+ * 职责：从候选数据目录的普通启动日志（cli.log / log/*.log）只读推断当前归属 Google 账号邮箱。
+ * 思路：按时间倒序扫描最新最多 50 份日志，优先采纳最新一份启用文件隔离存储的登录邮箱（既免疫 agy 1.5.16~1.5.18 钥匙串回退串号，又在换号后立即生效）；无隔离标记时回退最新非隔离日志。
  * 参数：dirs — 按优先级排列的数据目录列表。
  * 返回值：规范化小写邮箱，无法推断时返回 undefined。
  */
@@ -127,26 +111,14 @@ export function detectAccountEmailFromLogs(dirs: string[]): string | undefined {
         .filter((name) => name.endsWith(".log"))
         .sort((a, b) => b.localeCompare(a))
         .slice(0, 50);
-      const isolatedCounts = new Map<string, { count: number; firstIndex: number }>();
-      const allCounts = new Map<string, { count: number; firstIndex: number }>();
-      for (let i = 0; i < files.length; i += 1) {
-        const hit = readLogAuthHint(path.join(logDir, files[i]));
+      let latestFallbackEmail: string | undefined;
+      for (const file of files) {
+        const hit = readLogAuthHint(path.join(logDir, file));
         if (!hit) continue;
-        const addVote = (map: Map<string, { count: number; firstIndex: number }>) => {
-          const cur = map.get(hit.email);
-          if (cur) cur.count += 1;
-          else map.set(hit.email, { count: 1, firstIndex: i });
-        };
-        addVote(allCounts);
-        if (hit.isolatedFileStorage) {
-          addVote(isolatedCounts);
-          if (isolatedCounts.size === 1 && isolatedCounts.get(hit.email)!.count >= ISOLATED_UNANIMOUS_EARLY_STOP) {
-            break;
-          }
-        }
+        if (hit.isolatedFileStorage) return hit.email;
+        if (!latestFallbackEmail) latestFallbackEmail = hit.email;
       }
-      const winner = pickMajorityEmail(isolatedCounts) ?? pickMajorityEmail(allCounts);
-      if (winner) return winner;
+      if (latestFallbackEmail) return latestFallbackEmail;
     } catch {
       /* 忽略无权限日志目录 */
     }

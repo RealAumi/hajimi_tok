@@ -1,18 +1,24 @@
 /**
- * Input: vitest 断言原语、node:child_process/fs/net/os/path、../server/{app,index} 的手动配额刷新器及 deploy/remote-board/server.mjs。
- * Output: 校验本机手动刷新单飞防重、成功冷却、失败免冷却重试、POST /api/quota/refresh 状态码透传，以及远程看板无凭证指令队列（POST/GET /api/quota/refresh + X-Quota-Refresh-* 捎带头 + refresh-ack）。
- * Pos: 官方周剩本机与远程手动刷新回归测试套件（tests/quotaRefresh.test.ts）。
+ * Input: vitest 断言原语、node:child_process/crypto/fs/net/os/path、../server/{app,index,multiSource,peerLedger,resetStore,sources} 及 deploy/remote-board/{server,peerMerge}.mjs。
+ * Output: 校验官方周剩本机/远程刷新队列、换号最新隔离邮箱识别、100% 满血滑动重置过滤、同账号副机实时配额合入、远程看板单账号顶栏口径与未匹配副机保留回归。
+ * Pos: 官方周剩与多账号配额一致性回归测试套件（tests/quotaRefresh.test.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { spawn, type ChildProcess } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import net, { type AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import type { TelemetryProvider } from "../src/types/telemetry";
 import { createTelemetryHttpServer } from "../server/app";
 import { createManualQuotaRefresher } from "../server/index";
+import { createMultiSourceTelemetryService } from "../server/multiSource";
+import { hashAccountEmail, writePeerLedgersToDir } from "../server/peerLedger";
+import { createResetStore } from "../server/resetStore";
+import { detectAccountEmailFromLogs } from "../server/sources";
 
 const REMOTE_SERVER_SCRIPT = path.resolve(process.cwd(), "deploy", "remote-board", "server.mjs");
 const spawnedProcs: ChildProcess[] = [];
@@ -239,4 +245,157 @@ describe("manual live quota refresh", () => {
     const peerAfter = await fetch(`${base}/api/peer-ledger`, { headers: { "X-Push-Token": "tok" } });
     expect(peerAfter.headers.get("x-quota-refresh-id")).toBeNull();
   }, 20_000);
+
+  it("picks newest isolated login after account switch, skips 100% sliding resets, merges peer liveQuota locally, and keeps single-source remote switcher aligned", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mitok-acct-fix-"));
+    tempDirs.push(tmp);
+
+    // 1. 换号后仅 2 份新隔离日志即可压过 15 份旧隔离日志，同时继续忽略更新的非隔离钥匙串回退日志
+    const logDir = path.join(tmp, "acp", "log");
+    fs.mkdirSync(logDir, { recursive: true });
+    for (let i = 1; i <= 15; i++) {
+      const idx = String(i).padStart(2, "0");
+      fs.writeFileSync(
+        path.join(logDir, `acp-server-20261201_1000${idx}-${i}.log`),
+        "Using file-based token storage\napplyAuthResult: email=old@example.com, authMethod=consumer\n"
+      );
+    }
+    fs.writeFileSync(
+      path.join(logDir, "acp-server-20261203_195800-16.log"),
+      "Using file-based token storage\napplyAuthResult: email=new@example.com, authMethod=consumer\n"
+    );
+    fs.writeFileSync(
+      path.join(logDir, "acp-server-20261203_200500-17.log"),
+      "applyAuthResult: email=keychain-leak@example.com, authMethod=consumer\n"
+    );
+    expect(detectAccountEmailFromLogs([path.join(tmp, "acp")])).toBe("new@example.com");
+
+    // 2. syncFromLiveQuota 遇到 remainingPct === 100 的满血滑动窗口绝不写入假重置；<100 才落盘
+    const resetsFile = path.join(tmp, "resets.json");
+    const store = createResetStore(resetsFile);
+    const nowMs = Date.parse("2026-12-03T14:00:00.000Z");
+    const afterFull = store.syncFromLiveQuota(
+      { "pool:gemini": { remainingPct: 100, resetTime: "2026-12-10T13:59:59Z", updatedAt: "2026-12-03T14:00:00Z" } },
+      nowMs
+    );
+    expect(afterFull).toEqual([]);
+    const afterUsed = store.syncFromLiveQuota(
+      { "pool:gemini": { remainingPct: 83.1, resetTime: "2026-12-10T07:41:50Z", updatedAt: "2026-12-03T14:00:00Z" } },
+      nowMs
+    );
+    expect(afterUsed.map((r) => r.timestamp)).toEqual(["2026-12-03T07:41:50.000Z"]);
+    // 已有旧重置且超过 7 天自然到期后，不再写入冗余的「官方周周期重置」（避免 +3s 抖动切掉首调或截断「全部」池另一活跃池）
+    store.add({ timestamp: "2026-11-24T23:55:17.000Z", pool: "claude", note: "old-claude" });
+    const afterNaturalClaude = store.syncFromLiveQuota(
+      { "pool:claude": { remainingPct: 99.8, resetTime: "2026-12-10T09:34:08Z", updatedAt: "2026-12-03T14:00:00Z" } },
+      nowMs
+    );
+    expect(afterNaturalClaude.filter((r) => r.pool === "claude").map((r) => r.timestamp)).toEqual(["2026-11-24T23:55:17.000Z"]);
+
+    // 3. 本机 multiSource 自动吸收同 accountKey 副机账本的 liveQuota 并同步重置与满额分母
+    const homeDir = path.join(tmp, "home");
+    const t3Root = path.join(homeDir, ".t3", "userdata");
+    const stateRoot = path.join(homeDir, ".hamiji-sta");
+    const hashSelf = crypto.createHash("sha256").update("self_acct").digest("hex");
+    const hashOther = crypto.createHash("sha256").update("other_acct").digest("hex");
+    const selfDir = path.join(t3Root, "providers", "antigravity", hashSelf, "antigravity-acp");
+    const otherDir = path.join(t3Root, "providers", "antigravity", hashOther, "antigravity-acp");
+    fs.mkdirSync(path.join(selfDir, "log"), { recursive: true });
+    fs.mkdirSync(path.join(otherDir, "log"), { recursive: true });
+    fs.writeFileSync(
+      path.join(t3Root, "settings.json"),
+      JSON.stringify({
+        providerInstances: {
+          self_acct: { driver: "antigravity", displayName: "自用" },
+          other_acct: { driver: "antigravity", displayName: "备用" },
+        },
+      })
+    );
+    fs.writeFileSync(
+      path.join(selfDir, "log", "acp-server-20261203_195800-1.log"),
+      "Using file-based token storage\napplyAuthResult: email=new@example.com\n"
+    );
+    fs.writeFileSync(
+      path.join(otherDir, "log", "acp-server-20261203_100000-1.log"),
+      "Using file-based token storage\napplyAuthResult: email=other@example.com\n"
+    );
+    writePeerLedgersToDir(path.join(stateRoot, "peers"), {
+      "office-mac": {
+        schemaVersion: 1,
+        peerId: "office-mac",
+        label: "公司 Mac",
+        revision: "rev1",
+        syncedAt: "2026-12-03T13:55:00.000Z",
+        accounts: [
+          {
+            sourceId: "native",
+            label: "原生",
+            accountKey: hashAccountEmail("new@example.com"),
+            liveQuota: {
+              "pool:gemini": { remainingPct: 83.1, resetTime: "2026-12-10T07:41:50Z", updatedAt: "2026-12-03T13:55:00.000Z" },
+            },
+            conversations: [
+              {
+                conversationId: "peer-conv-1", title: "Peer Conv", firstPromptPreview: "", workspaceUri: "", workspaceName: "公司 Mac", workspacePath: "",
+                parentConversationId: "", nestingDepth: 0, agentName: "", archived: false, status: "done",
+                createdAt: "2026-12-03T10:00:00.000Z", lastModifiedAt: "2026-12-03T10:00:00.000Z",
+                models: ["Gemini 4 Neon (XHigh)"], primaryModel: "Gemini 4 Neon (XHigh)", callCount: 1, stepCount: 1,
+                inputTokens: 1_000_000, cacheReadTokens: 0, outputTokens: 100_000, thinkingTokens: 0, responseTokens: 100_000, totalTokens: 1_100_000,
+                cacheHitRate: 0, peakContextUsed: 1_000_000, latestContextUsed: 1_000_000, contextLimit: 0, totalLatencyMs: 0,
+                estimatedCostUsd: 4.5, cacheSavedUsd: 0, subagentCount: 0, toolUsageCounts: {},
+                steps: [{ callIndex: 0, stepIndex: 0, timestamp: "2026-12-03T10:00:00.000Z", modelId: "gemini-4-neon-xhigh", modelName: "Gemini 4 Neon (XHigh)", inputTokens: 1_000_000, cacheReadTokens: 0, outputTokens: 100_000, thinkingTokens: 0, responseTokens: 100_000, totalTokens: 1_100_000, contextUsed: 1_000_000, contextLimit: 0, latencyMs: 0, ttftMs: 0, toolNames: [], estimatedCostUsd: 4.5, cacheSavedUsd: 0, dataSource: "db" }],
+              },
+            ],
+          },
+        ],
+      },
+    });
+    const svc = createMultiSourceTelemetryService("", undefined, { homeDir, t3UserdataDir: t3Root, stateRootDir: stateRoot });
+    const selfSum = svc.getSummary({ source: "t3:self_acct", cycle: "7d", model: "pool:gemini", nowMs });
+    expect(selfSum.quotaWindow?.windowStart).toBe("2026-12-03T07:41:50.000Z");
+    expect(selfSum.liveQuota?.["pool:gemini"]).toMatchObject({ remainingPct: 83.1, poolCostUsdAtSample: 4.5, poolTokensAtSample: 1_100_000 });
+    expect(selfSum.sources?.find((s) => s.id === "t3:self_acct")?.weeklyQuota?.gemini?.remainingPct).toBe(83.1);
+
+    // 3.1. 全部账号 7d 按各账号独立周期求和，切到「全部账号」时顶栏各源金额零跳变且严格等于全局 KPI
+    const allSum7d = svc.getSummary({ source: "all", cycle: "7d", model: "pool:gemini", nowMs });
+    expect(allSum7d.totals.estimatedCostUsd).toBeCloseTo(selfSum.totals.estimatedCostUsd, 6);
+    expect(allSum7d.sources?.find((s) => s.id === "t3:self_acct")?.estimatedCostUsd).toBeCloseTo(
+      selfSum.sources?.find((s) => s.id === "t3:self_acct")?.estimatedCostUsd ?? -1,
+      6
+    );
+
+    // 4. 远程看板 peerMerge 在单账号视图下仍保留未匹配副机源（不从顶栏消失）
+    const pm = (await import(pathToFileURL(path.resolve(process.cwd(), "deploy", "remote-board", "peerMerge.mjs")).href)) as {
+      mergePeerLedgersIntoSummary: (b: Record<string, unknown>, p: Record<string, unknown>, o?: Record<string, unknown>) => Record<string, unknown>;
+    };
+    const mergedSingle = pm.mergePeerLedgersIntoSummary(
+      {
+        quotaWindow: { mode: "7d", windowStart: "2026-12-01T08:00:00.000Z", windowEnd: "2026-12-08T08:00:00.000Z" },
+        totals: { callCount: 0, totalTokens: 0, estimatedCostUsd: 0 },
+        sources: [{ id: "t3:self", label: "自用", kind: "t3", accountKey: "k-self", estimatedCostUsd: 10, totalTokens: 1000 }],
+        conversations: [], callTimeline: [], dailyTrend: [], byModel: [], byWorkspace: [],
+      },
+      {
+        peers: {
+          "office-mac": {
+            peerId: "office-mac", label: "公司 Mac", syncedAt: "2026-12-03T13:55:00.000Z",
+            accounts: [{
+              sourceId: "native", label: "原生", accountKey: "k-other-peer",
+              weeklyQuota: { gemini: { remainingPct: 83.1, source: "live", updatedAt: "2026-12-03T13:55:00.000Z" } },
+              liveQuota: { "pool:gemini": { remainingPct: 83.1, resetTime: "2026-12-10T07:41:50Z", updatedAt: "2026-12-03T13:55:00.000Z" } },
+              conversations: [{
+                conversationId: "p-only", title: "P", workspaceName: "ws", lastModifiedAt: "2026-12-03T12:00:00.000Z",
+                steps: [{ callIndex: 0, timestamp: "2026-12-03T12:00:00.000Z", modelName: "Gemini 4 Neon (XHigh)", modelId: "neon", inputTokens: 1000, cacheReadTokens: 0, outputTokens: 100, totalTokens: 1100, estimatedCostUsd: 2.5 }],
+              }],
+            }],
+          },
+        },
+      },
+      { sourceParam: "t3:self", model: "pool:gemini", nowMs }
+    ) as { totals: { estimatedCostUsd: number }; sources: Array<{ id: string; estimatedCostUsd: number; weeklyQuota?: { gemini?: { remainingPct: number } } }> };
+    expect(mergedSingle.totals.estimatedCostUsd).toBe(0);
+    const peerCard = mergedSingle.sources.find((s) => s.id === "peer:office-mac:native");
+    expect(peerCard?.estimatedCostUsd).toBe(2.5);
+    expect(peerCard?.weeklyQuota?.gemini?.remainingPct).toBe(83.1);
+  });
 });
