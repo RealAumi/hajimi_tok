@@ -5,7 +5,7 @@
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { Fragment, memo } from "react";
-import { Archive, ArrowDown, ArrowUp, Bot, History } from "lucide-react";
+import { Archive, ArrowDown, ArrowUp, Bot, CornerDownRight, History } from "lucide-react";
 import type { ConversationUsageSummary } from "@/types/telemetry";
 import type { MainConversationGroup } from "@/lib/conversationGroups";
 import {
@@ -438,7 +438,7 @@ export const ConversationDesktopTable = memo(function ConversationDesktopTable({
                     {visibleChildren.map((sub, idx) => {
                       const isLast = idx === visibleChildren.length - 1 && hiddenChildCount === 0;
                       const branchChar = isLast ? "└─" : "├─";
-                      const { isSubagent, label } = resolveChildLabel(sub);
+                      const { isSubagent, isBtw, label } = resolveChildLabel(sub);
                       return (
                         <TableRow
                           key={sub.conversationId}
@@ -450,7 +450,9 @@ export const ConversationDesktopTable = memo(function ConversationDesktopTable({
                               <span className="shrink-0 font-mono text-[var(--theme-text-muted)]">
                                 {branchChar}
                               </span>
-                              {isSubagent ? (
+                              {isBtw ? (
+                                <CornerDownRight className="size-3 shrink-0 text-amber-500" />
+                              ) : isSubagent ? (
                                 <Bot className="size-3 shrink-0 text-violet-500" />
                               ) : (
                                 <History className="size-3 shrink-0 text-sky-500" />

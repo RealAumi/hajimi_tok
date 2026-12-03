@@ -5,7 +5,7 @@
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { useEffect, useMemo, useState } from "react";
-import { AlertCircle, Bot, Loader2, Percent, RefreshCw, Wrench } from "lucide-react";
+import { AlertCircle, Bot, CornerDownRight, Loader2, Percent, RefreshCw, Wrench } from "lucide-react";
 import type { ConversationDetail, StepUsageRecord } from "@/types/telemetry";
 import {
   buildStepCacheRateSeries,
@@ -586,9 +586,19 @@ export function ConversationDetailDialog({
               </Badge>
             )}
             {detail && (detail.nestingDepth > 0 || Boolean(detail.parentConversationId)) && (
-              <Badge className="h-4 bg-violet-600 px-1.5 text-[10px] text-white dark:bg-violet-500">
-                <Bot className="size-3" />
-                {detail.agentName || `L${detail.nestingDepth}`}
+              <Badge
+                className={`h-4 px-1.5 text-[10px] text-white ${
+                  detail.agentName === "btw"
+                    ? "bg-amber-600 dark:bg-amber-500"
+                    : "bg-violet-600 dark:bg-violet-500"
+                }`}
+              >
+                {detail.agentName === "btw" ? (
+                  <CornerDownRight className="size-3" />
+                ) : (
+                  <Bot className="size-3" />
+                )}
+                {detail.agentName === "btw" ? "/btw" : detail.agentName || `L${detail.nestingDepth}`}
               </Badge>
             )}
             {detail?.archived && (

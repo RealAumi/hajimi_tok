@@ -5,7 +5,7 @@
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { memo } from "react";
-import { Archive, Bot, ChevronDown, ChevronRight, History, Network, Workflow } from "lucide-react";
+import { Archive, Bot, ChevronDown, ChevronRight, CornerDownRight, History, Network, Workflow } from "lucide-react";
 import type { ConversationUsageSummary } from "@/types/telemetry";
 import type { MainConversationGroup } from "@/lib/conversationGroups";
 import {
@@ -41,15 +41,25 @@ export function computeSharePercent(value: number, maxValue: number): number {
   return Math.max(3, Math.min(100, (value / maxValue) * 100));
 }
 
-/** 解析子行可读标签（去除无意义的短 UUID 后缀） */
+/** 解析子行可读标签（区分 /btw 旁路、子代理与同线程历史运行，去除无意义短 UUID 后缀） */
 export function resolveChildLabel(
   sub: ConversationUsageSummary
-): { isSubagent: boolean; label: string } {
+): { isSubagent: boolean; isBtw: boolean; label: string } {
   const isSubagent = Boolean(sub.parentConversationId);
-  const label = isSubagent
-    ? sub.agentName || "子代理"
-    : sub.runTitle || `历史运行 ${formatDateTime(sub.lastModifiedAt).slice(5, 16)}`;
-  return { isSubagent, label };
+  const isBtw = isSubagent && sub.agentName === "btw";
+  const hasTopicTitle = Boolean(
+    sub.title && !sub.title.startsWith("会话 ") && !sub.title.includes(" · 子代理 (")
+  );
+  const label = isBtw
+    ? hasTopicTitle
+      ? `/btw · ${sub.title}`
+      : "/btw 旁路"
+    : isSubagent
+      ? sub.agentName === "subagent" && hasTopicTitle
+        ? sub.title
+        : sub.agentName || "子代理"
+      : sub.runTitle || `历史运行 ${formatDateTime(sub.lastModifiedAt).slice(5, 16)}`;
+  return { isSubagent, isBtw, label };
 }
 
 /** Orchestrator 编排模式统一紧凑徽章（主会话列表与详情弹窗共享） */
@@ -97,7 +107,7 @@ export function SwarmBadge({ memberCount = 0 }: { memberCount?: number }) {
   );
 }
 
-/** 紧凑图标化展开徽章（以 History / Bot 图标加计数替代冗长中文说明） */
+/** 紧凑图标化展开徽章（以 History / Bot / CornerDownRight 线性图标加计数区分历史运行、子代理与 /btw 旁路） */
 export function GroupExpandChip({
   group,
   isExpanded,
@@ -107,11 +117,17 @@ export function GroupExpandChip({
   isExpanded: boolean;
   onToggle: () => void;
 }) {
+  const btwCount = group.children.filter(
+    (c) => Boolean(c.parentConversationId) && c.agentName === "btw"
+  ).length;
+  const pureSubCount = Math.max(0, group.subagentChildCount - btwCount);
   const hasRuns = group.siblingRunCount > 1;
-  const hasSubs = group.subagentChildCount > 0;
+  const hasSubs = pureSubCount > 0;
+  const hasBtw = btwCount > 0;
   const tooltipText = [
     hasRuns ? `${group.siblingRunCount} 次同线程运行` : "",
-    hasSubs ? `${group.subagentChildCount} 个子代理` : "",
+    hasSubs ? `${pureSubCount} 个子代理` : "",
+    hasBtw ? `${btwCount} 个 /btw` : "",
   ]
     .filter(Boolean)
     .join(" · ");
@@ -147,7 +163,13 @@ export function GroupExpandChip({
           {hasSubs && (
             <span className="inline-flex items-center gap-0.5 text-violet-600 dark:text-violet-400">
               <Bot className="size-2.5" strokeWidth={isExpanded ? 2.3 : 1.9} />
-              <span>{group.subagentChildCount}</span>
+              <span>{pureSubCount}</span>
+            </span>
+          )}
+          {hasBtw && (
+            <span className="inline-flex items-center gap-0.5 text-amber-600 dark:text-amber-400">
+              <CornerDownRight className="size-2.5" strokeWidth={isExpanded ? 2.3 : 1.9} />
+              <span>{btwCount}</span>
             </span>
           )}
         </button>
@@ -380,7 +402,7 @@ export const ConversationMobileList = memo(function ConversationMobileList({
                 </button>
 
                 {visibleChildren.map((sub) => {
-                  const { isSubagent, label } = resolveChildLabel(sub);
+                  const { isSubagent, isBtw, label } = resolveChildLabel(sub);
                   return (
                     <button
                       key={sub.conversationId}
@@ -389,7 +411,9 @@ export const ConversationMobileList = memo(function ConversationMobileList({
                       className="flex w-full cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left text-[11px] transition-colors active:bg-[var(--theme-row-hover)]"
                     >
                       <div className="flex min-w-0 flex-1 items-center gap-1.5 text-[var(--theme-text-secondary)]">
-                        {isSubagent ? (
+                        {isBtw ? (
+                          <CornerDownRight className="size-3 shrink-0 text-amber-500" />
+                        ) : isSubagent ? (
                           <Bot className="size-3 shrink-0 text-violet-500" />
                         ) : (
                           <History className="size-3 shrink-0 text-sky-500" />

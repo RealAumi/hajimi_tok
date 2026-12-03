@@ -10,7 +10,7 @@
 - `ModelCallChart.tsx`｜单次节点折线（消耗 / 缓存率含冷启动去噪 / TPS，大空窗断线、多系列去重叠面积与模型色彩去重器）
 - `ConversationExplorer.tsx`｜响应式主会话列表调度容器（搜索、Swarm/Orchestrator 执行模式对比快筛条、极简图标筛选、移动端排序条与首屏分页展开）
 - `ConversationDesktopTable.tsx`｜主会话列表桌面端（>=768px）精简 6 列表格（金额深色为主、Token 浅色为辅、Swarm/Orchestrator 编排标、消耗占比条与子行限流展开）
-- `ConversationMobileList.tsx`｜主会话列表移动端（<768px）零横滑紧凑双行视图（金额深色加粗为主、Token 浅色为辅）与共享图标/Swarm/Orchestrator 徽章原语
+- `ConversationMobileList.tsx`｜主会话列表移动端（<768px）零横滑紧凑双行视图（金额深色加粗为主、Token 浅色为辅）与共享图标/Swarm/Orchestrator/`/btw` 旁路徽章原语
 - `ConversationDetailDialog.tsx`｜单会话响应式明细弹窗（移动端 76svh 底部安全抽屉与固定顶栏关闭、2×2 汇总格、Swarm/Orchestrator 标、Top6 可展开工具条、触摸可点多模型分相带与长会话滑块缩放单步缓存率曲线）
 - `ConversationStepList.tsx`｜会话单步明细响应式列表（移动端单层滚动 15 轮首屏卡片流、桌面端零横滑精简表、多模型色点、TTL失效/工具快筛与分页加载）
 - `ResetCalendarPage.tsx`｜`/calendar` 配额重置月历与在线登记页（移动端色点月历 + 点击展开当日明细，支持 SPA 无缝切回主面板）

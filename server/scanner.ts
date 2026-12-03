@@ -583,7 +583,7 @@ export function createTelemetryScanner(
         const dbPath = path.join(convDir, `${id}.db`), jsonlPath = path.join(brainDir, id, ".system_generated", "logs", "transcript.jsonl");
         const pbtxtPath = path.join(dataDir, "annotations", `${id}.pbtxt`), sRow = summaryMap.get(id);
         const t3Link = t3ThreadMap.get(id.toLowerCase());
-        const t3Sig = t3Link ? `${t3Link.t3ThreadId}|${t3Link.t3ThreadTitle}|${t3Link.t3Archived ? 1 : 0}` : "";
+        const t3Sig = t3Link ? `${t3Link.t3ThreadId}|${t3Link.t3ThreadTitle}|${t3Link.t3Archived ? 1 : 0}|${t3Link.parentConversationId ?? ""}|${t3Link.parentRole ?? ""}` : "";
         const fp = `${getFileSig(dbPath)}#${getFileSig(`${dbPath}-wal`)}#${getFileSig(jsonlPath)}#${getFileSig(pbtxtPath)}#${t3Sig}#${sRow ? `${sRow.title ?? ""}|${sRow.step_count ?? 0}|${sRow.last_modified_time ?? ""}|${sRow.workspace_uris ?? ""}|${sRow.status ?? ""}|${sRow.parent_conversation_id ?? ""}` : ""}`;
         const hit = cache.get(id);
         if (!forceRefresh && hit && hit.fingerprint === fp) { trackMode(hit.readMode); conversations.push(hit.detail); continue; }
@@ -652,9 +652,9 @@ export function createTelemetryScanner(
         const latestContextUsed = lastStep ? (lastStep.contextUsed > 0 ? lastStep.contextUsed : lastStep.inputTokens + lastStep.cacheReadTokens) : 0;
         const lastModifiedAt = jsonl.latestAt && jsonl.latestAt > fallbackIso ? jsonl.latestAt : fallbackIso;
         const rawTitle = sRow?.title?.trim() || pbtxt.title || jsonl.firstPromptPreview || `会话 ${id.slice(0, 8)}`;
-        const parentConversationId = sRow?.parent_conversation_id || inheritedParentId;
+        const parentConversationId = sRow?.parent_conversation_id || inheritedParentId || t3Link?.parentConversationId || "";
         const isRootConv = !parentConversationId;
-        const resolvedTitle = isRootConv && t3Link?.t3ThreadTitle ? t3Link.t3ThreadTitle : rawTitle;
+        const resolvedTitle = (isRootConv || Boolean(t3Link?.parentRole)) && t3Link?.t3ThreadTitle ? t3Link.t3ThreadTitle : rawTitle;
         const runTitle =
           isRootConv && t3Link?.t3ThreadTitle && rawTitle !== t3Link.t3ThreadTitle && !rawTitle.startsWith("会话 ")
             ? rawTitle
@@ -665,15 +665,15 @@ export function createTelemetryScanner(
         const detail: ConversationDetail = {
           conversationId: id, title: resolvedTitle,
           firstPromptPreview: jsonl.firstPromptPreview, workspaceUri: ws.workspaceUri, workspaceName: ws.workspaceName, workspacePath: ws.workspacePath,
-          parentConversationId, nestingDepth: Number(sRow?.nesting_depth ?? (parentConversationId ? 1 : 0)),
-          agentName: sRow?.agent_name || (trajectoryType === 22 ? "btw" : ""), archived: pbtxt.archived || Boolean(t3Link?.t3Archived), status: sRow?.status || "unknown",
+          parentConversationId, nestingDepth: Math.max(Number(sRow?.nesting_depth ?? 0), parentConversationId ? 1 : 0),
+          agentName: sRow?.agent_name || (trajectoryType === 22 ? "btw" : t3Link?.parentRole || ""), archived: pbtxt.archived || Boolean(t3Link?.t3Archived), status: sRow?.status || "unknown",
           createdAt: firstOwnAt || steps[0]?.timestamp || lastModifiedAt, lastModifiedAt, models,
           primaryModel: models[0] || jsonl.activeModelFromSettings || "Unknown Model", callCount: steps.length,
           stepCount: Math.max(Number(sRow?.step_count ?? 0), jsonl.maxStepIndex + 1, steps.length),
           inputTokens, cacheReadTokens, outputTokens, thinkingTokens, responseTokens, totalTokens,
           cacheHitRate: promptSum > 0 ? cacheReadTokens / promptSum : 0, peakContextUsed, latestContextUsed, contextLimit,
           totalLatencyMs, estimatedCostUsd, cacheSavedUsd, subagentCount: 0, steps, toolUsageCounts,
-          ...(isRootConv && t3Link?.t3ThreadId ? { t3ThreadId: t3Link.t3ThreadId } : {}),
+          ...((isRootConv || Boolean(t3Link?.parentRole)) && t3Link?.t3ThreadId ? { t3ThreadId: t3Link.t3ThreadId } : {}),
           ...(runTitle ? { runTitle } : {}),
           ...(isOrchestrator ? { orchestrator: true } : {}),
           ...(isSwarm ? { swarm: true } : {}),

@@ -1,7 +1,7 @@
 /**
  * Input: node:crypto、node:fs、node:os、node:path、node:sqlite 与可选 ./scanner 只读快照兜底打开器。
- * Output: 导出 T3ThreadLink、T3ThreadIndex、resolveDefaultT3UserdataDir 与 createT3ThreadIndex，提供零拷贝优先、带指纹与短窗缓存的 T3 线程、标题与归档状态索引。
- * Pos: 服务端 T3 Code 线程归并辅助层，将同一 T3 线程（如定时任务 fresh_session 多次轮转）产生的多个底层会话关联到同一组，还原正式中文标题并同步 T3 侧归档/删除状态。
+ * Output: 导出 T3ThreadLink、T3ThreadIndex、resolveDefaultT3UserdataDir 与 createT3ThreadIndex，提供零拷贝优先、带指纹与短窗缓存的 T3 线程、标题、归档状态及 /btw（sideChat）与委派子线程父级归属索引。
+ * Pos: 服务端 T3 Code 线程归并辅助层，将同一 T3 线程多次轮转会话与 T3 /btw 旁路/委派子线程归属到对应主会话，还原正式中文标题并同步归档/删除状态。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import crypto from "node:crypto";
@@ -11,9 +11,11 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 export interface T3ThreadLink {
-  t3ThreadId: string; // 脱敏短哈希后的 T3 线程分组键（避免暴露本地项目 ID）
+  t3ThreadId: string; // 脱敏短哈希后的归属主线程分组键（/btw 与委派子线程统一指向根主线程）
   t3ThreadTitle: string; // T3 侧正式线程标题（若有效）
   t3Archived: boolean; // T3 侧是否已归档或删除（archived_at / deleted_at 非空）
+  parentConversationId?: string; // 若为 T3 /btw（sideChat）或委派子线程，指向父线程底层 Antigravity 会话 ID
+  parentRole?: "btw" | "subagent"; // T3 侧子线程角色标识（sideChat -> "btw"，delegated -> "subagent"）
 }
 
 type SqliteOpener = (dbPath: string) => {
@@ -27,8 +29,88 @@ export interface T3ThreadIndex {
 
 const PLACEHOLDER_TITLES = new Set(["deleted thread", "new thread", "untitled"]);
 const NATIVE_THREAD_ID_RE = /native-thread:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+const PROVIDER_DRIVER_RE = /^provider-thread:provider:([^:]+):/i;
+const FORK_RUN_ORDINAL_RE = /:ordinal:(\d+)$/;
 const MAX_SNAPSHOT_COPY_BYTES = 32 * 1024 * 1024; // 仅对 <=32MB 的小型无 -shm WAL 库回退临时拷贝，避免复制数百 MB statev2.sqlite 阻塞事件循环
 const WAL_CHURN_DEDUP_MS = 2500; // 同一次多源扫描突发内复用刚加载的索引，防止 T3 持续写 WAL 导致同请求反复重查
+
+interface ParsedThreadMeta {
+  threadId: string;
+  title: string;
+  archived: boolean;
+  activeProviderThreadId: string;
+  parentThreadId: string;
+  parentRole?: "btw" | "subagent";
+  forkOrdinal: number | null;
+}
+
+interface ProviderRunEntry {
+  providerThreadId: string;
+  nativeId: string;
+  firstRunOrdinal: number | null;
+  lastRunOrdinal: number | null;
+  updatedAt: string;
+}
+
+function listTableColumns(
+  db: { prepare(sql: string): { all(): unknown[] } },
+  tableName: string
+): Set<string> {
+  const cols = new Set<string>();
+  try {
+    const colRows = db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{ name?: string | null }>;
+    for (const c of colRows) {
+      if (typeof c.name === "string" && c.name) cols.add(c.name.toLowerCase());
+    }
+  } catch {
+    /* 忽略旧版库或受限连接上的列探测失败 */
+  }
+  return cols;
+}
+
+function toFiniteOrd(raw: unknown): number | null {
+  return typeof raw === "number" && Number.isFinite(raw) ? raw : null;
+}
+
+function isAntigravityDriver(driver: string): boolean {
+  return !driver || driver.toLowerCase() === "antigravity";
+}
+
+/** 为 T3 /btw 或委派子线程解析父线程对应的 Antigravity 底层会话 ID（优先命中 fork 轮次区间，其次最近前序轮次、活跃会话与最新更新时间） */
+function pickParentNativeId(
+  runs: ProviderRunEntry[] | undefined,
+  forkOrdinal: number | null,
+  activeProviderThreadId: string
+): string {
+  if (!runs || runs.length === 0) return "";
+  const compareRecent = (a: ProviderRunEntry, b: ProviderRunEntry) => {
+    const ordDiff = (b.lastRunOrdinal ?? -1) - (a.lastRunOrdinal ?? -1);
+    if (ordDiff !== 0) return ordDiff;
+    return b.updatedAt.localeCompare(a.updatedAt);
+  };
+  if (forkOrdinal !== null) {
+    const exact = runs
+      .filter(
+        (r) =>
+          r.firstRunOrdinal !== null &&
+          r.lastRunOrdinal !== null &&
+          r.firstRunOrdinal <= forkOrdinal &&
+          forkOrdinal <= r.lastRunOrdinal
+      )
+      .sort(compareRecent);
+    if (exact.length > 0) return exact[0].nativeId;
+
+    const preceding = runs
+      .filter((r) => r.lastRunOrdinal !== null && r.lastRunOrdinal <= forkOrdinal)
+      .sort(compareRecent);
+    if (preceding.length > 0) return preceding[0].nativeId;
+  }
+  if (activeProviderThreadId) {
+    const active = runs.find((r) => r.providerThreadId === activeProviderThreadId);
+    if (active) return active.nativeId;
+  }
+  return runs.slice().sort(compareRecent)[0]?.nativeId || "";
+}
 
 /** 解析默认 T3 Code userdata 目录路径 */
 export function resolveDefaultT3UserdataDir(): string {
@@ -146,73 +228,205 @@ export function createT3ThreadIndex(openSqlite: SqliteOpener, t3UserdataDir?: st
           /* 旧版库无 scheduled_tasks 表时忽略 */
         }
 
-        const threadCols = new Set<string>();
+        const threadCols = listTableColumns(opened.db, "orchestration_v2_projection_threads");
+        const ptCols = listTableColumns(opened.db, "orchestration_v2_projection_provider_threads");
+
+        const archivedExpr = threadCols.has("archived_at") ? "archived_at" : "NULL AS archived_at";
+        const deletedExpr = threadCols.has("deleted_at") ? "deleted_at" : "NULL AS deleted_at";
+        const activePtExpr = threadCols.has("active_provider_thread_id")
+          ? "active_provider_thread_id"
+          : "NULL AS active_provider_thread_id";
+        const threadPayloadExpr = threadCols.has("payload_json") ? "payload_json" : "NULL AS payload_json";
+
+        const threadMetaMap = new Map<string, ParsedThreadMeta>();
         try {
-          const colRows = opened.db
-            .prepare("PRAGMA table_info(orchestration_v2_projection_threads)")
-            .all() as Array<{ name?: string | null }>;
-          for (const c of colRows) {
-            if (typeof c.name === "string" && c.name) threadCols.add(c.name.toLowerCase());
+          const tRows = opened.db
+            .prepare(`
+              SELECT thread_id, title, ${archivedExpr}, ${deletedExpr}, ${activePtExpr}, ${threadPayloadExpr}
+              FROM orchestration_v2_projection_threads
+            `)
+            .all() as Array<{
+            thread_id: string | null;
+            title: string | null;
+            archived_at: string | null;
+            deleted_at: string | null;
+            active_provider_thread_id: string | null;
+            payload_json: string | null;
+          }>;
+          for (const tr of tRows) {
+            if (!tr.thread_id) continue;
+            let parentThreadId = "";
+            let parentRole: "btw" | "subagent" | undefined;
+            let forkOrdinal: number | null = null;
+            if (tr.payload_json) {
+              try {
+                const parsed = JSON.parse(tr.payload_json) as {
+                  lineage?: { parentThreadId?: unknown; relationshipToParent?: unknown; sideChat?: unknown };
+                  forkedFrom?: { type?: unknown; runId?: unknown };
+                };
+                const lineage = parsed?.lineage;
+                if (lineage && typeof lineage.parentThreadId === "string" && lineage.parentThreadId.trim()) {
+                  parentThreadId = lineage.parentThreadId.trim();
+                  if (lineage.sideChat === true) {
+                    parentRole = "btw";
+                  } else if (lineage.relationshipToParent === "subagent") {
+                    parentRole = "subagent";
+                  }
+                }
+                if (parsed?.forkedFrom?.type === "run" && typeof parsed.forkedFrom.runId === "string") {
+                  const fm = parsed.forkedFrom.runId.match(FORK_RUN_ORDINAL_RE);
+                  if (fm) forkOrdinal = Number.parseInt(fm[1], 10);
+                }
+              } catch {
+                /* 忽略异常线程 JSON */
+              }
+            }
+            threadMetaMap.set(tr.thread_id, {
+              threadId: tr.thread_id,
+              title: sanitizeTitle(tr.title) || schedTitleByThread.get(tr.thread_id) || "",
+              archived: Boolean(
+                (typeof tr.archived_at === "string" && tr.archived_at.trim()) ||
+                  (typeof tr.deleted_at === "string" && tr.deleted_at.trim())
+              ),
+              activeProviderThreadId: typeof tr.active_provider_thread_id === "string" ? tr.active_provider_thread_id : "",
+              parentThreadId,
+              parentRole,
+              forkOrdinal,
+            });
           }
         } catch {
-          /* 忽略旧版库或受限连接上的列探测失败 */
+          /* 无线程投影表时退化为空表 */
         }
-        const archivedExpr = threadCols.has("archived_at") ? "t.archived_at" : "NULL AS archived_at";
-        const deletedExpr = threadCols.has("deleted_at") ? "t.deleted_at" : "NULL AS deleted_at";
 
-        const rows = opened.db
+        const ptDriverExpr = ptCols.has("driver") ? "driver" : "NULL AS driver";
+        const ptFirstExpr = ptCols.has("first_run_ordinal") ? "first_run_ordinal" : "NULL AS first_run_ordinal";
+        const ptLastExpr = ptCols.has("last_run_ordinal") ? "last_run_ordinal" : "NULL AS last_run_ordinal";
+        const ptUpdatedExpr = ptCols.has("updated_at") ? "updated_at" : "NULL AS updated_at";
+        const ptRows = opened.db
           .prepare(`
-            SELECT pt.provider_thread_id, pt.thread_id, pt.payload_json, t.title, ${archivedExpr}, ${deletedExpr}
-            FROM orchestration_v2_projection_provider_threads pt
-            LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = pt.thread_id
+            SELECT provider_thread_id, thread_id, payload_json, ${ptDriverExpr}, ${ptFirstExpr}, ${ptLastExpr}, ${ptUpdatedExpr}
+            FROM orchestration_v2_projection_provider_threads
           `)
           .all() as Array<{
           provider_thread_id: string | null;
           thread_id: string | null;
           payload_json: string | null;
-          title: string | null;
-          archived_at: string | null;
-          deleted_at: string | null;
+          driver: string | null;
+          first_run_ordinal: number | null;
+          last_run_ordinal: number | null;
+          updated_at: string | null;
         }>;
 
-        const nextMap = new Map<string, T3ThreadLink>();
-        for (const r of rows) {
+        const agyRunsByThread = new Map<string, ProviderRunEntry[]>();
+        const parsedPts: Array<{ threadId: string; nativeId: string; isAgy: boolean }> = [];
+        for (const r of ptRows) {
           if (!r.thread_id) continue;
           let nativeId = "";
+          let driver = typeof r.driver === "string" ? r.driver.trim() : "";
           if (r.payload_json) {
             try {
-              const parsed = JSON.parse(r.payload_json) as { nativeThreadRef?: { nativeId?: unknown } };
+              const parsed = JSON.parse(r.payload_json) as {
+                driver?: unknown;
+                nativeThreadRef?: { driver?: unknown; nativeId?: unknown };
+              };
               if (typeof parsed?.nativeThreadRef?.nativeId === "string") {
                 nativeId = parsed.nativeThreadRef.nativeId.trim();
+              }
+              if (!driver && typeof parsed?.driver === "string") driver = parsed.driver.trim();
+              if (!driver && typeof parsed?.nativeThreadRef?.driver === "string") {
+                driver = parsed.nativeThreadRef.driver.trim();
               }
             } catch {
               /* 忽略异常 JSON */
             }
+          }
+          if (!driver && r.provider_thread_id) {
+            const dm = r.provider_thread_id.match(PROVIDER_DRIVER_RE);
+            if (dm && dm[1]) driver = dm[1];
           }
           if (!nativeId && r.provider_thread_id) {
             const m = r.provider_thread_id.match(NATIVE_THREAD_ID_RE);
             if (m && m[1]) nativeId = m[1];
           }
           if (!nativeId) continue;
+          const isAgy = isAntigravityDriver(driver);
+          parsedPts.push({ threadId: r.thread_id, nativeId, isAgy });
+          if (isAgy) {
+            const list = agyRunsByThread.get(r.thread_id) ?? [];
+            list.push({
+              providerThreadId: r.provider_thread_id || "",
+              nativeId,
+              firstRunOrdinal: toFiniteOrd(r.first_run_ordinal),
+              lastRunOrdinal: toFiniteOrd(r.last_run_ordinal),
+              updatedAt: typeof r.updated_at === "string" ? r.updated_at : "",
+            });
+            agyRunsByThread.set(r.thread_id, list);
+          }
+        }
 
-          const t3ThreadTitle = sanitizeTitle(r.title) || schedTitleByThread.get(r.thread_id) || "";
-          const t3Archived = Boolean(
-            (typeof r.archived_at === "string" && r.archived_at.trim()) ||
-            (typeof r.deleted_at === "string" && r.deleted_at.trim())
-          );
+        const resolveLineageLink = (
+          threadId: string,
+          selfNativeId: string
+        ): { rootThreadId: string; parentConversationId?: string; parentRole?: "btw" | "subagent"; ancestorArchived: boolean } => {
+          const meta = threadMetaMap.get(threadId);
+          if (!meta?.parentRole || !meta.parentThreadId) {
+            return { rootThreadId: threadId, ancestorArchived: false };
+          }
+          let parentConversationId = "";
+          let rootThreadId = threadId;
+          let ancestorArchived = false;
+          let curId = meta.parentThreadId;
+          let curForkOrd = meta.forkOrdinal;
+          const seen = new Set<string>([threadId]);
+          while (curId && !seen.has(curId)) {
+            seen.add(curId);
+            const anc = threadMetaMap.get(curId);
+            if (anc?.archived) ancestorArchived = true;
+            if (!parentConversationId) {
+              const cand = pickParentNativeId(agyRunsByThread.get(curId), curForkOrd, anc?.activeProviderThreadId || "");
+              if (cand && cand.toLowerCase() !== selfNativeId.toLowerCase()) {
+                parentConversationId = cand;
+              }
+            }
+            rootThreadId = curId;
+            if (!anc?.parentRole || !anc.parentThreadId) break;
+            curId = anc.parentThreadId;
+            curForkOrd = anc.forkOrdinal;
+          }
+          if (!parentConversationId) {
+            // 父线程非 Antigravity（例如 Codex 委派）或无原生会话映射时保持独立，避免悬空父指针
+            return { rootThreadId: threadId, ancestorArchived: false };
+          }
+          return { rootThreadId, parentConversationId, parentRole: meta.parentRole, ancestorArchived };
+        };
+
+        const nextMap = new Map<string, T3ThreadLink>();
+        for (const { threadId, nativeId } of parsedPts) {
+          const meta = threadMetaMap.get(threadId);
+          const t3ThreadTitle = meta?.title || schedTitleByThread.get(threadId) || "";
+          const lin = resolveLineageLink(threadId, nativeId);
+          const t3Archived = Boolean(meta?.archived || lin.ancestorArchived);
           const key = nativeId.toLowerCase();
           const prev = nextMap.get(key);
           if (!prev) {
             nextMap.set(key, {
-              t3ThreadId: toOpaqueThreadKey(r.thread_id),
+              t3ThreadId: toOpaqueThreadKey(lin.rootThreadId),
               t3ThreadTitle,
               t3Archived,
+              ...(lin.parentConversationId ? { parentConversationId: lin.parentConversationId } : {}),
+              ...(lin.parentRole ? { parentRole: lin.parentRole } : {}),
             });
           } else {
             nextMap.set(key, {
               t3ThreadId: prev.t3ThreadId,
               t3ThreadTitle: prev.t3ThreadTitle || t3ThreadTitle,
               t3Archived: prev.t3Archived || t3Archived,
+              ...(prev.parentConversationId || lin.parentConversationId
+                ? { parentConversationId: prev.parentConversationId || lin.parentConversationId }
+                : {}),
+              ...(prev.parentRole || lin.parentRole
+                ? { parentRole: prev.parentRole || lin.parentRole }
+                : {}),
             });
           }
         }

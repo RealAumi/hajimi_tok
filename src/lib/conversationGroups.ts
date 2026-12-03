@@ -63,7 +63,7 @@ export function groupByMainConversation(
       bucket = { topRuns: [], subagents: [] };
       bucketMap.set(groupKey, bucket);
     }
-    if (c.conversationId === topConv.conversationId) {
+    if (c.conversationId === topConv.conversationId && !c.parentConversationId) {
       if (!bucket.topRuns.some((x) => x.conversationId === c.conversationId)) {
         bucket.topRuns.push(c);
       }
@@ -76,11 +76,14 @@ export function groupByMainConversation(
   const groups: MainConversationGroup[] = [];
   for (const { topRuns, subagents } of bucketMap.values()) {
     topRuns.sort((a, b) => Date.parse(b.lastModifiedAt) - Date.parse(a.lastModifiedAt));
-    const root = topRuns[0] ?? subagents[0];
+    subagents.sort((a, b) => Date.parse(b.lastModifiedAt) - Date.parse(a.lastModifiedAt));
+    const hasTopRun = topRuns.length > 0;
+    const root = hasTopRun ? topRuns[0] : subagents[0];
     if (!root) continue;
 
-    const siblingRuns = topRuns.slice(1);
-    const children = [...siblingRuns, ...subagents].sort(
+    const siblingRuns = hasTopRun ? topRuns.slice(1) : [];
+    const childSubagents = hasTopRun ? subagents : subagents.slice(1);
+    const children = [...siblingRuns, ...childSubagents].sort(
       (a, b) => Date.parse(b.lastModifiedAt) - Date.parse(a.lastModifiedAt)
     );
     const members = [root, ...children];
@@ -112,8 +115,8 @@ export function groupByMainConversation(
     groups.push({
       root,
       children,
-      siblingRunCount: topRuns.length,
-      subagentChildCount: subagents.length,
+      siblingRunCount: hasTopRun ? topRuns.length : 1,
+      subagentChildCount: childSubagents.length,
       rolledCallCount,
       rolledInputTokens,
       rolledCacheReadTokens,

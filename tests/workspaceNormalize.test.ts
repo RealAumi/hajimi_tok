@@ -16,6 +16,7 @@ import { resolveScanCachePath } from "../server/scanCache";
 import { createT3ThreadIndex } from "../server/t3Threads";
 import { extractTodayCallSummary } from "../src/components/DailyUsageCard";
 import { groupByMainConversation } from "../src/lib/conversationGroups";
+import { resolveChildLabel } from "../src/components/ConversationMobileList";
 
 const createdDirs: string[] = [];
 
@@ -569,5 +570,133 @@ describe("scanner workspace normalization, empty-shell filtering, and cross-sour
     } finally {
       t3Db.close();
     }
+  });
+
+  it("folds T3 /btw (lineage.sideChat=true) into parent thread, preserves title, keeps normal fork & codex-parent standalone", () => {
+    const dataDir = makeTempDir("hajimi-t3-btw-data-");
+    const t3Dir = makeTempDir("hajimi-t3-btw-state-");
+    const mainRun1 = "1111aaaa-1111-4111-8111-111111111111";
+    const mainRun2 = "2222bbbb-2222-4222-8222-222222222222";
+    const btwId = "3333cccc-3333-4333-8333-333333333333";
+    const normalForkId = "4444dddd-4444-4444-8444-444444444444";
+    const codexSubId = "5555eeee-5555-4555-8555-555555555555";
+
+    for (const [id, ts, tok] of [
+      [mainRun1, "2026-12-02T15:15:00Z", 1000],
+      [mainRun2, "2026-12-03T01:00:00Z", 2000],
+      [btwId, "2026-12-03T01:06:00Z", 600],
+      [normalForkId, "2026-12-03T01:02:00Z", 400],
+      [codexSubId, "2026-12-03T01:03:00Z", 300],
+    ] as const) {
+      writeJsonlStep(dataDir, id, ts, tok);
+    }
+
+    const sumDb = new DatabaseSync(path.join(dataDir, "conversation_summaries.db"));
+    createSummaryTable(sumDb);
+    const insSum = sumDb.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
+    insSum.run(mainRun1, "main-run1", 2, "2026-12-02T15:15:00Z", JSON.stringify(["file:///Users/demo/proj"]), "done", "", "", 0);
+    insSum.run(mainRun2, "main-run2", 4, "2026-12-03T01:00:00Z", JSON.stringify(["file:///Users/demo/proj"]), "done", "", "", 0);
+    insSum.run(btwId, "Revising First Vol Promo Video", 3, "2026-12-03T01:06:00Z", JSON.stringify(["file:///Users/demo/proj"]), "done", "", "", 0);
+    insSum.run(normalForkId, "normal-fork-raw", 1, "2026-12-03T01:02:00Z", JSON.stringify(["file:///Users/demo/proj"]), "done", "", "", 0);
+    insSum.run(codexSubId, "codex-sub-raw", 1, "2026-12-03T01:03:00Z", JSON.stringify(["file:///Users/demo/proj"]), "done", "", "", 0);
+    sumDb.close();
+
+    const t3Db = new DatabaseSync(path.join(t3Dir, "statev2.sqlite"));
+    t3Db.exec(`
+      CREATE TABLE orchestration_v2_projection_threads (
+        thread_id TEXT PRIMARY KEY,
+        title TEXT,
+        archived_at TEXT,
+        deleted_at TEXT,
+        active_provider_thread_id TEXT,
+        payload_json TEXT
+      );
+      CREATE TABLE orchestration_v2_projection_provider_threads (
+        provider_thread_id TEXT PRIMARY KEY,
+        thread_id TEXT,
+        driver TEXT,
+        first_run_ordinal INTEGER,
+        last_run_ordinal INTEGER,
+        updated_at TEXT,
+        payload_json TEXT
+      );
+    `);
+    const insT = t3Db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, ?, ?, ?)");
+    const insPt = t3Db.prepare("INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?, ?, ?, ?)");
+
+    insT.run("t-main", "小点表情包｜第二弹与第三弹上架", null, null, `pt:${mainRun2}`, JSON.stringify({
+      lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: "t-main" },
+    }));
+    insT.run("t-btw", "表情串联成20–30秒连贯故事动画", null, null, `pt:${btwId}`, JSON.stringify({
+      lineage: { parentThreadId: "t-main", relationshipToParent: "fork", rootThreadId: "t-main", sideChat: true },
+      forkedFrom: { type: "run", threadId: "t-main", runId: "run:thread:t-main:ordinal:5" },
+    }));
+    insT.run("t-fork", "独立分支会话", null, null, `pt:${normalForkId}`, JSON.stringify({
+      lineage: { parentThreadId: "t-main", relationshipToParent: "fork", rootThreadId: "t-main" },
+    }));
+    insT.run("t-codex", "Codex 主线程", null, null, "pt:codex-root", JSON.stringify({
+      lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: "t-codex" },
+    }));
+    insT.run("t-codex-sub", "跨模型核验子任务", null, null, `pt:${codexSubId}`, JSON.stringify({
+      lineage: { parentThreadId: "t-codex", relationshipToParent: "subagent", rootThreadId: "t-codex" },
+    }));
+
+    insPt.run(`pt:${mainRun1}`, "t-main", "antigravity", 1, 1, "2026-12-02T15:15:00Z", JSON.stringify({ nativeThreadRef: { driver: "antigravity", nativeId: mainRun1 } }));
+    insPt.run(`pt:${mainRun2}`, "t-main", "antigravity", 2, 8, "2026-12-03T01:00:00Z", JSON.stringify({ nativeThreadRef: { driver: "antigravity", nativeId: mainRun2 } }));
+    insPt.run(`pt:${btwId}`, "t-btw", "antigravity", 1, 1, "2026-12-03T01:06:00Z", JSON.stringify({ nativeThreadRef: { driver: "antigravity", nativeId: btwId } }));
+    insPt.run(`pt:${normalForkId}`, "t-fork", "antigravity", 1, 1, "2026-12-03T01:02:00Z", JSON.stringify({ nativeThreadRef: { driver: "antigravity", nativeId: normalForkId } }));
+    insPt.run("pt:codex-root", "t-codex", "codex", 1, 10, "2026-12-03T01:00:00Z", JSON.stringify({ nativeThreadRef: { driver: "codex", nativeId: "01a203d2-dbd0-77c0-9a5f-a305df5cedf8" } }));
+    insPt.run(`pt:${codexSubId}`, "t-codex-sub", "antigravity", 1, 1, "2026-12-03T01:03:00Z", JSON.stringify({ nativeThreadRef: { driver: "antigravity", nativeId: codexSubId } }));
+    t3Db.close();
+
+    const svc = createTelemetryService(dataDir, undefined, { isolated: true, t3UserdataDir: t3Dir });
+    const summary = svc.getSummary({ cycle: "all" });
+    const byId = new Map(summary.conversations.map((c) => [c.conversationId, c]));
+
+    const btw = byId.get(btwId)!;
+    const parent = byId.get(mainRun2)!;
+    expect(btw.parentConversationId).toBe(mainRun2);
+    expect(btw.nestingDepth).toBe(1);
+    expect(btw.agentName).toBe("btw");
+    expect(btw.title).toBe("表情串联成20–30秒连贯故事动画");
+    expect(btw.t3ThreadId).toBe(parent.t3ThreadId);
+
+    // 非 sideChat 的普通 fork 与 Codex 父线程委派子会话保持独立，不产生错误父指针
+    expect(byId.get(normalForkId)?.parentConversationId).toBe("");
+    expect(byId.get(codexSubId)?.parentConversationId).toBe("");
+
+    // 主会话折叠：t-main 合并 mainRun1/mainRun2/btw 为 1 组，外加 t-fork 与 t-codex-sub 共 3 组
+    const groups = groupByMainConversation(summary.conversations);
+    expect(groups).toHaveLength(3);
+    const mainGroup = groups.find((g) => g.root.conversationId === mainRun2)!;
+    expect(mainGroup.siblingRunCount).toBe(2);
+    expect(mainGroup.subagentChildCount).toBe(1);
+    expect(mainGroup.rolledInputTokens).toBe(1000 + 2000 + 600);
+    expect(mainGroup.rolledLastModifiedAt).toBe("2026-12-03T01:06:00.000Z");
+
+    // 即使 direct parent (mainRun2) 不在当前视图而同线程另一轮 (mainRun1) 在视图中，btw 仍按 t3ThreadId 归入主线程且不抢占 root
+    const fallbackGroups = groupByMainConversation([byId.get(mainRun1)!, btw]);
+    expect(fallbackGroups).toHaveLength(1);
+    expect(fallbackGroups[0].root.conversationId).toBe(mainRun1);
+    expect(fallbackGroups[0].subagentChildCount).toBe(1);
+
+    // 孤儿 btw 单独成组时不重复计入自身
+    const orphanGroups = groupByMainConversation([btw]);
+    expect(orphanGroups).toHaveLength(1);
+    expect(orphanGroups[0].children).toHaveLength(0);
+    expect(orphanGroups[0].rolledInputTokens).toBe(600);
+
+    // 调用时间线节点与子行标签正确标识 /btw
+    const btwNode = summary.callTimeline.find((n) => n.conversationId === btwId);
+    expect([btwNode?.rootConversationId, btwNode?.agentName, btwNode?.conversationTitle]).toEqual([
+      mainRun2,
+      "btw",
+      "表情串联成20–30秒连贯故事动画",
+    ]);
+    expect(resolveChildLabel(btw)).toEqual({
+      isSubagent: true,
+      isBtw: true,
+      label: "/btw · 表情串联成20–30秒连贯故事动画",
+    });
   });
 });
