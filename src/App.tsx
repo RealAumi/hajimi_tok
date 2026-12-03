@@ -282,7 +282,8 @@ export function App() {
     [selectedSource, cycle, selectedWorkspace, selectedModel, nodeLimitParam]
   );
 
-  const handleRefreshLiveQuota = useCallback(() => fetchSummary(true), [fetchSummary]);
+  // live-quota.json 已纳入服务端 summaryCache 指纹键，刷新配额无需 refresh=1 清空 500+ 历史会话缓存
+  const handleRefreshLiveQuota = useCallback(() => fetchSummary(false), [fetchSummary]);
 
   // 1.2. 筛选变化即拉取；仅在前台可见且位于主看板时 10 秒轮询，并在 Safari 唤醒/恢复联网时防抖重连
   useEffect(() => {

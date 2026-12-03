@@ -107,6 +107,7 @@ export interface CacheTtlSummary {
 export interface ConversationDetail extends ConversationUsageSummary {
   steps: StepUsageRecord[]; // 按时间/步序排列的推理明细
   toolUsageCounts: Record<string, number>; // 工具调用频次统计
+  groupMembers?: ConversationDetail[]; // 按需附带的同组主会话与子代理/同线程成员明细（仅主会话含子项时返回）
 }
 
 /** 单日/时间桶内按模型维度的消耗与等效费用拆解项 */
@@ -380,7 +381,7 @@ export interface WeeklyQuotaCalibration {
 
 export interface TelemetryProvider {
   getSummary(options?: TelemetryFilterOptions): DashboardSummaryPayload;
-  getConversationDetail(conversationId: string, source?: string): ConversationDetail | null;
+  getConversationDetail(conversationId: string, source?: string, includeGroup?: boolean): ConversationDetail | null;
   getHealth(source?: string): DataSourceHealth;
   getSources?(): DataSourceInfo[];
   getResets?(source?: string): QuotaResetEvent[];

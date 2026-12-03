@@ -483,11 +483,11 @@ export function createTelemetryScanner(
   let lastSummaryMode: "wal-readonly" | "immutable-fallback" | "none" = "none";
 
   return {
-    /**
-     * 职责：执行增量或强制全量扫描。
-     * 参数：forceRefresh — 是否清空缓存强制重读。
-     * 返回值：{ conversations, health, version }。
-     */
+    /** 快速读取仍在新鲜窗口内的内存快照（供详情钻取零阻塞直返，过期或未初始化返回 null）。 */
+    peek(maxAgeMs = 15_000) {
+      return lastSnapshot && Date.now() - lastScanAt < maxAgeMs ? lastSnapshot : null;
+    },
+    /** 执行增量或强制全量扫描（forceRefresh 清空指纹缓存重读）。 */
     scan(forceRefresh = false): { conversations: ConversationDetail[]; health: DataSourceHealth; version: number } {
       const now = Date.now();
       if (!forceRefresh && lastSnapshot && now - lastScanAt < SCAN_TTL_MS) {
@@ -781,7 +781,8 @@ export function createTelemetryScanner(
 
       if (changed) scanVersion++;
       if (diskCache && !hadAnyReadError && (parsedCount > 0 || evicted)) {
-        diskCache.scheduleSave(cache, !hadDiskSeed || parsedCount >= 5);
+        // 仅首次冷建档同步落盘，日常增量（含 Swarm 多子代理并发更新）一律走异步防抖，避免阻塞 HTTP 主线程
+        diskCache.scheduleSave(cache, !hadDiskSeed);
       }
       lastScanAt = hadAnyReadError ? 0 : Date.now();
       lastSnapshot = {

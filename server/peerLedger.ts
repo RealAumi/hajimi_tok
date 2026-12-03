@@ -174,6 +174,9 @@ export function createPeerLedgerScanner(
   let lastSnap: { conversations: ConversationDetail[]; health: DataSourceHealth; version: number } | null = null;
 
   return {
+    peek() {
+      return lastSnap;
+    },
     scan(forceRefresh = false) {
       const { sig, files } = listPeerFilesSignature(peersDir);
       if (lastSnap && !forceRefresh && sig === lastSig) {

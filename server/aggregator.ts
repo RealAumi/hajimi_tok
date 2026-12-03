@@ -42,6 +42,7 @@ import {
   type CacheTtlObservation,
   type StepCacheTtlAnnotation,
 } from "../src/lib/cacheTtl";
+import { attachConversationGroupMembers } from "../src/lib/conversationGroups";
 
 export { matchesModelQuery, resolveQuotaCycleBlocks };
 
@@ -212,7 +213,8 @@ export interface TelemetryServiceOptions {
   expectedAccountEmail?: string; // 可选预期账号邮箱（防 live-quota.json 串号）
   useEnvAnchors?: boolean; // 是否读取环境变量锚点（默认非隔离态启用）
   t3UserdataDir?: string | null; // 可选 T3 userdata 目录（null 表示禁用 statev2 线程归并）
-  scanner?: ReturnType<typeof createTelemetryScanner>; // 可选外部注入扫描器（供多源聚合复用缓存避免重复扫盘）
+  scanner?: Pick<ReturnType<typeof createTelemetryScanner>, "scan"> &
+    Partial<Pick<ReturnType<typeof createTelemetryScanner>, "peek">>; // 可选外部注入扫描器（供多源聚合与单测复用缓存避免重复扫盘）
 }
 
 /**
@@ -721,15 +723,18 @@ export function createTelemetryService(
       return payload;
     },
 
-    /**
-     * 职责：按会话 UUID 查询包含全量推理步的时间线详情。
-     * 参数：conversationId — 会话唯一标识。
-     * 返回值：匹配时返回 ConversationDetail，否则返回 null。
-     */
-    getConversationDetail(conversationId: string): ConversationDetail | null {
-      // 0. 扫描缓存并精确匹配会话 ID
-      const { conversations } = scanner.scan(false);
-      return conversations.find((c) => c.conversationId === conversationId) ?? null;
+    /** 按会话 UUID 查询单步详情（优先命中新鲜内存快照避免全量扫盘；includeGroup=true 时附带同组子代理/同线程成员）。 */
+    getConversationDetail(conversationId: string, _source?: string, includeGroup = false): ConversationDetail | null {
+      const pick = (list: ConversationDetail[]) =>
+        includeGroup
+          ? attachConversationGroupMembers(list, conversationId)
+          : (list.find((c) => c.conversationId === conversationId) ?? null);
+      const peeked = scanner.peek?.();
+      if (peeked) {
+        const hit = pick(peeked.conversations);
+        if (hit) return hit;
+      }
+      return pick(scanner.scan(false).conversations);
     },
 
     /**

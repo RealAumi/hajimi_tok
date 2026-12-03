@@ -4,8 +4,8 @@
 - `pricing.ts`｜Google / Anthropic 官方标准 API 模型单价预设与成本计算
 - `workspaceNormalize.ts`｜git/T3/Swarm 工作树项目归并、未绑定与临时目录合为「临时对话」及无调用空壳会话过滤
 - `t3Threads.ts`｜`~/.t3/userdata/statev2.sqlite` 零拷贝优先只读索引（共享实例 + 短窗复用），关联同 T3 线程多次 `fresh_session` 运行与 T3 `/btw`（`sideChat`）/委派子线程父级归属、还原正式标题并同步 T3 侧归档/删除状态
-- `scanCache.ts`｜扫描结果持久化磁盘索引（`~/.hamiji-sta/scan-cache/*.json.gz`，自动跟踪源码与费率指纹免手工维护，原子落盘与异步防抖）
-- `scanner.ts`｜SQLite 零拷贝优先直读 + 落盘扫描索引 + `transcript.jsonl` 非推理大行快扫 + $O(N)$ 步骤配对（含 `conversation_summaries.db` 指纹复用、`/btw` 与分叉会话继承旧步剥离、工作区归并、T3 线程关联与归档继承、空壳过滤）
+- `scanCache.ts`｜扫描结果持久化磁盘索引（`~/.hamiji-sta/scan-cache/*.json.gz`，自动跟踪源码与费率指纹免手工维护，异步线程池 gzip 压缩防阻塞 HTTP 主线程与 8s 防抖落盘）
+- `scanner.ts`｜SQLite 零拷贝优先直读 + 落盘扫描索引 + `peek()` 新鲜快照零阻塞直返 + `transcript.jsonl` 非推理大行快扫 + $O(N)$ 步骤配对（含 `conversation_summaries.db` 指纹复用、`/btw` 与分叉会话继承旧步剥离、工作区归并、T3 线程关联与归档继承、空壳过滤）
 - `sources.ts`｜本机原生 Antigravity（含 `antigravity-cli`）与 T3 Code 多账号自动发现（16KB 头部快读 + 多数票提前终止）、同 Google 账号无侵入归并与 `live-quota.json` 精准绑定
 - `quotaCycle.ts`｜按配额池切分 5h / 7d 周期与倒计时（含 `WeakMap` 预解析时间戳与分池升序时间线索引）
 - `resetStore.ts`｜合并仓库与远端缓存 `shared-resets.json`、本机重置/校准/实时配额读写，支持从 `live-quota.json` 自动落盘新周期重置与 ETag 静默拉取公共重置表

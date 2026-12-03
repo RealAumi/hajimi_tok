@@ -99,6 +99,7 @@ export interface ConversationStepListProps {
   annotations: StepCacheTtlAnnotation[];
   focusedCallIndex: number | null;
   onClearFocus?: () => void;
+  stepMemberLabels?: string[]; // 同组汇总视图下各步归属成员短标签（主会话 / 子代理角色名）
 }
 
 /**
@@ -113,17 +114,19 @@ export const ConversationStepList = memo(function ConversationStepList({
   annotations,
   focusedCallIndex,
   onClearFocus,
+  stepMemberLabels,
 }: ConversationStepListProps) {
   const [filter, setFilter] = useState<StepFilterMode>("all");
   const [pageSize] = useState(resolveStepPageSize);
   const [visibleLimit, setVisibleLimit] = useState(pageSize);
+  const hasMemberLabels = Boolean(stepMemberLabels && stepMemberLabels.length > 0);
 
   // 0. 切换会话或聚焦指定轮次时重置筛选并确保目标轮次在可见范围内
   const reversedItems = useMemo(() => {
     return steps
-      .map((step, idx) => ({ step, ann: annotations[idx] }))
+      .map((step, idx) => ({ step, ann: annotations[idx], memberLabel: stepMemberLabels?.[idx] }))
       .reverse();
-  }, [steps, annotations]);
+  }, [steps, annotations, stepMemberLabels]);
 
   const { expiredCount, toolStepCount, hasMultipleModels, modelColorByFamily } = useMemo(() => {
     let expired = 0;
@@ -229,7 +232,7 @@ export const ConversationStepList = memo(function ConversationStepList({
           </div>
         ) : (
           <div className="divide-y divide-[var(--theme-border)]">
-            {visibleItems.map(({ step, ann }) => {
+            {visibleItems.map(({ step, ann, memberLabel }) => {
               const badge = resolveStepBadge(ann);
               const isFocused = focusedCallIndex === step.callIndex;
               const promptSum = step.inputTokens + step.cacheReadTokens;
@@ -252,12 +255,24 @@ export const ConversationStepList = memo(function ConversationStepList({
                         : ""
                   }`}
                 >
-                  {/* 第 1 行：轮次 + 时间 + TTL 标 | 金额深色加粗 + 耗时 */}
+                  {/* 第 1 行：轮次 + 归属成员 + 时间 + TTL 标 | 金额深色加粗 + 耗时 */}
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex min-w-0 items-center gap-1.5 font-mono tabular-nums">
                       <span className="font-semibold text-[var(--theme-text)]">
                         #{step.callIndex + 1}
                       </span>
+                      {memberLabel && (
+                        <span
+                          title={memberLabel}
+                          className={`max-w-22 shrink-0 truncate rounded px-1 py-0.2 font-sans text-[9.5px] font-medium ${
+                            memberLabel === "主会话"
+                              ? "bg-[var(--theme-surface-elevated)] text-[var(--theme-text-secondary)]"
+                              : "bg-violet-500/12 text-violet-700 dark:bg-violet-500/20 dark:text-violet-300"
+                          }`}
+                        >
+                          {memberLabel}
+                        </span>
+                      )}
                       <span className="text-[10.5px] text-[var(--theme-text-muted)]">
                         {formatDateTime(step.timestamp)}
                       </span>
@@ -385,6 +400,7 @@ export const ConversationStepList = memo(function ConversationStepList({
           <TableHeader className="sticky top-0 z-10 bg-[var(--theme-surface-elevated)]">
             <TableRow className="border-[var(--theme-border)] bg-[var(--theme-surface-elevated)] hover:bg-[var(--theme-surface-elevated)]">
               <TableHead className="h-8 text-[11px]">轮次 ↓</TableHead>
+              {hasMemberLabels && <TableHead className="h-8 text-[11px]">成员</TableHead>}
               <TableHead className="h-8 text-[11px]">时间</TableHead>
               {hasMultipleModels && <TableHead className="h-8 text-[11px]">模型</TableHead>}
               <TableHead className="h-8 text-right text-[11px]">新增</TableHead>
@@ -397,7 +413,7 @@ export const ConversationStepList = memo(function ConversationStepList({
             </TableRow>
           </TableHeader>
           <TableBody>
-            {visibleItems.map(({ step, ann }) => {
+            {visibleItems.map(({ step, ann, memberLabel }) => {
               const badge = resolveStepBadge(ann);
               const isFocused = focusedCallIndex === step.callIndex;
               const tools = summarizeStepTools(step.toolNames);
@@ -419,6 +435,20 @@ export const ConversationStepList = memo(function ConversationStepList({
                   >
                     #{step.callIndex + 1}
                   </TableCell>
+                  {hasMemberLabels && (
+                    <TableCell className="max-w-28 py-1.5">
+                      <span
+                        title={memberLabel}
+                        className={`inline-block max-w-24 truncate rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                          memberLabel === "主会话"
+                            ? "bg-[var(--theme-surface-elevated)] text-[var(--theme-text-secondary)]"
+                            : "bg-violet-500/12 text-violet-700 dark:bg-violet-500/20 dark:text-violet-300"
+                        }`}
+                      >
+                        {memberLabel}
+                      </span>
+                    </TableCell>
+                  )}
                   <TableCell className="py-1.5 font-mono text-[11px] text-[var(--theme-text-muted)] tabular-nums">
                     <div className="flex items-center gap-1.5 whitespace-nowrap">
                       <span>{formatDateTime(step.timestamp)}</span>

@@ -1,10 +1,11 @@
 /**
- * Input: @/types/telemetry 的 ConversationUsageSummary 类型契约。
- * Output: 导出 MainConversationGroup 接口与 groupByMainConversation 纯聚合函数（合并子代理与同一 T3 线程的多次运行会话）。
- * Pos: 主会话表格前端分组聚合层，被 ConversationExplorer 与单元测试共享。
+ * Input: @/types/telemetry 的 ConversationUsageSummary/ConversationDetail 类型契约与 @/lib/cacheTtl 单步 TTL 分析器。
+ * Output: 导出 MainConversationGroup、groupByMainConversation、attachConversationGroupMembers、resolveGroupMemberLabel 与 buildCombinedConversationView（前后端共享主会话+子代理归并逻辑）。
+ * Pos: 主会话列表与会话详情弹窗共享的分组聚合层，保障列表轮数/成本与详情弹窗 100% 口径一致。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
-import type { ConversationUsageSummary } from "@/types/telemetry";
+import type { ConversationDetail, ConversationUsageSummary, StepUsageRecord } from "../types/telemetry";
+import { analyzeStepCacheTtl, type StepCacheTtlAnnotation } from "./cacheTtl";
 
 /** 合并了同线程多次运行与全部下属 Subagent 消耗后的顶层主会话聚合节点 */
 export interface MainConversationGroup {
@@ -130,4 +131,215 @@ export function groupByMainConversation(
   }
 
   return groups;
+}
+
+/** 构造同组内成员的紧凑展示短标签（主会话 / /btw / 子代理角色名 / 历史运行） */
+export function resolveGroupMemberLabel(
+  member: ConversationUsageSummary,
+  root: ConversationUsageSummary
+): string {
+  if (member.conversationId === root.conversationId) return "主会话";
+  if (member.agentName === "btw") return "/btw";
+  if (member.agentName) return member.agentName;
+  if (!member.parentConversationId && member.t3ThreadId) {
+    return member.runTitle || `运行 ${member.conversationId.slice(0, 6)}`;
+  }
+  const suffixMatch = member.title.match(/子代理\s*\(([^)]+)\)/);
+  if (suffixMatch?.[1]) return suffixMatch[1];
+  return member.conversationId.slice(0, 8);
+}
+
+/**
+ * 职责：从全量会话快照中为目标主会话收集同组全部成员（主会话 + 全部子代理 + 同 T3 线程历史运行），与 groupByMainConversation 口径 100% 一致。
+ * 思路：叶子子代理（有父级且无下属）保持单成员直返；顶层主会话或含子代理的节点附带去重排序后的 groupMembers。
+ */
+export function attachConversationGroupMembers(
+  conversations: ConversationDetail[],
+  conversationId: string
+): ConversationDetail | null {
+  const byId = new Map<string, ConversationDetail>();
+  for (const c of conversations) byId.set(c.conversationId, c);
+  const target = byId.get(conversationId);
+  if (!target) return null;
+
+  const resolveTop = (conv: ConversationDetail): ConversationDetail => {
+    let cur = conv;
+    const seen = new Set<string>([cur.conversationId]);
+    while (cur.parentConversationId && byId.has(cur.parentConversationId)) {
+      if (seen.has(cur.parentConversationId)) break;
+      seen.add(cur.parentConversationId);
+      cur = byId.get(cur.parentConversationId)!;
+    }
+    return cur;
+  };
+
+  const hasDirectChild = conversations.some((c) => c.parentConversationId === target.conversationId);
+  // 明确点开无下属的叶子子代理时仅展示该子代理本身，不强行切回父组
+  if (target.parentConversationId && !hasDirectChild) return target;
+
+  let members: ConversationDetail[];
+  if (!target.parentConversationId) {
+    const targetKey = target.t3ThreadId ? `t3:${target.t3ThreadId}` : `conv:${target.conversationId}`;
+    members = conversations.filter((c) => {
+      const top = resolveTop(c);
+      const key = top.t3ThreadId ? `t3:${top.t3ThreadId}` : `conv:${top.conversationId}`;
+      return key === targetKey;
+    });
+  } else {
+    // 中间层代理：收集自身与全部递归子孙
+    const isDescendant = (conv: ConversationDetail): boolean => {
+      let cur = conv;
+      const seen = new Set<string>([cur.conversationId]);
+      while (cur.parentConversationId && byId.has(cur.parentConversationId)) {
+        if (cur.parentConversationId === target.conversationId) return true;
+        if (seen.has(cur.parentConversationId)) break;
+        seen.add(cur.parentConversationId);
+        cur = byId.get(cur.parentConversationId)!;
+      }
+      return false;
+    };
+    members = conversations.filter((c) => c.conversationId === target.conversationId || isDescendant(c));
+  }
+
+  if (members.length <= 1) return target;
+
+  const others = members
+    .filter((m) => m.conversationId !== target.conversationId)
+    .sort((a, b) => Date.parse(b.lastModifiedAt) - Date.parse(a.lastModifiedAt));
+  return { ...target, groupMembers: [target, ...others] };
+}
+
+/**
+ * 职责：将同组多个成员会话合并为统一「全部」视图（逐成员独立计算缓存 TTL 标注，再按时间轴稳定归并重编号，避免并发子代理交错产生误判掉缓存红点）。
+ */
+export function buildCombinedConversationView(
+  root: ConversationDetail,
+  members: ConversationDetail[]
+): {
+  detail: ConversationDetail;
+  annotations: StepCacheTtlAnnotation[];
+  ttlSummary: ReturnType<typeof analyzeStepCacheTtl>["summary"];
+  memberLabels: string[];
+} {
+  type TaggedStep = {
+    step: StepUsageRecord;
+    ann: StepCacheTtlAnnotation;
+    memberLabel: string;
+    memberOrder: number;
+    tsMs: number;
+    origIdx: number;
+  };
+  const tagged: TaggedStep[] = [];
+  const toolUsageCounts: Record<string, number> = {};
+  const modelTotals = new Map<string, number>();
+
+  let inputTokens = 0, cacheReadTokens = 0, outputTokens = 0, thinkingTokens = 0, responseTokens = 0;
+  let totalTokens = 0, totalLatencyMs = 0, estimatedCostUsd = 0, cacheSavedUsd = 0;
+  let peakContextUsed = 0, contextLimit = root.contextLimit;
+  let sampleCount = 0, expiredCount = 0;
+  let maxKeptGapMs: number | null = null, minExpiredGapMs: number | null = null;
+  let lastEventKind: "kept" | "expired" | null = null, lastEventGapMs: number | null = null, lastEventAt = "";
+  const expiredGaps: number[] = [];
+
+  members.forEach((member, memberOrder) => {
+    const label = resolveGroupMemberLabel(member, root);
+    const analysis = analyzeStepCacheTtl(member.steps, false);
+    const s = analysis.summary;
+    sampleCount += s.sampleCount;
+    expiredCount += s.expiredCount;
+    if (s.maxKeptGapMs !== null && (maxKeptGapMs === null || s.maxKeptGapMs > maxKeptGapMs)) {
+      maxKeptGapMs = s.maxKeptGapMs;
+    }
+    if (s.minExpiredGapMs !== null && (minExpiredGapMs === null || s.minExpiredGapMs < minExpiredGapMs)) {
+      minExpiredGapMs = s.minExpiredGapMs;
+    }
+    if (s.lastEventKind && (!lastEventAt || s.lastEventAt > lastEventAt)) {
+      lastEventKind = s.lastEventKind;
+      lastEventGapMs = s.lastEventGapMs;
+      lastEventAt = s.lastEventAt;
+    }
+    member.steps.forEach((step, origIdx) => {
+      const ann = analysis.annotations[origIdx] ?? { gapMs: null, modelSwitched: false, status: "normal" as const };
+      if (ann.status === "expired" && ann.gapMs !== null) expiredGaps.push(ann.gapMs);
+      const ts = Date.parse(step.timestamp);
+      tagged.push({
+        step,
+        ann,
+        memberLabel: label,
+        memberOrder,
+        tsMs: Number.isFinite(ts) ? ts : 0,
+        origIdx,
+      });
+    });
+
+    inputTokens += member.inputTokens;
+    cacheReadTokens += member.cacheReadTokens;
+    outputTokens += member.outputTokens;
+    thinkingTokens += member.thinkingTokens;
+    responseTokens += member.responseTokens;
+    totalTokens += member.totalTokens;
+    totalLatencyMs += member.totalLatencyMs;
+    estimatedCostUsd += member.estimatedCostUsd;
+    cacheSavedUsd += member.cacheSavedUsd;
+    if (member.peakContextUsed > peakContextUsed) peakContextUsed = member.peakContextUsed;
+    if (member.contextLimit > contextLimit) contextLimit = member.contextLimit;
+    for (const [tool, cnt] of Object.entries(member.toolUsageCounts)) {
+      toolUsageCounts[tool] = (toolUsageCounts[tool] ?? 0) + cnt;
+    }
+    for (const step of member.steps) {
+      if (step.modelName) modelTotals.set(step.modelName, (modelTotals.get(step.modelName) ?? 0) + step.totalTokens);
+    }
+  });
+
+  tagged.sort((a, b) => a.tsMs - b.tsMs || a.memberOrder - b.memberOrder || a.origIdx - b.origIdx);
+  const steps: StepUsageRecord[] = [];
+  const annotations: StepCacheTtlAnnotation[] = [];
+  const memberLabels: string[] = [];
+  tagged.forEach((item, idx) => {
+    steps.push({ ...item.step, callIndex: idx });
+    annotations.push(item.ann);
+    memberLabels.push(item.memberLabel);
+  });
+
+  const models = [...modelTotals.entries()].sort((a, b) => b[1] - a[1]).map(([m]) => m);
+  const promptSum = inputTokens + cacheReadTokens;
+  expiredGaps.sort((a, b) => a - b);
+  const medianExpiredGapMs =
+    expiredGaps.length > 0 ? expiredGaps[Math.floor((expiredGaps.length - 1) / 2)] : null;
+
+  return {
+    detail: {
+      ...root,
+      models: models.length > 0 ? models : root.models,
+      primaryModel: models[0] || root.primaryModel,
+      callCount: steps.length,
+      inputTokens,
+      cacheReadTokens,
+      outputTokens,
+      thinkingTokens,
+      responseTokens,
+      totalTokens,
+      cacheHitRate: promptSum > 0 ? cacheReadTokens / promptSum : 0,
+      peakContextUsed,
+      latestContextUsed: root.latestContextUsed ?? peakContextUsed,
+      contextLimit,
+      totalLatencyMs,
+      estimatedCostUsd,
+      cacheSavedUsd,
+      steps,
+      toolUsageCounts,
+    },
+    annotations,
+    ttlSummary: {
+      sampleCount,
+      expiredCount,
+      maxKeptGapMs,
+      minExpiredGapMs,
+      medianExpiredGapMs,
+      lastEventKind,
+      lastEventGapMs,
+      lastEventAt,
+    },
+    memberLabels,
+  };
 }

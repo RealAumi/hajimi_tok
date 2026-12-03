@@ -29,7 +29,7 @@ export interface PersistentScanCache {
   flushSync(): void;
 }
 
-const SAVE_DEBOUNCE_MS = 1500; // 常驻增量更新防抖延迟，避免阻塞 HTTP 响应
+const SAVE_DEBOUNCE_MS = 8000; // 常驻增量更新防抖延迟（8s），避免 Swarm 高频写入时反复全量序列化 30MB+ 缓存
 const PARSER_FILES = [
   "scanner.ts",
   "protobuf.ts",
@@ -81,12 +81,12 @@ export function resolveScanCachePath(stateRootDir: string, dataDir: string): str
   return path.join(stateRootDir, "scan-cache", `${hash}.json.gz`);
 }
 
-function serializePayload(
+function buildPayloadJson(
   resolvedDir: string,
   codeSig: string,
   pricingSig: string,
   entries: Map<string, PersistedScanEntry>
-): Buffer {
+): string {
   const record: Record<string, PersistedScanEntry> = {};
   for (const [k, v] of entries.entries()) record[k] = v;
   const fileObj: PersistedScanCacheFile = {
@@ -95,7 +95,22 @@ function serializePayload(
     dataDir: resolvedDir,
     entries: record,
   };
-  return zlib.gzipSync(JSON.stringify(fileObj), { level: 1 });
+  return JSON.stringify(fileObj);
+}
+
+function serializePayload(
+  resolvedDir: string,
+  codeSig: string,
+  pricingSig: string,
+  entries: Map<string, PersistedScanEntry>
+): Buffer {
+  return zlib.gzipSync(buildPayloadJson(resolvedDir, codeSig, pricingSig, entries), { level: 1 });
+}
+
+function gzipAsync(input: string): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    zlib.gzip(input, { level: 1 }, (err, buf) => (err ? reject(err) : resolve(buf)));
+  });
 }
 
 function writeAtomicSync(targetPath: string, buf: Buffer): void {
@@ -144,6 +159,32 @@ export function createPersistentScanCache(
   const pricingSig = computePricingSig(rates);
   let pendingSnapshot: Map<string, PersistedScanEntry> | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let asyncSaving = false;
+
+  const drainAsyncSave = () => {
+    if (asyncSaving || !pendingSnapshot) return;
+    const snap = pendingSnapshot;
+    pendingSnapshot = null;
+    pendingExitFlushers.delete(flushSync);
+    asyncSaving = true;
+    void (async () => {
+      try {
+        const buf = await gzipAsync(buildPayloadJson(resolvedDir, codeSig, pricingSig, snap));
+        await writeAtomicAsync(cachePath, buf);
+      } catch {
+        /* 后台落盘失败静默忽略，下次增量扫描自动重试 */
+      } finally {
+        asyncSaving = false;
+        if (pendingSnapshot && !timer) {
+          timer = setTimeout(() => {
+            timer = null;
+            drainAsyncSave();
+          }, SAVE_DEBOUNCE_MS);
+          timer.unref();
+        }
+      }
+    })();
+  };
 
   const flushSync = () => {
     if (timer) {
@@ -202,16 +243,7 @@ export function createPersistentScanCache(
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => {
         timer = null;
-        if (!pendingSnapshot) return;
-        const snap = pendingSnapshot;
-        pendingSnapshot = null;
-        pendingExitFlushers.delete(flushSync);
-        try {
-          const buf = serializePayload(resolvedDir, codeSig, pricingSig, snap);
-          void writeAtomicAsync(cachePath, buf);
-        } catch {
-          /* ignore */
-        }
+        drainAsyncSave();
       }, SAVE_DEBOUNCE_MS);
       timer.unref();
     },

@@ -7,7 +7,7 @@
 - `format.ts`｜数值/时间格式化、今日摘要提取、周满额反算与重置日历生成
 - `useWeeklyCalibration.ts`｜周配额剩余 `%` 抗瞬断同步、只读云端镜像实时快照跟随、按池隔离防抖写回与卸载立即刷盘 Hook
 - `cacheTtl.ts`｜前后端共享的实测缓存 TTL 衰减、压缩剔除、折线节点缓存归因与距上步间隔解析及热冷态推算
-- `conversationGroups.ts`｜主会话表格分组聚合（递归折叠子代理与同一 T3 线程的多次运行）
+- `conversationGroups.ts`｜主会话表格与详情弹窗共享分组聚合（递归折叠子代理与同一 T3 线程的多次运行、详情 `groupMembers` 组装与逐成员独立 TTL 归并视图）
 - `chartPath.ts`｜基于 Fritsch-Carlson 单调三次贝塞尔插值的平滑 SVG 曲线与面积路径生成器
 - `modelStyle.ts`｜全局共享的模型紧凑短名解析、联动 `--theme-chart-1..8` 主题色盘的系列配色与同图防撞色去重器
 - `theme.ts`｜经典原版（默认亮色）+ 7 套视觉主题预设（清灰晴蓝 Tremor / 极简黑白 / 东京夜幕 / 暖陶纸感 / 星云紫 / 北欧霜蓝 / 终端绿）、即时 localStorage 持久化、bfcache 回同步与旧预设迁移钩子

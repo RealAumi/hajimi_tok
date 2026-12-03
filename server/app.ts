@@ -666,7 +666,9 @@ export function createTelemetryHttpServer(
           return;
         }
         const conversationId = decodeURIComponent(rawId);
-        const detail = provider.getConversationDetail(conversationId, sourceParam);
+        const includeGroup =
+          url.searchParams.get("includeGroup") === "1" || url.searchParams.get("includeGroup") === "true";
+        const detail = provider.getConversationDetail(conversationId, sourceParam, includeGroup);
         if (!detail) {
           replyJson(404, { error: "Conversation not found" });
           return;

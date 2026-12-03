@@ -97,6 +97,16 @@ function combineScanners(
   let lastCombined: ReturnType<TelemetryScannerInstance["scan"]> | null = null;
 
   return {
+    peek(maxAgeMs = 15_000) {
+      if (!lastCombined) return null;
+      const parts: string[] = [];
+      for (const item of items) {
+        const snap = item.scanner.peek?.(maxAgeMs);
+        if (!snap) return null;
+        parts.push(`${item.key}:${snap.version}`);
+      }
+      return parts.join("|") === compositeSig ? lastCombined : null;
+    },
     scan(forceRefresh = false) {
       const snaps = items.map((item) => ({ item, snap: item.scanner.scan(forceRefresh) }));
       const nextSig = snaps.map((x) => `${x.item.key}:${x.snap.version}`).join("|");
@@ -198,6 +208,10 @@ function createTaggedScanner(
   let lastVersion = -1;
   let cachedTagged: ReturnType<TelemetryScannerInstance["scan"]> | null = null;
   return {
+    peek(maxAgeMs = 15_000) {
+      const snap = scanner.peek?.(maxAgeMs);
+      return cachedTagged && snap && snap.version === lastVersion ? cachedTagged : null;
+    },
     scan(forceRefresh = false) {
       const snap = scanner.scan(forceRefresh);
       if (cachedTagged && !forceRefresh && snap.version === lastVersion) {
@@ -637,17 +651,20 @@ export function createMultiSourceTelemetryService(
       return assembled;
     },
 
-    getConversationDetail(conversationId: string, source?: string): ConversationDetail | null {
+    getConversationDetail(conversationId: string, source?: string, includeGroup = false): ConversationDetail | null {
       const trimmed = source?.trim();
       if (trimmed && trimmed !== "all") {
         const hit = entryById.get(trimmed);
         if (hit) {
-          const detail = hit.provider.getConversationDetail(conversationId);
+          const detail = hit.provider.getConversationDetail(conversationId, undefined, includeGroup);
           if (detail) return detail;
         }
+      } else {
+        const mergedHit = mergedProvider.getConversationDetail(conversationId, undefined, includeGroup);
+        if (mergedHit) return mergedHit;
       }
       for (const entry of entries) {
-        const detail = entry.provider.getConversationDetail(conversationId);
+        const detail = entry.provider.getConversationDetail(conversationId, undefined, includeGroup);
         if (detail) return detail;
       }
       return null;

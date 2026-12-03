@@ -15,7 +15,7 @@ import { createTelemetryScanner, parseWorkspaceUris, TEMP_CHAT_WORKSPACE } from 
 import { resolveScanCachePath } from "../server/scanCache";
 import { createT3ThreadIndex } from "../server/t3Threads";
 import { extractTodayCallSummary } from "../src/components/DailyUsageCard";
-import { groupByMainConversation } from "../src/lib/conversationGroups";
+import { buildCombinedConversationView, groupByMainConversation } from "../src/lib/conversationGroups";
 import { resolveChildLabel } from "../src/components/ConversationMobileList";
 
 const createdDirs: string[] = [];
@@ -722,5 +722,40 @@ describe("scanner workspace normalization, empty-shell filtering, and cross-sour
       isBtw: true,
       label: "/btw · 表情串联成20–30秒连贯故事动画",
     });
+
+    // includeGroup=true 时主会话返回完整同组 groupMembers（轮数/Token 与列表一致），叶子子代理保持独立
+    const parentWithGroup = svc.getConversationDetail(mainRun2, undefined, true)!;
+    expect(parentWithGroup.groupMembers?.map((m) => m.conversationId).sort()).toEqual(
+      [mainRun1, mainRun2, btwId].sort()
+    );
+    expect(svc.getConversationDetail(btwId, undefined, true)?.groupMembers).toBeUndefined();
+
+    const combined = buildCombinedConversationView(parentWithGroup, parentWithGroup.groupMembers!);
+    expect(combined.detail.steps).toHaveLength(3);
+    expect(combined.detail.inputTokens).toBe(1000 + 2000 + 600);
+    expect(combined.memberLabels).toContain("主会话");
+    expect(combined.memberLabels).toContain("/btw");
+    expect(combined.annotations.every((a) => a.status !== "expired" && a.status !== "compacted")).toBe(true);
+  });
+
+  it("serves getConversationDetail from scanner.peek() without re-scanning when cache is fresh", () => {
+    const dataDir = makeTempDir("hajimi-peek-");
+    const convId = "34343434-3434-4343-8343-343434343434";
+    writeJsonlStep(dataDir, convId, "2026-12-03T10:00:00Z", 5000);
+    const scanner = createTelemetryScanner(dataDir, undefined, null);
+    let scanCalls = 0;
+    const wrapped = {
+      peek: (maxAgeMs?: number) => scanner.peek(maxAgeMs),
+      scan: (force?: boolean) => {
+        scanCalls += 1;
+        return scanner.scan(force);
+      },
+    };
+    const svc = createTelemetryService(undefined, undefined, { isolated: true, scanner: wrapped });
+    expect(svc.getSummary({ cycle: "all" }).conversations).toHaveLength(1);
+    expect(scanCalls).toBe(1);
+    // 命中 peek() 新鲜快照，不触发全量重扫
+    expect(svc.getConversationDetail(convId, undefined, true)?.inputTokens).toBe(5000);
+    expect(scanCalls).toBe(1);
   });
 });
