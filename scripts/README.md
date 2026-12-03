@@ -5,7 +5,7 @@
 - `service.mjs`｜macOS `launchd` 常驻服务管理（`install / restart / stop / status`，含 PATH/HOME 与守护策略退订开关持久写入 plist、旧 plist 迁移与可选 `statusLine` / 400K 压缩 Hook 注册）
 - `update.mjs`｜手动与常驻后台共用自更新脚本（进程锁、干净工作区校验、`git fetch` + `pull --ff-only`、`.git/mitok-last-build-head` 陈旧构建兜底补编、按需 `npm ci` + `build` 失败自动回滚 `reset --hard` 与依赖、XML 反转义 plist 识别、重启常驻与可选仓库外 `~/.config/mitok/post-update.sh` 远程同步钩子）
 - `statusline-bridge.mjs`｜可选 `agy` CLI 官方 `statusLine` 配额桥接（支持 `--install` 无侵入升级旧 Node 路径并拒绝覆盖自定义包装命令，及 `--login` 多账号隔离周剩同步与退出码校验）
-- `compact-reminder-hook.mjs`｜Antigravity 全局 400K 上下文 `/compact` 软提醒 Hook（`PreInvocation` + `Stop` 单次兜底、纯裸 `/compact` 代码块防桌面端粘贴漏触发斜杠菜单、遗留旧脚本自迁移、配置与运行日志体检 `--status`，拒绝覆盖含 shell 串接符的自定义包装命令）
+- `compact-reminder-hook.mjs`｜Antigravity 全局 400K 上下文 `/compact` 轻量软提醒 Hook（`PreInvocation` + `Stop` 单次兜底、1 行素色引用 + 单行裸 `/compact` 复制框防桌面端粘贴漏触发斜杠菜单、遗留旧脚本自迁移、配置与运行日志体检 `--status`，拒绝覆盖含 shell 串接符的自定义包装命令）
 - `remote-push.mjs`｜通用脱敏本机双向增量同步守护脚本（串行 `setTimeout` 轮询防重入、`POLL_MS` 有限数校验、视图删除字段显式置 `null`、按会话 Delta Pull 增量拉回副机账本至 `~/.hamiji-sta/peers`，并响应云端捎带的远程配额刷新指令触发本机刷新后回执）
 - `peer-push.mjs`｜副机（如公司 Mac）脱敏账本真增量同步与定时安装 CLI（默认 14 天窗口、参数有限数校验、配额清空增量置 `null`、保留 `PEER_TARGET_SOURCE` 等自定义键、`--no-warnings` + XML 转义 plist 与卸载轮询）
 - `remote-setup.mjs`｜自托管远程看板交互引导与部署 CLI（GCP Cloud Run 经 `0600` 临时 YAML `--env-vars-file` 传密、可选 `COOKIE_NAME` 透传与日志脱敏、VPS POSIX 单引号转义与 `-` 主机拦截、`post-update.sh` 死锁回收与 `dist/` + `deploy/remote-board/` NUL 安全哈希、XML 转义 plist 与卸载轮询、macOS 签名 iOS 快捷指令）

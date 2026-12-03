@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Input: Antigravity PreInvocation / Stop Hook stdin JSON（含 hookEventName、transcriptPath、modelName 等），或命令行参数 --install / --auto-install / --uninstall / --status。
- * Output: 上下文 Prompt（input_tokens + cache_read_tokens）在当前压缩周期首次达到 400K 时，通过 PreInvocation 注入纯 systemMessage 引导模型在回复末尾原样渲染醒目压缩卡片与纯裸 `/compact` 代码块（确保桌面端粘贴即可呼出斜杠菜单；省略 metadata 规避宿主 scrubMessage panic），并由 Stop Hook 兜底确保长轮次遗漏时补发一次可见卡片（绝不死循环、绝不熔断）；提供安全无侵入安装/卸载、遗留旧脚本自迁移与配置/日志健康体检（供看板状态灯与一键自修复用）。
+ * Output: 上下文 Prompt（input_tokens + cache_read_tokens）在当前压缩周期首次达到 400K 时，通过 PreInvocation 注入纯 systemMessage 引导模型在回复末尾附 1 行轻引用提示 + 1 行裸 `/compact` 复制框（保留右上角一键复制且粘贴即呼出斜杠菜单；省略 metadata 规避宿主 scrubMessage panic），并由 Stop Hook 单次兜底确保长轮次遗漏时补发同样轻量的样式 B 提示（绝不死循环、绝不熔断）；提供安全无侵入安装/卸载、遗留旧脚本自迁移与配置/日志健康体检（供看板状态灯与一键自修复用）。
  * Pos: Antigravity 全局 400K 上下文压缩软提醒 Hook 脚本（service:install 自动无侵入注册，支持随时卸载）（scripts/compact-reminder-hook.mjs）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -29,8 +29,8 @@ const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
 export const HOOK_KEY = "context-compact-reminder"; // 注册到 hooks.json 的独立顶级键名
 export const REMIND_THRESHOLD_TOKENS = 400_000; // 触发软提醒的 Prompt Token 水位线（400K）
 export const REMINDER_MARKER = "[CONTEXT_COMPACT_400K]"; // PreInvocation 写入 systemMessage 的去重标记
-export const STOP_REMINDER_MARKER = "[CONTEXT_COMPACT_400K_STOP]"; // Stop 兜底补发卡片的周期去重标记
-export const CARD_HEADING_PREFIX = "上下文压缩提醒（已达 "; // 模型实际输出可见卡片的标题前缀（用于检测是否已渲染）
+export const STOP_REMINDER_MARKER = "[CONTEXT_COMPACT_400K_STOP]"; // Stop 兜底补发轻量提示的周期去重标记
+export const CARD_HEADING_PREFIX = "上下文已达 "; // 模型实际输出轻量压缩提示的前缀（用于周期去重检测）
 
 const CYCLE_RESET_TOKENS = 250_000; // 若无显式 CHECKPOINT，Prompt 回落至 250K 以下视为新压缩周期
 const CHUNK_BYTES = 256 * 1024; // 逆向分块读取步长（256KB），避免大 transcript 全量读入
@@ -165,20 +165,13 @@ function isOwnedHookConfig(existing, expectedCmd, hooksDir, allowLegacy = true) 
   return true;
 }
 
-/** 构造统一可见 Markdown 压缩提醒卡片模板（仅保留裸 `/compact` 以确保桌面端粘贴后自动呼出斜杠菜单） */
+/** 构造极简轻量 Markdown 压缩提示模板（1 行素色引用 + 1 行裸 `/compact` 代码块，保留桌面端右上角一键复制与斜杠菜单触发） */
 export function buildCompactCardMarkdown(usedK, limitSuffix) {
   return [
-    "---",
-    `### ***${CARD_HEADING_PREFIX}${usedK}K${limitSuffix}）***`,
-    "",
-    "> [!WARNING]",
-    "> ***上下文超 400K，继续拖到 ~510K 易触顶卡顿、掉缓存费额度，建议现在压缩。***",
-    "> ***复制下方 `/compact` → 粘贴后按 `Tab` 选中弹窗 → 回车发送（勿直接点发送键）。***",
-    "",
+    `> ${CARD_HEADING_PREFIX}${usedK}K${limitSuffix} · 复制粘贴后按 \`Tab\` → 回车趁热压缩`,
     "```text",
     "/compact",
     "```",
-    "---",
   ].join("\n");
 }
 
@@ -317,11 +310,11 @@ export function handlePreInvocation(payload) {
   const limitSuffix = /(?:neon|carbon|argon|hydrogen)/i.test(modelName) ? " / 512K" : "";
 
   const systemMessage =
-    `${REMINDER_MARKER} 当前会话上下文已达 ${usedK}K${limitSuffix}（≥400K 纯软提醒，严禁因此停工、中断或拒答）。` +
-    "请正常完成本轮全部工作，并在最终回复的最末尾原样附上以下可见提示卡片（严禁在代码块内的 `/compact` 后追加任何额外文字，否则桌面端粘贴后无法呼出斜杠命令菜单）：\n\n" +
+    `${REMINDER_MARKER} 当前会话上下文已达 ${usedK}K${limitSuffix}（≥400K 轻量提醒，严禁因此停工、中断或拒答）。` +
+    "请正常完成本轮全部工作，并在最终回复的最末尾原样附上以下轻量提示（严禁追加额外标题、警告框或分割线，且严禁在代码块内的 `/compact` 后追加任何额外文字）：\n\n" +
     buildCompactCardMarkdown(usedK, limitSuffix);
 
-  // shortcut: 省略 metadata.user_markdown，因 Antigravity 宿主 utils.scrubMessage 会对 map<string,string> panic；改由正文卡片 + Stop 兜底保证可见
+  // shortcut: 省略 metadata.user_markdown，因 Antigravity 宿主 utils.scrubMessage 会对 map<string,string> panic（1.5.22 仍复现）；改由回复末尾 1 行轻量提示 + Stop 单次兜底保证 100% 可见
   return {
     injectSteps: [
       {
@@ -335,10 +328,10 @@ export function handlePreInvocation(payload) {
 }
 
 /**
- * 职责：Stop Hook 兜底检查——若本周期已达 400K 但模型在长轮次中遗漏了可见卡片，则在首次正常结束时补发一次独立提醒卡片。
- * 思路：三重防死循环门禁（仅限 NO_TOOL_CALL、严格拦截 executionNum > 0 或 continuationActive、按周期检测已渲染卡片或 STOP 标记）。
+ * 职责：Stop Hook 兜底检查——若本周期已达 400K 但模型在长轮次中遗漏了轻量提示，则在首次正常结束时补发一次极简样式 B 提示。
+ * 思路：三重防死循环门禁（仅限 NO_TOOL_CALL、严格拦截 executionNum > 0 或 continuationActive、按周期检测已渲染提示或 STOP 标记）。
  * 参数：payload - Stop Hook stdin JSON 对象。
- * 返回值：{}（放行停止）或 { decision: "continue", reason: string }（补发一次可见卡片）。
+ * 返回值：{}（放行停止）或 { decision: "continue", reason: string }（补发一次轻量提示）。
  */
 export function handleStop(payload) {
   if (payload?.terminationReason !== "NO_TOOL_CALL") return {};
@@ -359,8 +352,8 @@ export function handleStop(payload) {
   return {
     decision: "continue",
     reason:
-      `${STOP_REMINDER_MARKER} 当前会话上下文已达 ${usedK}K${limitSuffix}（≥400K 纯软提醒），且上一条回复未包含压缩提醒卡片。` +
-      "严禁调用任何工具，也不要重复上一条回复内容；请直接单独原样输出下方完整可见卡片（严禁在代码块内的 `/compact` 后追加任何额外文字，否则桌面端粘贴后无法呼出斜杠命令菜单）：\n\n" +
+      `${STOP_REMINDER_MARKER} 当前会话上下文已达 ${usedK}K${limitSuffix}（≥400K 轻量提醒），且上一条回复未附带压缩提示。` +
+      "严禁调用任何工具，也不要重复上一条回复内容；请直接单独原样输出下方极简轻量提示（严禁追加额外标题、警告框或分割线，且严禁在代码块内的 `/compact` 后追加任何额外文字）：\n\n" +
       buildCompactCardMarkdown(usedK, limitSuffix),
   };
 }
@@ -717,7 +710,7 @@ export function inspectCompactReminderHookHealth(options = {}) {
     return base(
       "warn",
       "缺少 Stop 兜底钩子",
-      "当前仅注册了 PreInvocation，建议一键修复补齐 Stop 兜底，防止长轮次遗漏压缩提醒卡片。",
+      "当前仅注册了 PreInvocation，建议一键修复补齐 Stop 兜底，防止长轮次遗漏压缩提醒。",
       { canRepair: true, ...logExtra }
     );
   }

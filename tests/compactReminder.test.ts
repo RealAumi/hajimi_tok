@@ -1,6 +1,6 @@
 /**
  * Input: vitest 断言工具、node:fs/net/os/path/child_process，server/app HTTP 服务工厂以及 scripts/compact-reminder-hook.mjs 导出函数。
- * Output: 覆盖 400K 上下文软提醒 Hook 的触发阈值、零熔断、防宿主 metadata panic 回归、Stop 兜底补卡与防死循环、周期去重、CHECKPOINT/回落重置、跨块 UTF-8 边界、CLI 管道、遗留旧脚本安全迁移、配置/日志健康体检及 /api/hook/compact/* HTTP 路由测试。
+ * Output: 覆盖 400K 上下文软提醒 Hook 的触发阈值、零熔断、防宿主 metadata panic 回归、极简 1 行引用 + 裸 `/compact` 模板、Stop 单次兜底与防死循环、周期去重、CHECKPOINT/回落重置、跨块 UTF-8 边界、CLI 管道、遗留旧脚本安全迁移、配置/日志健康体检及 /api/hook/compact/* HTTP 路由测试。
  * Pos: 可选 400K 压缩软提醒 Hook 单元测试套件（tests/compactReminder.test.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -91,9 +91,10 @@ describe("400K Context Compact Soft-Reminder Hook", () => {
     expect(res1.terminationBehavior).toBe("");
     expect(res1.injectSteps).toHaveLength(1);
     expect(res1.injectSteps[0].systemMessage.systemMessage.startsWith(mod.REMINDER_MARKER)).toBe(true);
-    expect(res1.injectSteps[0].systemMessage.systemMessage).toContain("405K / 512K");
+    expect(res1.injectSteps[0].systemMessage.systemMessage).toContain("> 上下文已达 405K / 512K · 复制粘贴后按 `Tab` → 回车趁热压缩");
     expect(res1.injectSteps[0].systemMessage.systemMessage).toContain("```text\n/compact\n```");
-    expect(res1.injectSteps[0].systemMessage.systemMessage).toContain("Tab");
+    expect(res1.injectSteps[0].systemMessage.systemMessage).not.toContain("[!WARNING]");
+    expect(res1.injectSteps[0].systemMessage.systemMessage).not.toContain("###");
     expect(res1.injectSteps[0].systemMessage.metadata).toBeUndefined();
 
     // 3. 同压缩周期涨到 470K 或立即重试均不重复提醒
@@ -153,15 +154,15 @@ describe("400K Context Compact Soft-Reminder Hook", () => {
     expect(parsed.injectSteps[0].systemMessage.systemMessage).toContain(mod.CARD_HEADING_PREFIX);
   });
 
-  it("uses Stop hook as a single-shot visible-card fallback without looping when model omits the card", async () => {
+  it("uses Stop hook as a single-shot slim-tip fallback without looping when model omits the tip", async () => {
     const mod = (await import(pathToFileURL(SCRIPT_ABS).href)) as HookModule;
     const dir = mkTmp("hamiji-compact-stop-");
 
-    // 1. PreInvocation 已注入但模型长轮次遗漏卡片：首次 NO_TOOL_CALL (executionNum=0) 触发一次补卡
+    // 1. PreInvocation 已注入但模型长轮次遗漏提示：首次 NO_TOOL_CALL (executionNum=0) 触发一次极简样式 B 兜底
     const forgotPath = writeJsonl(dir, "forgot.jsonl", [
       { type: "PLANNER_RESPONSE", input_tokens: 5_000, cache_read_tokens: 410_000, content: "" },
       { type: "SYSTEM_MESSAGE", content: `${mod.REMINDER_MARKER} sent` },
-      { type: "PLANNER_RESPONSE", input_tokens: 6_000, cache_read_tokens: 420_000, content: "任务已完成，未附带压缩卡。" },
+      { type: "PLANNER_RESPONSE", input_tokens: 6_000, cache_read_tokens: 420_000, content: "任务已完成，未附带压缩提示。" },
     ]);
     const stopRes = mod.handleStop({
       hookEventName: "Stop",
@@ -173,8 +174,10 @@ describe("400K Context Compact Soft-Reminder Hook", () => {
     }) as { decision?: string; reason?: string };
     expect(stopRes.decision).toBe("continue");
     expect(stopRes.reason).toContain(mod.STOP_REMINDER_MARKER);
-    expect(stopRes.reason).toContain(`${mod.CARD_HEADING_PREFIX}426K / 512K`);
+    expect(stopRes.reason).toContain(`> ${mod.CARD_HEADING_PREFIX}426K / 512K · 复制粘贴后按 \`Tab\` → 回车趁热压缩`);
     expect(stopRes.reason).toContain("```text\n/compact\n```");
+    expect(stopRes.reason).not.toContain("[!WARNING]");
+    expect(stopRes.reason).not.toContain("###");
 
     // 2. 防死循环硬门禁：executionNum > 0、continuationActive=true、非 NO_TOOL_CALL 均放行停止
     expect(
@@ -205,7 +208,7 @@ describe("400K Context Compact Soft-Reminder Hook", () => {
       })
     ).toEqual({});
 
-    // 3. 若模型已渲染可见卡片或本周期已触发过 Stop 补卡：零额外调用直接放行
+    // 3. 若模型已渲染样式 B 轻量提示或本周期已触发过 Stop 兜底：零额外调用直接放行
     const renderedPath = writeJsonl(dir, "rendered.jsonl", [
       { type: "PLANNER_RESPONSE", input_tokens: 5_000, cache_read_tokens: 410_000, content: "" },
       { type: "SYSTEM_MESSAGE", content: `${mod.REMINDER_MARKER} sent` },
@@ -213,7 +216,7 @@ describe("400K Context Compact Soft-Reminder Hook", () => {
         type: "PLANNER_RESPONSE",
         input_tokens: 6_000,
         cache_read_tokens: 420_000,
-        content: `已完成。\n### ***${mod.CARD_HEADING_PREFIX}426K / 512K）***\n\`\`\`text\n/compact\n\`\`\``,
+        content: `已完成。\n> ${mod.CARD_HEADING_PREFIX}426K / 512K · 复制粘贴后按 \`Tab\` → 回车趁热压缩\n\`\`\`text\n/compact\n\`\`\``,
       },
     ]);
     expect(

@@ -691,16 +691,6 @@ export const KpiCards = memo(function KpiCards({
                   100% 周满额：{formatUsd(weeklyProjection.fullCostUsd)} ·{" "}
                   {formatTokens(weeklyProjection.fullTokens)} tokens
                 </div>
-                <div>
-                  当前推算剩余：约 {weeklyProjection.estimatedRemainingPct.toFixed(1)}%（
-                  {formatUsd(weeklyProjection.estimatedRemainingCostUsd)} ·{" "}
-                  {formatTokens(weeklyProjection.estimatedRemainingTokens)}）
-                </div>
-                <div className="text-[10px] opacity-75">
-                  校准基准：{formatUsd(activeCalibration.calibratedCostUsd)} /{" "}
-                  {formatTokens(activeCalibration.calibratedTokens)}（
-                  {formatDateTime(activeCalibration.calibratedAt).slice(0, 11)}）
-                </div>
               </TooltipContent>
             </Tooltip>
           ) : calibrationSyncError ? (
