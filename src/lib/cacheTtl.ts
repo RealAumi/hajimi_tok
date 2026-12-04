@@ -1,6 +1,6 @@
 /**
  * Input: @/types/telemetry 中的 CallNodePoint、StepUsageRecord、CacheTtlBucket 与 CacheTtlSummary 类型定义。
- * Output: 导出缓存 TTL 实测反推引擎（analyzeStepCacheTtl、aggregateCacheTtlObservations、resolveCallNodeCacheMeta、formatCompactGap、resolveLiveCacheWarmth）。
+ * Output: 导出缓存 TTL 实测反推引擎（analyzeStepCacheTtl、aggregateCacheTtlObservations、resolveCallNodeCacheMeta、isCacheMissStatus、formatCompactGap、resolveLiveCacheWarmth）。
  * Pos: 前后端共享的 Prompt 缓存有效期（TTL）实测统计与失效节点判定纯函数模块（src/lib/cacheTtl.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -15,7 +15,12 @@ import type {
 export interface StepCacheTtlAnnotation {
   gapMs: number | null; // 距上一步的间隔毫秒数（首步或时间无效时为 null）
   modelSwitched: boolean; // 相对上一步是否发生模型家族切换
-  status: "normal" | "kept" | "expired" | "model-switch" | "compacted"; // 缓存存活状态标注
+  status: "normal" | "kept" | "expired" | "short-miss" | "model-switch" | "compacted"; // 缓存存活状态标注
+}
+
+/** 判断单步状态是否为真实掉缓存（TTL 失效或短间隔失效） */
+export function isCacheMissStatus(status?: StepCacheTtlAnnotation["status"]): boolean {
+  return status === "expired" || status === "short-miss";
 }
 
 /** 可跨会话/跨项目累加的单条有效间隔观测样本 */
@@ -258,24 +263,27 @@ export function analyzeStepCacheTtl(
     if (
       !modelSwitched &&
       !isCompacted &&
-      prevValid.promptTokens >= MIN_PREV_PROMPT_TOKENS &&
-      gapMs >= MIN_SAMPLE_GAP_MS
+      prevValid.promptTokens >= MIN_PREV_PROMPT_TOKENS
     ) {
-      const kept = hitRate >= KEPT_HIT_THRESHOLD;
-      const expired = hitRate < EXPIRED_HIT_THRESHOLD;
-      observations.push({
-        gapMs,
-        hitRate,
-        kept,
-        expired,
-        timestamp: step.timestamp,
-        modelName: step.modelName,
-        modelId: step.modelId,
-      });
-      if (expired) {
-        status = "expired";
-      } else if (kept && gapMs >= EVENT_REPORT_GAP_MS) {
-        status = "kept";
+      if (gapMs >= MIN_SAMPLE_GAP_MS) {
+        const kept = hitRate >= KEPT_HIT_THRESHOLD;
+        const expired = hitRate < EXPIRED_HIT_THRESHOLD;
+        observations.push({
+          gapMs,
+          hitRate,
+          kept,
+          expired,
+          timestamp: step.timestamp,
+          modelName: step.modelName,
+          modelId: step.modelId,
+        });
+        if (expired) {
+          status = "expired";
+        } else if (kept && gapMs >= EVENT_REPORT_GAP_MS) {
+          status = "kept";
+        }
+      } else if (hitRate < EXPIRED_HIT_THRESHOLD && promptTokens >= MIN_PREV_PROMPT_TOKENS) {
+        status = "short-miss";
       }
     }
 
@@ -333,9 +341,13 @@ export function resolveCallNodeCacheMeta(
           : isCompacted
             ? "compacted"
             : "normal";
-        if (!modelSwitched && !isCompacted && prev.promptTokens >= MIN_PREV_PROMPT_TOKENS && rawGap >= MIN_SAMPLE_GAP_MS) {
-          if (hitRate < EXPIRED_HIT_THRESHOLD) ttlStatus = "expired";
-          else if (hitRate >= KEPT_HIT_THRESHOLD && rawGap >= EVENT_REPORT_GAP_MS) ttlStatus = "kept";
+        if (!modelSwitched && !isCompacted && prev.promptTokens >= MIN_PREV_PROMPT_TOKENS) {
+          if (rawGap >= MIN_SAMPLE_GAP_MS) {
+            if (hitRate < EXPIRED_HIT_THRESHOLD) ttlStatus = "expired";
+            else if (hitRate >= KEPT_HIT_THRESHOLD && rawGap >= EVENT_REPORT_GAP_MS) ttlStatus = "kept";
+          } else if (hitRate < EXPIRED_HIT_THRESHOLD && promptTokens >= MIN_PREV_PROMPT_TOKENS) {
+            ttlStatus = "short-miss";
+          }
         }
         fallbackByNode.set(n, { gapMs: rawGap, ttlStatus });
       }
@@ -355,7 +367,7 @@ export function resolveCallNodeCacheMeta(
     if (n.callIndex === 0 && rate < KEPT_HIT_THRESHOLD) kind = "cold-start";
     else if (ttlStatus === "compacted" && rate < KEPT_HIT_THRESHOLD) kind = "compacted";
     else if (ttlStatus === "model-switch" && rate < KEPT_HIT_THRESHOLD) kind = "model-switch";
-    else if (ttlStatus === "expired" || (rate < EXPIRED_HIT_THRESHOLD && prompt >= MIN_PREV_PROMPT_TOKENS)) kind = "miss";
+    else if (isCacheMissStatus(ttlStatus) || (rate < EXPIRED_HIT_THRESHOLD && prompt >= MIN_PREV_PROMPT_TOKENS)) kind = "miss";
     return { kind, gapMs, ttlStatus };
   });
 }

@@ -1,6 +1,6 @@
 /**
  * Input: StepUsageRecord 列表、StepCacheTtlAnnotation 标注数组、@/lib/format 与 @/lib/cacheTtl 格式化工具、@/lib/models 模型精简函数及 @/components/ui 基础组件。
- * Output: 导出 ConversationStepList 响应式单步明细列表组件（移动端单层滚动 15 轮首屏卡片流、桌面端零横滑精简表格、支持全部/TTL失效/含工具快筛与分页加载）及 formatShortToolName 工具短名函数。
+ * Output: 导出 ConversationStepList 响应式单步明细列表组件（移动端单层滚动 15 轮首屏卡片流、桌面端零横滑精简表格、支持全部/缓存失效/含工具快筛与分页加载）及 formatShortToolName 工具短名函数。
  * Pos: 会话单步明细弹窗的核心步骤清单视图，解决长会话 600+ 轮全量渲染卡顿与 390px 11 列横向溢出问题（src/components/ConversationStepList.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -13,7 +13,7 @@ import {
   formatTokens,
   formatUsd,
 } from "@/lib/format";
-import { formatCompactGap, type StepCacheTtlAnnotation } from "@/lib/cacheTtl";
+import { formatCompactGap, isCacheMissStatus, type StepCacheTtlAnnotation } from "@/lib/cacheTtl";
 import { formatCompactModelName, stripModelBrandPrefix } from "@/lib/models";
 import { ensureDistinctColors, resolveModelStyle } from "@/lib/modelStyle";
 import { Badge } from "@/components/ui/badge";
@@ -58,15 +58,23 @@ function summarizeStepTools(toolNames: string[]): Array<[string, number]> {
 function resolveStepBadge(ann?: StepCacheTtlAnnotation): {
   text: string;
   className: string;
+  title?: string;
 } | null {
   if (!ann || ann.gapMs === null) return null;
-  if (ann.status !== "expired" && ann.status !== "compacted" && ann.status !== "model-switch" && ann.gapMs < 60_000) {
+  if (!isCacheMissStatus(ann.status) && ann.status !== "compacted" && ann.status !== "model-switch" && ann.gapMs < 60_000) {
     return null;
   }
   if (ann.status === "expired") {
     return {
       text: `失效 +${formatCompactGap(ann.gapMs)}`,
       className: "bg-rose-500/12 text-rose-600 dark:bg-rose-500/20 dark:text-rose-300",
+    };
+  }
+  if (ann.status === "short-miss") {
+    return {
+      text: `短失效 +${formatCompactGap(ann.gapMs)}`,
+      className: "bg-rose-500/12 text-rose-600 dark:bg-rose-500/20 dark:text-rose-300",
+      title: "短间隔失效：同模型连续调用（<30s）发生缓存未命中",
     };
   }
   if (ann.status === "compacted") {
@@ -134,7 +142,7 @@ export const ConversationStepList = memo(function ConversationStepList({
     const models = new Set<string>();
     const famMap = new Map<string, { familyKey: string; color: string }>();
     for (let i = 0; i < steps.length; i++) {
-      if (annotations[i]?.status === "expired") expired += 1;
+      if (isCacheMissStatus(annotations[i]?.status)) expired += 1;
       if (steps[i].toolNames.length > 0) withTools += 1;
       if (steps[i].modelName) {
         models.add(steps[i].modelName);
@@ -169,7 +177,7 @@ export const ConversationStepList = memo(function ConversationStepList({
 
   const filteredItems = useMemo(() => {
     if (filter === "expired") {
-      return reversedItems.filter((it) => it.ann?.status === "expired");
+      return reversedItems.filter((it) => isCacheMissStatus(it.ann?.status));
     }
     if (filter === "tools") {
       return reversedItems.filter((it) => it.step.toolNames.length > 0);
@@ -188,7 +196,7 @@ export const ConversationStepList = memo(function ConversationStepList({
           {(
             [
               { key: "all" as const, label: "全部", count: steps.length, show: true },
-              { key: "expired" as const, label: "TTL 失效", count: expiredCount, show: expiredCount > 0 },
+              { key: "expired" as const, label: "缓存失效", count: expiredCount, show: expiredCount > 0 },
               { key: "tools" as const, label: "含工具", count: toolStepCount, show: toolStepCount > 0 },
             ] as const
           )
@@ -250,7 +258,7 @@ export const ConversationStepList = memo(function ConversationStepList({
                   className={`px-3 py-2 text-[11px] transition-colors ${
                     isFocused
                       ? "bg-[var(--theme-accent-soft)]"
-                      : ann?.status === "expired"
+                      : isCacheMissStatus(ann?.status)
                         ? "bg-rose-500/[0.03]"
                         : ""
                   }`}
@@ -278,6 +286,7 @@ export const ConversationStepList = memo(function ConversationStepList({
                       </span>
                       {badge && (
                         <span
+                          title={badge.title}
                           className={`shrink-0 rounded px-1 py-0.2 text-[9.5px] font-medium ${badge.className}`}
                         >
                           {badge.text}
@@ -424,7 +433,7 @@ export const ConversationStepList = memo(function ConversationStepList({
                   className={`border-[var(--theme-border)]/70 text-[11.5px] ${
                     isFocused
                       ? "bg-[var(--theme-accent-soft)]"
-                      : ann?.status === "expired"
+                      : isCacheMissStatus(ann?.status)
                         ? "bg-rose-500/[0.03]"
                         : ""
                   }`}
@@ -454,6 +463,7 @@ export const ConversationStepList = memo(function ConversationStepList({
                       <span>{formatDateTime(step.timestamp)}</span>
                       {badge && (
                         <span
+                          title={badge.title}
                           className={`rounded px-1 py-0.2 text-[10px] font-medium ${badge.className}`}
                         >
                           {badge.text}

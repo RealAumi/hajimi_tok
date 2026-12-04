@@ -18,7 +18,7 @@ export interface ParsedGenMetadata {
   outputTokens: number; // 总输出 Token（usage.3）
   thinkingTokens: number; // 思考链消耗 Token（usage.9）
   responseTokens: number; // 正文与工具输出 Token（usage.10）
-  contextUsed: number; // 当前上下文已用 Token（subfield 1.9.10.1）
+  contextUsed: number; // 客户端预估上下文 Token（subfield 1.9.10.1，仅作无 usage 时回退）
   contextLimit: number; // 模型上下文上限（subfield 1.9.10.4）
   latencyMs: number; // 端到端总耗时毫秒（subfield 1.11 首包延迟 + subfield 1.12 流式生成耗时）
   ttftMs: number; // 首包延迟毫秒（subfield 1.11 Duration）

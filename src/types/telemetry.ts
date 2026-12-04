@@ -27,7 +27,7 @@ export interface StepUsageRecord {
   thinkingTokens: number; // 思考链消耗 Token（来自 gen_metadata，无则为 0）
   responseTokens: number; // 正文与工具调用输出 Token
   totalTokens: number; // 单步总处理量（inputTokens + cacheReadTokens + outputTokens）
-  contextUsed: number; // 当前上下文窗口已用 Token（无则退化为 input + cacheRead + output）
+  contextUsed: number; // 当前上下文已用 Token（优先实测 prompt = input + cacheRead，缺失时回退客户端预估/totalTokens）
   contextLimit: number; // 模型上下文窗口上限（如 256000，未知为 0）
   latencyMs: number; // 端到端生成耗时（毫秒）
   ttftMs: number; // 首 Token 延迟（毫秒）
@@ -158,7 +158,7 @@ export interface CallNodePoint {
   outputTps: number; // 本次调用节点当下的端到端输出 TPS（tok/s）
   estimatedCostUsd: number; // 本次调用等效成本（USD）
   prevStepGapMs?: number; // 同会话距上一步的空闲间隔（毫秒；首步或时间无效时省略）
-  cacheTtlStatus?: "normal" | "kept" | "expired" | "model-switch" | "compacted"; // 基于完整会话原序判定的缓存状态
+  cacheTtlStatus?: "normal" | "kept" | "expired" | "short-miss" | "model-switch" | "compacted"; // 基于完整会话原序判定的缓存状态
 }
 
 /** 按模型维度聚合项 */

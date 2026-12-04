@@ -16,6 +16,7 @@ import { DailyUsageCard } from "../src/components/DailyUsageCard";
 import { CacheHitRateCard } from "../src/components/CacheHitRateCard";
 import { CacheTtlPanel } from "../src/components/CacheTtlPanel";
 import { ConversationCacheRateChart } from "../src/components/ConversationDetailDialog";
+import { ConversationStepList } from "../src/components/ConversationStepList";
 import { ConversationDesktopTable } from "../src/components/ConversationDesktopTable";
 import { ConversationExplorer } from "../src/components/ConversationExplorer";
 import { ConversationMobileList } from "../src/components/ConversationMobileList";
@@ -750,5 +751,28 @@ describe("SVG chart overflow safeguards", () => {
     const legacyPrev: CallNodePoint = { ...compactedNode, seq: 1, callIndex: 10, timestamp: "2026-12-03T01:00:00.000Z", inputTokens: 3_000, cacheReadTokens: 300_000, prevStepGapMs: undefined, cacheTtlStatus: undefined };
     const legacyCompact: CallNodePoint = { ...compactedNode, seq: 2, callIndex: 11, timestamp: "2026-12-03T01:05:00.000Z", inputTokens: 40_000, cacheReadTokens: 0, prevStepGapMs: undefined, cacheTtlStatus: undefined };
     expect(resolveCallNodeCacheMeta([legacyPrev, legacyCompact], [legacyCompact])).toEqual([{ kind: "compacted", gapMs: 300_000, ttlStatus: "compacted" }]);
+  });
+
+  it("classifies <30s cache wipeouts as short-miss in ConversationDetailDialog and ConversationStepList without polluting TTL stats", () => {
+    const mk = (callIndex: number, offsetSec: number, inputTokens: number, cacheReadTokens: number): StepUsageRecord => ({
+      callIndex, stepIndex: callIndex * 2 + 1, timestamp: new Date(Date.parse("2026-12-04T05:54:51.000Z") + offsetSec * 1000).toISOString(),
+      modelId: "gemini-4-neon", modelName: "Gemini 4 Neon (XHigh)", inputTokens, cacheReadTokens, outputTokens: 200, thinkingTokens: 80, responseTokens: 120,
+      totalTokens: inputTokens + cacheReadTokens + 200, contextUsed: inputTokens + cacheReadTokens, contextLimit: 512_000,
+      latencyMs: 12_000, ttftMs: 400, estimatedCostUsd: 0.1, cacheSavedUsd: 0, toolNames: [], dataSource: "hybrid",
+    });
+    const steps = [mk(249, 0, 2_500, 224_100), mk(250, 23, 226_900, 0), mk(251, 37, 4_000, 226_900), mk(252, 121, 230_000, 0)];
+    const { annotations, summary } = analyzeStepCacheTtl(steps, false);
+    expect(annotations.map((a) => a.status)).toEqual(["normal", "short-miss", "normal", "expired"]);
+    expect([summary.sampleCount, summary.expiredCount, summary.medianExpiredGapMs]).toEqual([1, 1, 84_000]);
+
+    const chartHtml = renderToStaticMarkup(createElement(ConversationCacheRateChart, { steps, annotations, ttlSummary: summary, overallCacheHitRate: 0.5, onSelectCallIndex: () => {} }));
+    expect(chartHtml).toContain("失效 2 次(中位 1.4m · 含短间隔 1)");
+    expect((chartHtml.match(/#f43f5e/g) ?? []).length).toBeGreaterThanOrEqual(2);
+
+    const listHtml = renderToStaticMarkup(createElement(ConversationStepList, { steps, annotations, focusedCallIndex: null }));
+    expect(listHtml).toContain("缓存失效");
+    expect(listHtml).toContain(">2<");
+    expect(listHtml).toContain("短失效 +23s");
+    expect(listHtml).toContain("失效 +1.4m");
   });
 });

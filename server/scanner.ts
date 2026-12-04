@@ -353,11 +353,11 @@ function buildStepRecord(
   partial: Omit<StepUsageRecord, "callIndex" | "totalTokens" | "estimatedCostUsd" | "cacheSavedUsd">,
   rates: ModelPriceRate[],
 ): StepUsageRecord {
-  // 0. 汇总总 Token、上下文回退值与模型等效 API 成本
-  const totalTokens = partial.inputTokens + partial.cacheReadTokens + partial.outputTokens;
+  // 0. 汇总总 Token、实测上下文（优先 prompt=input+cacheRead，避免 1.9.10.1 客户端预估虚高超 512K）与模型等效 API 成本
+  const promptTokens = partial.inputTokens + partial.cacheReadTokens, totalTokens = promptTokens + partial.outputTokens;
   const rate = matchModelRate(partial.modelName, partial.modelId, rates);
   const { estimatedCostUsd, cacheSavedUsd } = calculateStepCost(partial.inputTokens, partial.cacheReadTokens, partial.outputTokens, rate);
-  return { ...partial, callIndex: 0, totalTokens, contextUsed: partial.contextUsed > 0 ? partial.contextUsed : totalTokens, estimatedCostUsd, cacheSavedUsd };
+  return { ...partial, callIndex: 0, totalTokens, contextUsed: promptTokens > 0 ? promptTokens : partial.contextUsed > 0 ? partial.contextUsed : totalTokens, estimatedCostUsd, cacheSavedUsd };
 }
 
 /**

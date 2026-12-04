@@ -12,6 +12,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createTelemetryService } from "../server/aggregator";
 import { createMultiSourceTelemetryService } from "../server/multiSource";
 import { createTelemetryScanner, parseWorkspaceUris, TEMP_CHAT_WORKSPACE } from "../server/scanner";
+import { concatBytes, encodeBytesField, encodeStringField, encodeVarintField } from "../server/protobuf";
 import { resolveScanCachePath } from "../server/scanCache";
 import { createT3ThreadIndex } from "../server/t3Threads";
 import { extractTodayCallSummary } from "../src/components/DailyUsageCard";
@@ -452,20 +453,24 @@ describe("scanner workspace normalization, empty-shell filtering, and cross-sour
     const tPrev = "2026-12-02T08:21:40.000Z";
     const tCompact = "2026-12-03T02:22:23.000Z"; // +18h0m43s, prompt 315K -> 39.6K
     const tMiss = "2026-12-03T02:23:03.000Z"; // +40s, prompt 41K -> 0% cache (TTL expired)
+    const tShortMiss = "2026-12-03T02:23:26.000Z"; // +23s, prompt 42K -> 0% cache (short-miss)
     const lines = [
       JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", created_at: tPrev, input_tokens: 2737, cache_read_tokens: 312542, output_tokens: 300 }),
       JSON.stringify({ step_index: 2, type: "PLANNER_RESPONSE", created_at: tCompact, input_tokens: 39602, cache_read_tokens: 0, output_tokens: 500 }),
       JSON.stringify({ step_index: 3, type: "PLANNER_RESPONSE", created_at: tMiss, input_tokens: 41000, cache_read_tokens: 0, output_tokens: 200 }),
+      JSON.stringify({ step_index: 4, type: "PLANNER_RESPONSE", created_at: tShortMiss, input_tokens: 42000, cache_read_tokens: 0, output_tokens: 200 }),
     ];
     fs.writeFileSync(path.join(logDir, "transcript.jsonl"), `${lines.join("\n")}\n`, "utf8");
 
     const svc = createTelemetryService(dataDir, undefined, { isolated: true });
-    const summary = svc.getSummary({ cycle: "all", nodeLimit: 2, nowMs: Date.parse("2026-12-03T03:00:00.000Z") });
-    expect(summary.callTimeline).toHaveLength(2);
+    const summary = svc.getSummary({ cycle: "all", nodeLimit: 3, nowMs: Date.parse("2026-12-03T03:00:00.000Z") });
+    expect(summary.callTimeline).toHaveLength(3);
     expect(summary.callTimeline[0].cacheTtlStatus).toBe("compacted");
     expect(summary.callTimeline[0].prevStepGapMs).toBe(Date.parse(tCompact) - Date.parse(tPrev));
     expect(summary.callTimeline[1].cacheTtlStatus).toBe("expired");
     expect(summary.callTimeline[1].prevStepGapMs).toBe(40_000);
+    expect(summary.callTimeline[2].cacheTtlStatus).toBe("short-miss");
+    expect(summary.callTimeline[2].prevStepGapMs).toBe(23_000);
   });
 
   it("fast-scans large GENERIC JSONL lines without full JSON.parse while preserving stepCount and timestamps", () => {
@@ -757,5 +762,22 @@ describe("scanner workspace normalization, empty-shell filtering, and cross-sour
     // 命中 peek() 新鲜快照，不触发全量重扫
     expect(svc.getConversationDetail(convId, undefined, true)?.inputTokens).toBe(5000);
     expect(scanCalls).toBe(1);
+  });
+
+  it("uses actual billed prompt tokens (input + cacheRead) for contextUsed instead of inflated 1.9.10.1 client estimate", () => {
+    const dataDir = makeTempDir("hajimi-ctx-prompt-");
+    const convId = "56565656-5656-4565-8565-565656565656";
+    fs.mkdirSync(path.join(dataDir, "conversations"), { recursive: true });
+    const db = new DatabaseSync(path.join(dataDir, "conversations", `${convId}.db`));
+    db.exec("CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob, size integer);");
+    const usage = concatBytes(encodeVarintField(2, 7400), encodeVarintField(3, 1732), encodeVarintField(5, 487800));
+    const ctx = encodeBytesField(10, concatBytes(encodeVarintField(1, 521100), encodeVarintField(4, 512000)));
+    const blob = encodeBytesField(1, concatBytes(encodeBytesField(4, usage), encodeBytesField(9, ctx), encodeStringField(19, "gemini-4-neon"), encodeStringField(21, "Gemini 4 Neon (XHigh)")));
+    db.prepare("INSERT INTO gen_metadata VALUES (?, ?, ?)").run(0, blob, blob.length);
+    db.close();
+    const conv = createTelemetryScanner(dataDir, undefined, null).scan(true).conversations[0];
+    expect(conv.steps[0].contextUsed).toBe(495_200);
+    expect(conv.steps[0].contextLimit).toBe(512_000);
+    expect([conv.latestContextUsed, conv.peakContextUsed]).toEqual([495_200, 495_200]);
   });
 });

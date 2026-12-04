@@ -21,6 +21,7 @@ import {
 import {
   analyzeStepCacheTtl,
   formatCompactGap,
+  isCacheMissStatus,
   type StepCacheTtlAnnotation,
 } from "@/lib/cacheTtl";
 import { buildCombinedConversationView, resolveGroupMemberLabel } from "@/lib/conversationGroups";
@@ -90,8 +91,11 @@ export function ConversationCacheRateChart({
     if (points.length === 0) minRate = 0;
 
     const stepAnnMap = new Map<string, StepCacheTtlAnnotation>();
+    let shortMissCount = 0;
     steps.forEach((s, i) => {
-      stepAnnMap.set(`${s.callIndex}-${s.stepIndex}`, annotations[i]);
+      const ann = annotations[i];
+      if (ann?.status === "short-miss") shortMissCount += 1;
+      stepAnnMap.set(`${s.callIndex}-${s.stepIndex}`, ann);
     });
     const allPercents = points.flatMap((p) => [p.stepRate * 100, p.cumulativeRate * 100]);
     const { minY, maxY } = computeAdaptivePercentBounds(allPercents);
@@ -164,11 +168,13 @@ export function ConversationCacheRateChart({
       sliceFirstCall: plotted[0] ? plotted[0].step.callIndex + 1 : 0,
       sliceLastCall: plotted[plotted.length - 1] ? plotted[plotted.length - 1].step.callIndex + 1 : 0,
       modelLegend, hasMultiModel, modelRuns, switchBridges, switchCount: switchBridges.length,
-      minRate, maxRate, minY, ySpan, plotW, plotH,
+      minRate, maxRate, minY, ySpan, plotW, plotH, shortMissCount,
       stepLineD: buildLinePath(stepPts), stepAreaD: buildAreaPath(stepPts, STEP_PAD_TOP + plotH), cumLineD: buildLinePath(cumPts),
       tickIndices: computeUniformTickIndices(plotted.length, plotW < 360 ? 3 : 6),
     };
   }, [steps, annotations, svgWidth, startIdx]);
+
+  const totalMissCount = ttlSummary.expiredCount + chart.shortMissCount;
 
   const active =
     hoveredIdx !== null && hoveredIdx >= 0 && hoveredIdx < chart.plotted.length
@@ -186,15 +192,13 @@ export function ConversationCacheRateChart({
             均 {formatPercent(overallCacheHitRate)} · {formatPercent(chart.minRate)}~
             {formatPercent(chart.maxRate)}
           </span>
-          {ttlSummary.sampleCount > 0 && (
+          {(ttlSummary.sampleCount > 0 || chart.shortMissCount > 0) && (
             <span className="rounded bg-[var(--theme-surface-elevated)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--theme-text-secondary)] tabular-nums">
-              {ttlSummary.maxKeptGapMs !== null
-                ? `保活≤${formatCompactGap(ttlSummary.maxKeptGapMs)}`
-                : "暂无保活"}
-              {ttlSummary.expiredCount > 0
-                ? ` · 失效 ${ttlSummary.expiredCount} 次(中位 ${formatCompactGap(
-                    ttlSummary.medianExpiredGapMs ?? ttlSummary.minExpiredGapMs
-                  )})`
+              {ttlSummary.maxKeptGapMs !== null ? `保活≤${formatCompactGap(ttlSummary.maxKeptGapMs)}` : "暂无保活"}
+              {totalMissCount > 0
+                ? ttlSummary.expiredCount > 0
+                  ? ` · 失效 ${totalMissCount} 次(中位 ${formatCompactGap(ttlSummary.medianExpiredGapMs ?? ttlSummary.minExpiredGapMs)}${chart.shortMissCount > 0 ? ` · 含短间隔 ${chart.shortMissCount}` : ""})`
+                  : ` · 短间隔失效 ${chart.shortMissCount} 次`
                 : ""}
             </span>
           )}
@@ -210,7 +214,7 @@ export function ConversationCacheRateChart({
             <span className="inline-block h-0.5 w-3 border-t-2 border-dashed border-sky-500" />
             累计
           </span>
-          {ttlSummary.expiredCount > 0 && (
+          {totalMissCount > 0 && (
             <span className="inline-flex items-center gap-1 text-rose-600 dark:text-rose-400">
               <span className="inline-block size-2 rounded-full bg-rose-500" />
               失效
@@ -371,7 +375,7 @@ export function ConversationCacheRateChart({
 
           {chart.plotted.map((pt, idx) => {
             const isHovered = hoveredIdx === idx;
-            const isExpired = pt.ttl.status === "expired";
+            const isExpired = isCacheMissStatus(pt.ttl.status);
             const isCompacted = pt.ttl.status === "compacted";
             const isModelSwitch = chart.hasMultiModel && pt.ttl.modelSwitched;
             const dotColor = isExpired
@@ -421,9 +425,13 @@ export function ConversationCacheRateChart({
               <span className="text-[var(--theme-text-muted)]">当步缓存率</span>
               <span
                 className={
-                  active.stepRate < 0.5
-                    ? "font-bold text-amber-600 dark:text-amber-400"
-                    : "font-bold text-emerald-600 dark:text-emerald-400"
+                  isCacheMissStatus(active.ttl.status)
+                    ? "font-bold text-rose-600 dark:text-rose-400"
+                    : active.ttl.status === "compacted"
+                      ? "font-bold text-violet-600 dark:text-violet-400"
+                      : active.stepRate < 0.5
+                        ? "font-bold text-amber-600 dark:text-amber-400"
+                        : "font-bold text-emerald-600 dark:text-emerald-400"
                 }
               >
                 {formatPercent(active.stepRate)}
@@ -449,22 +457,28 @@ export function ConversationCacheRateChart({
                 </span>
                 <span
                   className={
-                    active.ttl.status === "expired"
+                    isCacheMissStatus(active.ttl.status)
                       ? "font-semibold text-rose-600 dark:text-rose-400"
                       : active.ttl.status === "kept"
                         ? "font-medium text-emerald-600 dark:text-emerald-400"
-                        : "text-[var(--theme-text-muted)]"
+                        : active.ttl.status === "compacted"
+                          ? "font-medium text-violet-600 dark:text-violet-400"
+                          : active.ttl.status === "model-switch"
+                            ? "font-medium text-amber-600 dark:text-amber-400"
+                            : "text-[var(--theme-text-muted)]"
                   }
                 >
                   {active.ttl.status === "expired"
                     ? "TTL 失效"
-                    : active.ttl.status === "kept"
-                      ? "缓存保活"
-                      : active.ttl.status === "compacted"
-                        ? "上下文压缩"
-                        : active.ttl.status === "model-switch"
-                          ? "切换模型"
-                          : "连续调用"}
+                    : active.ttl.status === "short-miss"
+                      ? "短间隔失效"
+                      : active.ttl.status === "kept"
+                        ? "缓存保活"
+                        : active.ttl.status === "compacted"
+                          ? "上下文压缩"
+                          : active.ttl.status === "model-switch"
+                            ? "切换模型"
+                            : "连续调用"}
                 </span>
               </div>
             )}
