@@ -16,6 +16,7 @@ const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const DEFAULT_GEMINI_DIR = path.join(os.homedir(), ".gemini");
 const DEFAULT_HOOKS_PATH = path.join(DEFAULT_GEMINI_DIR, "config", "hooks.json");
 const DEFAULT_OPT_OUT_PATH = path.join(os.homedir(), ".hamiji-sta", "compact-hook-disabled");
+const DEFAULT_LAST_OK_PATH = path.join(os.homedir(), ".hamiji-sta", "compact-hook-last-ok");
 const DEFAULT_LOG_PATH =
   process.platform === "darwin"
     ? path.join(os.homedir(), "Library", "Logs", "Antigravity", "language_server.log")
@@ -24,6 +25,8 @@ const LEGACY_SCRIPT_NAME = "context-compact-reminder.mjs";
 const LOG_HEAD_BYTES = 2048; // 仅读日志首 2KB 获取当前 language_server 启动时间戳
 const LOG_TAIL_BYTES = 128 * 1024; // 仅读日志尾 128KB 扫描近期 Hook 报错，避免全量读大日志
 const LOG_ACTIVE_WINDOW_MS = 30 * 60_000; // 日志 30 分钟内有写入视为 Antigravity 当前活跃运行
+const TRANSIENT_TIMEOUT_WINDOW_MS = 10 * 60_000; // 偶发休眠唤醒/瞬时拥塞超时的告警静默回绿窗口（10 分钟）
+const TRANSIENT_TIMEOUT_RE = /command timed out|context deadline exceeded/i;
 const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
 export const HOOK_KEY = "context-compact-reminder"; // 注册到 hooks.json 的独立顶级键名
@@ -402,7 +405,7 @@ export function installCompactReminderHook(options = {}) {
   const handler = {
     type: "command",
     command: expectedCmd,
-    timeout: 5,
+    timeout: 15,
   };
   const nextEntry = {
     enabled: true,
@@ -481,7 +484,10 @@ function parseGlogTimestamp(line, refMs) {
 
 /** 仅读 Antigravity 日志首 2KB 与尾 128KB，提取当前进程启动时刻及 400K Hook 近期报错 */
 function scanAntigravityHookLog(logPath, nowMs) {
-  const empty = { exists: false, active: false, serverStartedAtMs: null, errorCount: 0, lastErrorAt: "", lastErrorSnippet: "" };
+  const empty = {
+    exists: false, active: false, serverStartedAtMs: null, errorCount: 0,
+    lastErrorAt: "", lastErrorAtMs: null, lastErrorSnippet: "", allErrorsTransientTimeout: false,
+  };
   if (!logPath || !fs.existsSync(logPath)) return empty;
 
   let fd;
@@ -516,12 +522,9 @@ function scanAntigravityHookLog(logPath, nowMs) {
     const tailLines = tailBuf.toString("utf8").split(/\r?\n/);
     const startIdx = tailStart > 0 ? 1 : 0;
 
-    let failedCount = 0;
-    let lastFailedAt = "";
-    let lastFailedSnippet = "";
-    let panicCount = 0;
-    let lastPanicAt = "";
-    let lastPanicSnippet = "";
+    let failedCount = 0, nonTimeoutFailedCount = 0, panicCount = 0;
+    let lastFailedAt = "", lastFailedAtMs = null, lastFailedSnippet = "";
+    let lastPanicAt = "", lastPanicAtMs = null, lastPanicSnippet = "";
 
     const failedRe = /(?:pre-invocation|stop)\s+hook\s+"jsonhook__context-compact-reminder[^"]*"\s+failed:\s*(.+)$/i;
     const panicRe = /hook\s+"jsonhook__context-compact-reminder[^"]*"\s+panicked:\s*(.+)$/i;
@@ -533,10 +536,11 @@ function scanAntigravityHookLog(logPath, nowMs) {
       if (failedMatch) {
         failedCount += 1;
         const ts = parseGlogTimestamp(line, nowMs);
-        if (ts) lastFailedAt = ts.label;
+        if (ts) { lastFailedAt = ts.label; lastFailedAtMs = ts.ms; }
         let snippet = failedMatch[1].trim();
         const nextLine = (tailLines[i + 1] || "").trim();
         if (nextLine.startsWith("Error:")) snippet = nextLine;
+        if (!TRANSIENT_TIMEOUT_RE.test(snippet)) nonTimeoutFailedCount += 1;
         lastFailedSnippet = snippet.slice(0, 140);
         continue;
       }
@@ -544,19 +548,19 @@ function scanAntigravityHookLog(logPath, nowMs) {
       if (panicMatch) {
         panicCount += 1;
         const ts = parseGlogTimestamp(line, nowMs);
-        if (ts) lastPanicAt = ts.label;
+        if (ts) { lastPanicAt = ts.label; lastPanicAtMs = ts.ms; }
         lastPanicSnippet = panicMatch[1].trim().slice(0, 140);
       }
     }
 
     const useFailed = failedCount > 0;
     return {
-      exists: true,
-      active,
-      serverStartedAtMs,
+      exists: true, active, serverStartedAtMs,
       errorCount: useFailed ? failedCount : panicCount,
       lastErrorAt: useFailed ? lastFailedAt : lastPanicAt,
+      lastErrorAtMs: useFailed ? lastFailedAtMs : lastPanicAtMs,
       lastErrorSnippet: useFailed ? lastFailedSnippet : lastPanicSnippet,
+      allErrorsTransientTimeout: panicCount === 0 && failedCount > 0 && nonTimeoutFailedCount === 0,
     };
   } catch {
     return empty;
@@ -602,6 +606,11 @@ export function inspectCompactReminderHookHealth(options = {}) {
     : options.hooksPath
       ? ""
       : DEFAULT_LOG_PATH;
+  const lastOkPath = options.lastOkPath !== undefined
+    ? options.lastOkPath
+    : options.hooksPath
+      ? null
+      : DEFAULT_LAST_OK_PATH;
 
   const base = (status, summary, detail, extra = {}) => ({
     status,
@@ -715,17 +724,26 @@ export function inspectCompactReminderHookHealth(options = {}) {
     );
   }
 
-  if (logInfo.exists && logInfo.active) {
-    const configNewerThanServer = logInfo.serverStartedAtMs !== null && hooksMtimeMs > logInfo.serverStartedAtMs + 2000;
-    if (logInfo.errorCount > 0 && configNewerThanServer) {
-      return base(
-        "warn",
-        "配置已修复，需重启 Antigravity",
-        "磁盘上的新版配置已就绪，但当前 Antigravity 仍按启动时的内存缓存报错；完全退出并重开 Antigravity 即可生效。",
-        { needsRestart: true, ...logExtra }
-      );
+  if (logInfo.exists && logInfo.active && logInfo.errorCount > 0) {
+    let lastOkAtMs = null;
+    if (lastOkPath) {
+      try { lastOkAtMs = fs.statSync(lastOkPath).mtimeMs; } catch { /* ignore */ }
     }
-    if (logInfo.errorCount > 0) {
+    const recoveredAfterError = logInfo.lastErrorAtMs !== null && lastOkAtMs !== null && lastOkAtMs > logInfo.lastErrorAtMs + 1000;
+    const staleTransientTimeout =
+      logInfo.allErrorsTransientTimeout &&
+      logInfo.lastErrorAtMs !== null &&
+      nowMs - logInfo.lastErrorAtMs > TRANSIENT_TIMEOUT_WINDOW_MS;
+    if (!recoveredAfterError && !staleTransientTimeout) {
+      const configNewerThanServer = logInfo.serverStartedAtMs !== null && hooksMtimeMs > logInfo.serverStartedAtMs + 2000;
+      if (configNewerThanServer) {
+        return base(
+          "warn",
+          "配置已修复，需重启 Antigravity",
+          "磁盘上的新版配置已就绪，但当前 Antigravity 仍按启动时的内存缓存报错；完全退出并重开 Antigravity 即可生效。",
+          { needsRestart: true, ...logExtra }
+        );
+      }
       return base(
         "error",
         "400K 提醒运行报错",
@@ -760,6 +778,14 @@ if (isDirectRun) {
       try {
         const payload = raw.trim() ? JSON.parse(raw) : {};
         process.stdout.write(`${JSON.stringify(handleHookPayload(payload))}\n`);
+        // 节流记录最近一次成功执行时间戳（30s），用于日志中偶发超时后自动回绿
+        try {
+          const prevMtime = fs.existsSync(DEFAULT_LAST_OK_PATH) ? fs.statSync(DEFAULT_LAST_OK_PATH).mtimeMs : 0;
+          if (Date.now() - prevMtime >= 30_000) {
+            fs.mkdirSync(path.dirname(DEFAULT_LAST_OK_PATH), { recursive: true });
+            fs.writeFileSync(DEFAULT_LAST_OK_PATH, `${new Date().toISOString()}\n`, "utf8");
+          }
+        } catch { /* ignore */ }
       } catch {
         // 异常静默降级，绝不阻塞主会话
         process.stdout.write("{}\n");

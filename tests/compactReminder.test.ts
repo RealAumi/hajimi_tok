@@ -35,6 +35,7 @@ interface HookModule {
     geminiDir?: string;
     hooksPath?: string;
     optOutPath?: string | null;
+    lastOkPath?: string | null;
     logPath?: string;
     expectedCmd?: string;
     nowMs?: number;
@@ -477,6 +478,30 @@ describe("400K Context Compact Soft-Reminder Hook", () => {
     const needsRestart = mod.inspectCompactReminderHookHealth({ geminiDir, hooksPath, optOutPath, logPath, nowMs: now });
     expect(needsRestart.status).toBe("warn");
     expect(needsRestart.needsRestart).toBe(true);
+
+    // 9. 偶发系统唤醒/拥塞超时：10 分钟内无成功心跳仍报红；超过 10 分钟或有更新的成功心跳自动回绿
+    const timeoutLogPath = path.join(dir, "timeout.log");
+    const lastOkPath = path.join(dir, "last-ok");
+    fs.utimesSync(hooksPath, hooksTime, hooksTime);
+    fs.writeFileSync(
+      timeoutLogPath,
+      "ERROR: logging before google.Init: I1201 19:03:25.000000 1 server.go:2796] Starting language server process with pid 123\n" +
+      'ERROR: logging before google.Init: E1201 19:08:10.123500 99 provider.go:34] pre-invocation hook "jsonhook__context-compact-reminder_PreInvocation_0_0" failed: command timed out after 5s: context deadline exceeded\n',
+      "utf8"
+    );
+    fs.utimesSync(timeoutLogPath, logTime, logTime);
+    expect(mod.inspectCompactReminderHookHealth({ geminiDir, hooksPath, optOutPath, lastOkPath, logPath: timeoutLogPath, nowMs: now }).status).toBe("error");
+    // 9.1 后续 Hook 成功执行（lastOk 晚于超时时刻）-> 自动回绿
+    fs.writeFileSync(lastOkPath, "ok\n", "utf8");
+    const okAfterErr = new Date(2026, 11, 1, 19, 8, 30);
+    fs.utimesSync(lastOkPath, okAfterErr, okAfterErr);
+    expect(mod.inspectCompactReminderHookHealth({ geminiDir, hooksPath, optOutPath, lastOkPath, logPath: timeoutLogPath, nowMs: now }).status).toBe("ok");
+    // 9.2 无心跳文件但偶发超时已超过 10 分钟 -> 静默回绿
+    fs.rmSync(lastOkPath);
+    const laterNow = new Date(2026, 11, 1, 19, 20, 0).getTime();
+    const laterLogTime = new Date(2026, 11, 1, 19, 19, 0);
+    fs.utimesSync(timeoutLogPath, laterLogTime, laterLogTime);
+    expect(mod.inspectCompactReminderHookHealth({ geminiDir, hooksPath, optOutPath, lastOkPath, logPath: timeoutLogPath, nowMs: laterNow }).status).toBe("ok");
   });
 
   it("exposes GET /api/hook/compact/status and POST /api/hook/compact/repair with proper status codes", async () => {
