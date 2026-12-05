@@ -3,7 +3,8 @@
 - `utils.ts`｜`cn()` Tailwind 类名合并
 - `avatarMilestones.ts`｜12 档全机累计 Token 解锁头像体系（默认 / 500M / 1B / 3B / 5B / 7B / 10B / 12B / 15B / 17B / 20B / 25B 日夜双套素材、本机/同步/停用历史拆解持久化、不受周期与筛选影响、自动跟随最高档与本地偏好钩子）
 - `brandBlessings.ts`｜MiTok Logo 三连击隐藏彩蛋的 30 句吉祥话文案与无重复洗牌抽签状态机
-- `models.ts`｜前后端共用的模型池判定（Claude / Gemini / 其他）、模型过滤匹配、紧凑短名与顶栏配额池快捷项生成器
+- `models.ts`｜复用 `deploy/remote-board/modelPools.mjs` 单一真源的模型池判定、过滤匹配、紧凑短名与顶栏配额池快捷项生成器
+- `callChartModel.ts`｜单次调用节点曲线图纯数据建模层（多模型防撞色图例、TTL 缓存归因、断线分段路径与坐标刻度计算）
 - `format.ts`｜数值/时间格式化、今日摘要提取、周满额反算与重置日历生成
 - `useWeeklyCalibration.ts`｜周配额剩余 `%` 抗瞬断同步、只读云端镜像实时快照跟随、按池隔离防抖写回与卸载立即刷盘 Hook
 - `cacheTtl.ts`｜前后端共享的实测缓存 TTL 衰减、短间隔失效标注、压缩剔除、折线节点缓存归因与距上步间隔解析及热冷态推算

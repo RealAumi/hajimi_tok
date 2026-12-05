@@ -1,8 +1,9 @@
 若本文件夹结构或内容变化，请更新本文件。
 
 - `install.sh`｜防误下 ZIP 的一行标准安装脚本（校验 git、Node >=22.12 与 npm、克隆/更新仓库、`npm ci` 构建并在 macOS 自动注册常驻服务）
+- `build-server.mjs`｜利用内置 `esbuild` 将 `server/index.ts` 预编译为单文件纯 Node 22 ESM 产物 `build/server.mjs`，供常驻服务脱离 `tsx` 直跑以降低内存
 - `dev.mjs`｜开发期并行拉起后端 API（`:4318`）与 Vite 热更新（`:5173`）
-- `service.mjs`｜macOS `launchd` 常驻服务管理（`install / restart / stop / status`，含 PATH/HOME 与守护策略退订开关持久写入 plist、旧 plist 迁移与可选 `statusLine` / 400K 压缩 Hook 注册）
+- `service.mjs`｜macOS `launchd` 常驻服务管理（`install / restart / stop / status`，优先运行预编译 `build/server.mjs` 并自动迁移旧 `tsx` plist，含 PATH/HOME 与守护策略退订开关持久写入 plist 及可选 `statusLine` / 400K 压缩 Hook 注册）
 - `update.mjs`｜手动与常驻后台共用自更新脚本（进程锁、干净工作区校验、`git fetch` + `pull --ff-only`、`.git/mitok-last-build-head` 陈旧构建兜底补编、按需 `npm ci` + `build` 失败自动回滚 `reset --hard` 与依赖、XML 反转义 plist 识别、重启常驻与可选仓库外 `~/.config/mitok/post-update.sh` 远程同步钩子）
 - `statusline-bridge.mjs`｜可选 `agy` CLI 官方 `statusLine` 配额桥接（支持 `--install` 无侵入升级旧 Node 路径并拒绝覆盖自定义包装命令，及 `--login` 多账号隔离周剩同步与退出码校验）
 - `compact-reminder-hook.mjs`｜Antigravity 全局 400K 上下文 `/compact` 轻量软提醒 Hook（`PreInvocation` + `Stop` 单次兜底、1 行素色引用 + 单行裸 `/compact` 复制框防桌面端粘贴漏触发斜杠菜单、遗留旧脚本自迁移、配置与运行日志体检 `--status`，拒绝覆盖含 shell 串接符的自定义包装命令）

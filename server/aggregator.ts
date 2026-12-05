@@ -1,17 +1,21 @@
 /**
- * Input: node:fs/os/path、./scanner、./pricing、./quotaCycle 与 ../src/types/telemetry 类型契约。
+ * Input: ./aggregatorHelpers、./scanner、./pricing、./quotaCycle、./resetStore 与 ../src/types/telemetry 类型契约。
  * Output: 导出 createTelemetryService() 及配额池匹配与周期切分重导出，实现 TelemetryProvider。
  * Pos: 服务端聚合计算层，衔接底层增量扫描器、配额周期引擎与上层 HTTP API / CLI。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
 import type {
   CallNodePoint, ConversationDetail, ConversationUsageSummary, DashboardSummaryPayload,
   GlobalKpiTotals, LivePoolQuotaSnapshot, ModelPriceRate, ModelUsageBreakdown, QuotaCycleMode,
   StepUsageRecord, TelemetryFilterOptions, TelemetryProvider, UsageTimeBucket, WorkspaceUsageBreakdown,
 } from "../src/types/telemetry";
+import {
+  getLiveQuotaFileSig,
+  projectConversationSteps,
+  RAW_TTL_CACHE,
+  stripSteps,
+  toLocalBucketKeys,
+} from "./aggregatorHelpers";
 import { DEFAULT_MODEL_PRICING } from "./pricing";
 import { computeQuotaCycleWindow, getStepsTimestampMs, matchesModelQuery, resolveQuotaCycleBlocks, type PoolWindowsOverride } from "./quotaCycle";
 import { createTelemetryScanner, TEMP_CHAT_WORKSPACE } from "./scanner";
@@ -27,151 +31,6 @@ import { attachConversationGroupMembers } from "../src/lib/conversationGroups";
 export { matchesModelQuery, resolveQuotaCycleBlocks };
 
 const MAX_CALL_TIMELINE_NODES = 5000; // 折线图返回的调用节点上限，确保几千轮长程工作也能完整查看全量节点曲线
-type CachedRawTtl = ReturnType<typeof analyzeStepCacheTtl> & { byStep: Map<StepUsageRecord, StepCacheTtlAnnotation> };
-const RAW_TTL_CACHE = new WeakMap<StepUsageRecord[], CachedRawTtl>(); // 按会话原始步骤引用缓存 TTL 解析与单步标注索引
-
-const BUCKET_KEY_CACHE = new Map<number, { dayKey: string; dayLabel: string }>(); // 15 分钟槽 -> 本地日桶键缓存（兼容 15/45 分钟偏移时区）
-
-/** 读取 live-quota.json 的轻量文件指纹（mtimeMs:size:ino），缺失返回 "0" */
-function getLiveQuotaFileSig(customPath?: string): string {
-  const p = customPath || process.env.AGY_LIVE_QUOTA_FILE?.trim() || path.join(os.homedir(), ".hamiji-sta", "live-quota.json");
-  try { const st = fs.statSync(p); return `${st.mtimeMs}:${st.size}:${st.ino}`; } catch { return "0"; }
-}
-
-/**
- * 职责：将毫秒时间戳转换为本地时区的 YYYY-MM-DD 日期键（15 分钟槽缓存，无效时间戳返回 null 不回退今日）。
- * 参数：tsMs — 毫秒时间戳。
- * 返回值：{ dayKey, dayLabel } 或 null。
- */
-function toLocalBucketKeys(tsMs: number): { dayKey: string; dayLabel: string } | null {
-  if (!Number.isFinite(tsMs) || tsMs <= 0) return null;
-  const slot = Math.floor(tsMs / 900_000);
-  const hit = BUCKET_KEY_CACHE.get(slot);
-  if (hit) return hit;
-
-  const valid = new Date(tsMs);
-  const pad = (n: number) => String(n).padStart(2, "0");
-  const mm = pad(valid.getMonth() + 1);
-  const dd = pad(valid.getDate());
-  const out = { dayKey: `${valid.getFullYear()}-${mm}-${dd}`, dayLabel: `${mm}-${dd}` };
-  if (BUCKET_KEY_CACHE.size >= 512) BUCKET_KEY_CACHE.clear();
-  BUCKET_KEY_CACHE.set(slot, out);
-  return out;
-}
-
-/**
- * 职责：剥离 steps 大数组生成轻量会话列表项。
- * 参数：detail — 完整会话详情对象。
- * 返回值：ConversationUsageSummary 汇总项。
- */
-function stripSteps(detail: ConversationDetail): ConversationUsageSummary {
-  // 0. 解构移除单步明细与工具计数字典
-  const { steps: _steps, toolUsageCounts: _tools, ...summary } = detail;
-  return summary;
-}
-
-/**
- * 职责：将会话按单步配额池窗口判定器精确裁剪，杜绝跨周期长会话把旧周期 Token 混入当前周期。
- * 思路：1) 筛选同时命中模型池与配额周期判定器的推理步；2) 重新累加全部 Token 与成本指标；3) 无命中时返回 null（或保留空壳父会话供子代理归并）。
- * 参数：conv — 原始完整会话详情；modelQuery — 模型过滤词；stepTimeFilter — 单步时间判定器；keepAsZeroShell — 是否保留空壳父会话。
- * 返回值：裁剪重算后的 ConversationDetail 或 null。
- */
-function projectConversationSteps(
-  conv: ConversationDetail,
-  modelQuery: string,
-  stepTimeFilter: ((modelName: string, modelId: string, tsMs: number) => boolean) | null,
-  keepAsZeroShell = false
-): ConversationDetail | null {
-  // 0. 按模型池与单步配额池周期边界双重过滤推理步骤（复用预解析时间戳索引）
-  const stepTsList = stepTimeFilter ? getStepsTimestampMs(conv.steps) : null;
-  const matchedSteps = conv.steps.filter((s, idx) => {
-    if (!matchesModelQuery(s.modelName, s.modelId, modelQuery)) return false;
-    if (stepTimeFilter) {
-      const ts = stepTsList![idx];
-      if (ts <= 0 || !stepTimeFilter(s.modelName, s.modelId, ts)) return false;
-    }
-    return true;
-  });
-
-  // 1.1. 若无单步记录但无步骤空会话自身落在模型与时间窗内，则原样保留
-  if (matchedSteps.length === 0) {
-    if (conv.steps.length === 0 && matchesModelQuery(conv.primaryModel, "", modelQuery)) {
-      const modTs = Date.parse(conv.lastModifiedAt);
-      const inWindow =
-        !stepTimeFilter || (!Number.isNaN(modTs) && stepTimeFilter(conv.primaryModel, "", modTs));
-      if (inWindow) return conv;
-    }
-    if (!keepAsZeroShell) return null;
-  }
-
-  // 1.2. 基于命中的推理步骤重新汇总 Token 与成本指标
-  const modelMap = new Map<string, number>();
-  const toolUsageCounts: Record<string, number> = {};
-  let inputTokens = 0;
-  let cacheReadTokens = 0;
-  let outputTokens = 0;
-  let thinkingTokens = 0;
-  let responseTokens = 0;
-  let peakContextUsed = 0;
-  let contextLimit = 0;
-  let totalLatencyMs = 0;
-  let estimatedCostUsd = 0;
-  let cacheSavedUsd = 0;
-
-  for (const s of matchedSteps) {
-    inputTokens += s.inputTokens;
-    cacheReadTokens += s.cacheReadTokens;
-    outputTokens += s.outputTokens;
-    thinkingTokens += s.thinkingTokens;
-    responseTokens += s.responseTokens;
-    if (s.contextUsed > peakContextUsed) peakContextUsed = s.contextUsed;
-    if (s.contextLimit > contextLimit) contextLimit = s.contextLimit;
-    totalLatencyMs += s.latencyMs;
-    estimatedCostUsd += s.estimatedCostUsd;
-    cacheSavedUsd += s.cacheSavedUsd;
-    modelMap.set(s.modelName, (modelMap.get(s.modelName) ?? 0) + s.totalTokens);
-    for (const t of s.toolNames) {
-      toolUsageCounts[t] = (toolUsageCounts[t] ?? 0) + 1;
-    }
-  }
-
-  const models = [...modelMap.entries()]
-    .sort((a, b) => b[1] - a[1])
-    .map(([m]) => m);
-  const totalTokens = inputTokens + cacheReadTokens + outputTokens;
-  const promptSum = inputTokens + cacheReadTokens;
-  const lastStep = matchedSteps[matchedSteps.length - 1];
-  const lastStepTs = lastStep ? lastStep.timestamp : conv.lastModifiedAt;
-  const latestContextUsed = lastStep
-    ? lastStep.contextUsed > 0
-      ? lastStep.contextUsed
-      : lastStep.inputTokens + lastStep.cacheReadTokens
-    : 0;
-
-  return {
-    ...conv,
-    lastModifiedAt: lastStepTs || conv.lastModifiedAt,
-    sourceUpdatedAt: conv.lastModifiedAt,
-    models: models.length > 0 ? models : conv.models,
-    primaryModel: models[0] || conv.primaryModel,
-    callCount: matchedSteps.length,
-    inputTokens,
-    cacheReadTokens,
-    outputTokens,
-    thinkingTokens,
-    responseTokens,
-    totalTokens,
-    cacheHitRate: promptSum > 0 ? cacheReadTokens / promptSum : 0,
-    peakContextUsed,
-    latestContextUsed,
-    contextLimit,
-    totalLatencyMs,
-    estimatedCostUsd,
-    cacheSavedUsd,
-    steps: matchedSteps,
-    toolUsageCounts,
-  };
-}
 
 /** 服务端内部扩展查询选项（支持多账号聚合下按配额池或按源覆写周期时间窗） */
 export interface SummaryQueryOptions extends TelemetryFilterOptions {

@@ -15,3 +15,4 @@
 - `chartWidth.test.ts`｜图表容器宽度监听（同步测量、`ResizeObserver`、window resize 回退与清理）及 SVG `viewBox` / `max-w-full` 防溢出回归单测
 - `resilientFetch.test.ts`｜Safari/iOS `Load failed` 瞬断退避重试、503 恢复、挂起超时重试及后台/取消假错静默过滤回归单测
 - `quotaRefresh.test.ts`｜官方周剩手动刷新器单飞防重、成功冷却/失败免冷却、`POST /api/quota/refresh` 路由状态码、远程看板指令队列/回执，以及换号最新隔离邮箱识别、T3 已禁用实例自动隐藏与单源 `accountKey` 透出、100% 滑动假重置过滤、同账号副机实时配额合入与单账号视图副机顶栏保留回归单测
+- `uiSmoke.test.tsx`｜本地 TS 与云端 MJS 模型池单一真源一致性、`callChartModel` 纯数据建模，以及 `KpiCards`/`SourceSwitcherBar`/`DailyUsageCard`/`CacheHitRateCard`/`ModelCallChart`/`ConversationExplorer`/`ConversationCacheRateChart`/`ThemeSwitcher` 核心组件 SSR 无崩溃冒烟测试

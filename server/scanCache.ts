@@ -32,6 +32,7 @@ export interface PersistentScanCache {
 const SAVE_DEBOUNCE_MS = 8000; // 常驻增量更新防抖延迟（8s），避免 Swarm 高频写入时反复全量序列化 30MB+ 缓存
 const PARSER_FILES = [
   "scanner.ts",
+  "scannerParsers.ts",
   "protobuf.ts",
   "workspaceNormalize.ts",
   "t3Threads.ts",
@@ -41,9 +42,10 @@ const PARSER_FILES = [
 
 /** 自动汇总解析链路源码指纹，迭代改任何解析逻辑时自动失效旧缓存，零手工维护版本号 */
 function computeParserCodeSig(): string {
+  const serverDir = path.resolve(import.meta.dirname, "..", "server");
   const parts = PARSER_FILES.map((name) => {
     try {
-      const st = fs.statSync(path.join(import.meta.dirname, name));
+      const st = fs.statSync(path.join(serverDir, name));
       return `${name}:${st.mtimeMs}:${st.size}`;
     } catch {
       return `${name}:0`;

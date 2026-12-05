@@ -478,6 +478,22 @@ export function App() {
                     fallbackCycleLabel = `${formatDateTime(new Date(sMs).toISOString()).slice(0, 11)} ~ ${formatDateTime(new Date(eMs).toISOString()).slice(0, 11)}`;
                   }
                 }
+                let compactCycleLabel =
+                  cycle === "all"
+                    ? "全部周期"
+                    : cycle === "prev-7d"
+                      ? "上一 7d"
+                      : cycle === "7d"
+                        ? "当前 7d"
+                        : fallbackCycleLabel;
+                if (cycle.startsWith("window:")) {
+                  const [, sStr, eStr] = cycle.split(":");
+                  const sMs = Number(sStr);
+                  const eMs = Number(eStr);
+                  if (Number.isFinite(sMs) && Number.isFinite(eMs)) {
+                    compactCycleLabel = `${formatDateTime(new Date(sMs).toISOString()).slice(0, 5)}~${formatDateTime(new Date(eMs).toISOString()).slice(0, 5)}`;
+                  }
+                }
                 return (
                   <Select value={cycle} onValueChange={(v) => setCycle(v as QuotaCycleMode)}>
                     <SelectTrigger
@@ -485,7 +501,10 @@ export function App() {
                       className="h-7 min-w-0 flex-1 rounded-lg px-2 text-xs font-medium tabular-nums sm:h-8 sm:w-auto sm:flex-none sm:min-w-[172px] sm:max-w-[258px] sm:px-2.5"
                       aria-label="配额周期切换"
                     >
-                      <SelectValue placeholder="当前 7d 周周期" />
+                      <span className="truncate sm:hidden">{compactCycleLabel}</span>
+                      <span className="hidden min-w-0 truncate sm:inline">
+                        <SelectValue placeholder="当前 7d 周周期" />
+                      </span>
                     </SelectTrigger>
                     <SelectContent>
                       {!cycleInOptions && (

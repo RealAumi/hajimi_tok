@@ -1,11 +1,17 @@
 /**
- * Input: 原始模型名称与模型 ID 字符串。
- * Output: 导出统一的模型池判定（Claude / Gemini / 其他）、模型过滤匹配、紧凑短名与顶栏配额池快捷项生成器 buildModelShortcuts。
- * Pos: 前后端共用的模型家族与配额池唯一真源（src/lib/models.ts），消除服务端与前端多处重复正则与漂移风险。
+ * Input: 原始模型名称、模型 ID 与 deploy/remote-board/modelPools.mjs 单一模型池真源。
+ * Output: 透传导出统一模型池判定（resolveModelPool / matchesModelQuery），并导出紧凑短名与顶栏配额池快捷项生成器 buildModelShortcuts。
+ * Pos: 前后端共用的模型家族与配额池适配层（src/lib/models.ts），复用 deploy/remote-board/modelPools.mjs 消除本地与云端漂移风险。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 
-export type ModelPoolKind = "claude" | "gemini" | "other";
+import {
+  resolveModelPool,
+  matchesModelQuery,
+  type ModelPoolKind,
+} from "../../deploy/remote-board/modelPools.mjs";
+
+export { resolveModelPool, matchesModelQuery, type ModelPoolKind };
 
 /** 顶栏配额池快捷切换项结构 */
 export interface ModelShortcutItem {
@@ -16,9 +22,6 @@ export interface ModelShortcutItem {
   hotkey: string; // 数字快捷键（1~9）
 }
 
-const CLAUDE_TOKENS = ["claude", "anthropic", "opus", "sonnet", "haiku", "fable"];
-const GEMINI_TOKENS = ["gemini", "argon", "carbon", "neon", "hydrogen", "lithium", "pro", "flash", "orchestrator"];
-
 /** 剥离模型名称末尾的推理档位括号后缀（如 "(High)"、"(Medium)"） */
 export function stripModelReasoningSuffix(modelName: string): string {
   return (modelName || "Unknown").replace(/\s*\([^)]*\)\s*$/g, "").trim();
@@ -27,24 +30,6 @@ export function stripModelReasoningSuffix(modelName: string): string {
 /** 剥离模型前缀（如 "Claude " / "Gemini 4 "），保留档位后缀供紧凑表格/明细展示 */
 export function stripModelBrandPrefix(modelName: string): string {
   return (modelName || "Unknown").replace(/^Claude\s+|^Gemini\s+\d+(?:\.\d+)?\s+/i, "").trim() || "Unknown";
-}
-
-/** 判定模型文本所属配额池（claude / gemini / other） */
-export function resolveModelPool(text: string): ModelPoolKind {
-  const lower = (text || "").toLowerCase();
-  if (CLAUDE_TOKENS.some((t) => lower.includes(t))) return "claude";
-  if (GEMINI_TOKENS.some((t) => lower.includes(t))) return "gemini";
-  return "other";
-}
-
-/** 判断模型名称或模型 ID 是否命中配额池（pool:claude / pool:gemini）或关键字过滤 */
-export function matchesModelQuery(modelName: string, modelId: string, query: string): boolean {
-  const needle = query.trim().toLowerCase();
-  if (!needle) return true;
-  const hay = `${modelName} ${modelId}`.toLowerCase();
-  if (needle === "pool:claude") return resolveModelPool(hay) === "claude";
-  if (needle === "pool:gemini") return resolveModelPool(hay) === "gemini";
-  return hay.includes(needle);
 }
 
 /** 提取紧凑模型短名（去代际前缀与推理档位后缀，连字符 ID 与展示名对齐） */

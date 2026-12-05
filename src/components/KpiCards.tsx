@@ -413,14 +413,14 @@ export const KpiCards = memo(function KpiCards({
               <div style={{ width: `${inputPct}%`, backgroundColor: "var(--theme-chart-1)" }} className="transition-all duration-300" />
               <div style={{ width: `${outputPct}%`, backgroundColor: "var(--theme-chart-4)" }} className="transition-all duration-300" />
             </div>
-            <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 font-mono text-[10px] text-[var(--theme-text-muted)] tabular-nums sm:text-[10.5px]">
-              <span className="inline-flex items-center gap-1">
+            <div className="flex items-center justify-between gap-x-2 gap-y-0.5 font-mono text-[10px] text-[var(--theme-text-muted)] tabular-nums sm:flex-wrap sm:text-[10.5px]">
+              <span className="inline-flex items-center gap-1 whitespace-nowrap">
                 <i className="size-1.5 rounded-full" style={{ backgroundColor: "var(--theme-chart-2)" }} />缓 {formatTokens(totals.cacheReadTokens)}
               </span>
-              <span className="inline-flex items-center gap-1">
+              <span className="inline-flex items-center gap-1 whitespace-nowrap">
                 <i className="size-1.5 rounded-full" style={{ backgroundColor: "var(--theme-chart-1)" }} />新 {formatTokens(totals.inputTokens)}
               </span>
-              <span className="inline-flex items-center gap-1">
+              <span className="hidden items-center gap-1 whitespace-nowrap sm:inline-flex">
                 <i className="size-1.5 rounded-full" style={{ backgroundColor: "var(--theme-chart-4)" }} />出 {formatTokens(totals.outputTokens)}
               </span>
             </div>

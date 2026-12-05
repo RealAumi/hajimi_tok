@@ -1,5 +1,5 @@
 /**
- * Input: Node 22 内置 http/fs/path/crypto/zlib 模块、环境变量（VIEW_PASSWORD/PUSH_TOKEN/COOKIE_SECRET 及可选 COOKIE_NAME/GCS_BUCKET/SNAPSHOT_FILE）、sw.js 与 dist/ 构建产物。
+ * Input: Node 22 内置 http/fs/path/crypto/zlib 模块、./peerMerge.mjs、./peerStore.mjs、./snapshotOps.mjs、环境变量（VIEW_PASSWORD/PUSH_TOKEN/COOKIE_SECRET 及可选 COOKIE_NAME/GCS_BUCKET/SNAPSHOT_FILE）、sw.js 与 dist/ 构建产物。
  * Output: 启动带口令门禁、SW 秒开 App Shell、增量快照接收与非阻塞双模式持久化（GCP GCS 或 VPS 本地磁盘）的 MiTok 只读远程看板 HTTP 服务。
  * Pos: 可直接部署至 GCP Cloud Run 或任意自有 VPS/Docker 的通用脱敏远程看板服务端模板（deploy/remote-board/server.mjs）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
@@ -12,6 +12,7 @@ import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { buildEmptyPeerViewShell, createPeerLedgerStore, findPeerConversationDetail, handlePeerLedgerRoute, mergePeerLedgersIntoSources, mergePeerLedgersIntoSummary } from "./peerMerge.mjs";
 import { createAuthLimiter, createWriteQueue, decodeJsonBody, encodeStorageJson, fetchGcsGeneration, gunzipSafe, parseCookies, readBody, readGcsObject, safeDecodeSegment, writeDiskAtomic, writeGcsObject } from "./peerStore.mjs";
+import { applyDeltaSnapshot, applySyncLabel, buildSyntheticConversationDetail, filterSummaryInMemory, formatBeijingTime } from "./snapshotOps.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 8080);
@@ -102,13 +103,6 @@ function buildAuthCookie(req, clear = false) {
   return attrs.join("; ");
 }
 
-function formatBeijingTime(iso) {
-  const ms = Date.parse(iso || "");
-  const bj = new Date((Number.isFinite(ms) ? ms : Date.now()) + 8 * 3600_000);
-  const p = (n) => String(n).padStart(2, "0");
-  return `${p(bj.getUTCHours())}:${p(bj.getUTCMinutes())}:${p(bj.getUTCSeconds())}`;
-}
-
 // --- Remote quota refresh command queue (zero credentials in cloud, picked up by home pusher) ---
 const QUOTA_CMD_COOLDOWN_MS = 60_000;
 const QUOTA_CMD_TTL_MS = 180_000;
@@ -196,98 +190,6 @@ async function getSnapshot(forceRefresh = false) {
   return snapshotCache;
 }
 
-function applyViewPatch(prevView, patch) {
-  if (!patch || typeof patch !== "object") return prevView;
-  if (patch.mode === "full" && patch.data) return patch.data;
-  if (!prevView) return null;
-
-  const next = { ...prevView };
-  for (const [k, v] of Object.entries(patch.fields || {})) {
-    if (v === null) delete next[k];
-    else next[k] = v;
-  }
-  if (patch.callTimelineDelta) {
-    const d = patch.callTimelineDelta;
-    if (d.mode === "replace" && Array.isArray(d.nodes)) {
-      next.callTimeline = d.nodes;
-    } else if (d.mode === "splice" && Array.isArray(d.tailNodes)) {
-      const prevNodes = Array.isArray(prevView.callTimeline) ? prevView.callTimeline : [];
-      const startIdx = d.startIdx || 0;
-      const keepCount = d.keepCount || 0;
-      next.callTimeline = [...prevNodes.slice(startIdx, startIdx + keepCount), ...d.tailNodes];
-    } else if (d.mode === "append" && Array.isArray(d.nodes)) {
-      const prevNodes = Array.isArray(prevView.callTimeline) ? prevView.callTimeline : [];
-      const minSeq = Number.isFinite(d.minSeq) ? d.minSeq : -Infinity;
-      next.callTimeline = [...prevNodes.filter((n) => n.seq >= minSeq && n.seq <= d.afterSeq), ...d.nodes];
-    }
-  }
-  if (patch.conversationsDelta) {
-    const cd = patch.conversationsDelta;
-    if (cd.mode === "replace" && Array.isArray(cd.items)) {
-      next.conversations = cd.items;
-    } else if (cd.mode === "patch") {
-      const byId = new Map((prevView.conversations || []).map((c) => [c.conversationId, c]));
-      for (const c of cd.upsert || []) byId.set(c.conversationId, c);
-      next.conversations = Array.isArray(cd.orderIds)
-        ? cd.orderIds.map((id) => byId.get(id)).filter(Boolean)
-        : [...byId.values()];
-    }
-  }
-  return next;
-}
-
-function applyDeltaSnapshot(prevSnap, payload) {
-  if (!prevSnap || !prevSnap.summaries) return { ok: false, reason: "no_base" };
-  if (!payload.baseRevision || prevSnap.revision !== payload.baseRevision) {
-    return { ok: false, reason: "revision_mismatch", serverRevision: prevSnap.revision || null };
-  }
-  const nextSummaries = { ...prevSnap.summaries };
-  for (const key of payload.removedViewKeys || []) delete nextSummaries[key];
-  for (const [key, patch] of Object.entries(payload.viewPatches || {})) {
-    const merged = applyViewPatch(prevSnap.summaries[key], patch);
-    if (!merged) return { ok: false, reason: `missing_view_base:${key}`, serverRevision: prevSnap.revision };
-    nextSummaries[key] = merged;
-  }
-
-  let nextSourcesByFilter = prevSnap.sourcesByFilter;
-  if (payload.sourcesByFilter !== undefined || Array.isArray(payload.prunedSourceFilterKeys)) {
-    nextSourcesByFilter = payload.replaceSourcesByFilter ? {} : { ...(prevSnap.sourcesByFilter || {}) };
-    for (const [k, v] of Object.entries(payload.sourcesByFilter || {})) {
-      if (v === null) delete nextSourcesByFilter[k];
-      else nextSourcesByFilter[k] = v;
-    }
-    for (const k of payload.prunedSourceFilterKeys || []) delete nextSourcesByFilter[k];
-  }
-
-  const nextSnap = {
-    schemaVersion: prevSnap.schemaVersion || 2,
-    revision: payload.nextRevision,
-    syncedAt: payload.syncedAt || new Date().toISOString(),
-    receivedAt: new Date().toISOString(),
-    sources: payload.sources ?? prevSnap.sources,
-    sourcesByFilter: nextSourcesByFilter,
-    resets: payload.resets !== undefined ? payload.resets : prevSnap.resets,
-    calibrations: payload.calibrations !== undefined ? payload.calibrations : prevSnap.calibrations,
-    health: payload.health !== undefined ? payload.health : prevSnap.health,
-    summaries: nextSummaries,
-  };
-  applySyncLabel(nextSnap);
-  return { ok: true, snapshot: nextSnap };
-}
-
-function applySyncLabel(snap) {
-  const syncLabel = `远程只读镜像 · 同步于 ${formatBeijingTime(snap.syncedAt || snap.receivedAt)}`;
-  if (snap.health) {
-    for (const sid of Object.keys(snap.health)) {
-      if (snap.health[sid]) snap.health[sid] = { ...snap.health[sid], dataDir: syncLabel };
-    }
-  }
-  for (const key of Object.keys(snap.summaries || {})) {
-    const v = snap.summaries[key];
-    if (v?.health) snap.summaries[key] = { ...v, health: { ...v.health, dataDir: syncLabel } };
-  }
-}
-
 const summaryRespCache = new Map();
 function sendJson(res, status, obj, req = null, extraHeaders = {}) {
   const body = JSON.stringify(obj);
@@ -343,108 +245,6 @@ function serveDistFile(rel, cacheControl, res) {
     "X-Content-Type-Options": "nosniff",
   });
   res.end(fs.readFileSync(abs));
-}
-
-function filterSummaryInMemory(base, workspace, search, includeArchived, nodeLimit) {
-  let out = base;
-  if (workspace || search || includeArchived === false) {
-    const q = (search || "").toLowerCase();
-    const convs = (base.conversations || []).filter((c) => {
-      if (includeArchived === false && c.archived) return false;
-      if (workspace && c.workspaceName !== workspace) return false;
-      if (q && !`${c.title || ""} ${c.workspaceName || ""} ${c.primaryModel || ""}`.toLowerCase().includes(q)) {
-        return false;
-      }
-      return true;
-    });
-    const convIdSet = new Set(convs.map((c) => c.conversationId));
-    const sum = (fn) => convs.reduce((a, c) => a + (Number(fn(c)) || 0), 0);
-    const inputTokens = sum((c) => c.inputTokens);
-    const cacheReadTokens = sum((c) => c.cacheReadTokens);
-    const denom = inputTokens + cacheReadTokens;
-    out = {
-      ...base,
-      conversations: convs,
-      callTimeline: (base.callTimeline || []).filter((n) => convIdSet.has(n.conversationId)),
-      totals: {
-        ...base.totals,
-        conversationCount: convs.length,
-        subagentCount: convs.filter((c) => Boolean(c.parentConversationId)).length,
-        callCount: sum((c) => c.callCount),
-        inputTokens,
-        cacheReadTokens,
-        outputTokens: sum((c) => c.outputTokens),
-        thinkingTokens: sum((c) => c.thinkingTokens),
-        responseTokens: sum((c) => c.responseTokens),
-        totalTokens: sum((c) => c.totalTokens),
-        cacheHitRate: denom > 0 ? cacheReadTokens / denom : 0,
-        estimatedCostUsd: sum((c) => c.estimatedCostUsd),
-        cacheSavedUsd: sum((c) => c.cacheSavedUsd),
-      },
-    };
-  }
-  if (Number.isFinite(nodeLimit) && nodeLimit >= 0 && Array.isArray(out.callTimeline) && out.callTimeline.length > nodeLimit) {
-    if (nodeLimit === 0) {
-      out = { ...out, callTimeline: [] };
-    } else {
-      const nowBj = new Date(Date.now() + 8 * 3600_000);
-      const bjMidnightMs = Date.UTC(nowBj.getUTCFullYear(), nowBj.getUTCMonth(), nowBj.getUTCDate()) - 8 * 3600_000;
-      const tail = out.callTimeline.slice(-nodeLimit);
-      const tailSet = new Set(tail);
-      const todayHead = out.callTimeline.filter((n) => !tailSet.has(n) && Date.parse(n.timestamp || "") >= bjMidnightMs);
-      out = { ...out, callTimeline: [...todayHead, ...tail] };
-    }
-  }
-  return out;
-}
-
-function buildSyntheticConversationDetail(snap, convId, source) {
-  const summaries = snap?.summaries || {};
-  const candidates = [
-    summaries[`${source}|all|`],
-    summaries["all|all|"],
-    summaries[`${source}|7d|`],
-    summaries["all|7d|"],
-  ].filter(Boolean);
-  for (const s of candidates) {
-    const found = (s.conversations || []).find((c) => c.conversationId === convId);
-    if (!found) continue;
-    const steps = (s.callTimeline || [])
-      .filter((n) => n.conversationId === convId)
-      .map((n, i) => {
-        const inputTokens = Number(n.inputTokens) || 0;
-        const cacheReadTokens = Number(n.cacheReadTokens) || 0;
-        const outputTokens = Number(n.outputTokens) || 0;
-        const thinkingTokens = Number(n.thinkingTokens) || 0;
-        const callIndex = Number.isFinite(Number(n.callIndex)) ? Number(n.callIndex) : i;
-        return {
-          callIndex,
-          stepIndex: Number.isFinite(Number(n.stepIndex)) ? Number(n.stepIndex) : callIndex + 1,
-          timestamp: n.timestamp || "",
-          modelName: n.modelName || found.primaryModel || "",
-          modelId: n.modelId || "",
-          inputTokens,
-          cacheReadTokens,
-          outputTokens,
-          thinkingTokens,
-          responseTokens: Number(n.responseTokens) || (thinkingTokens > 0 ? Math.max(0, outputTokens - thinkingTokens) : outputTokens),
-          totalTokens: Number(n.totalTokens) || inputTokens + cacheReadTokens + outputTokens,
-          contextUsed: Number(n.contextUsed) || inputTokens + cacheReadTokens,
-          contextLimit: Number(n.contextLimit) || Number(found.contextLimit) || 0,
-          cacheHitRate: Number(n.cacheHitRate) || (inputTokens + cacheReadTokens > 0 ? cacheReadTokens / (inputTokens + cacheReadTokens) : 0),
-          estimatedCostUsd: Number(n.estimatedCostUsd) || 0,
-          cacheSavedUsd: Number(n.cacheSavedUsd) || 0,
-          latencyMs: Number(n.latencyMs) || 0,
-          ttftMs: Number(n.ttftMs) || 0,
-          outputTps: Number(n.outputTps) || 0,
-          streamingTps: Number(n.streamingTps) || 0,
-          dataSource: "hybrid",
-          toolNames: Array.isArray(n.toolNames) ? n.toolNames : [],
-        };
-      });
-    return { ...found, steps, toolUsageCounts: {} };
-  }
-  return null;
 }
 
 const server = http.createServer(async (req, res) => {

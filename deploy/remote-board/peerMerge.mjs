@@ -5,23 +5,15 @@
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { findUniquePreSubset, computePeerAnchoredWindow, computePeerPerPool5h, resolveLiveQuotaResetMs } from "./peerStore.mjs";
+import { isClaudeModel, isGeminiModel, matchesModelQuery } from "./modelPools.mjs";
 export { sanitizePeerId, createPeerLedgerStore, handlePeerLedgerRoute, findPeerConversationDetail } from "./peerStore.mjs";
 
 const BJ_OFFSET_MS = 8 * 3600_000;
 const FIVE_HOURS_MS = 5 * 3600_000;
 const SEVEN_DAYS_MS = 7 * 86_400_000;
-const CLAUDE_TOKENS = ["claude", "anthropic", "opus", "sonnet", "haiku", "fable"];
-const GEMINI_TOKENS = ["gemini", "argon", "carbon", "neon", "hydrogen", "lithium", "pro", "flash"];
-
-const isClaudeModel = (name, id = "") => CLAUDE_TOKENS.some((t) => `${name || ""} ${id || ""}`.toLowerCase().includes(t));
-const isGeminiModel = (name, id = "") => !isClaudeModel(name, id) && GEMINI_TOKENS.some((t) => `${name || ""} ${id || ""}`.toLowerCase().includes(t));
 
 function matchesModelFilter(step, modelQuery) {
-  const q = (modelQuery || "").trim().toLowerCase();
-  if (!q) return true;
-  if (q === "pool:claude") return isClaudeModel(step.modelName, step.modelId);
-  if (q === "pool:gemini") return isGeminiModel(step.modelName, step.modelId);
-  return `${step.modelName || ""} ${step.modelId || ""}`.toLowerCase().includes(q);
+  return matchesModelQuery(step?.modelName || "", step?.modelId || "", modelQuery || "");
 }
 
 function toBjDayKey(ms) {

@@ -1,0 +1,213 @@
+/**
+ * Input: 主快照视图对象、增量补丁 payload、筛选参数与目标会话 ID。
+ * Output: 导出 formatBeijingTime、applyViewPatch、applyDeltaSnapshot、applySyncLabel、filterSummaryInMemory 与 buildSyntheticConversationDetail。
+ * Pos: 远程只读镜像的纯函数快照增量合并、内存筛选与合成详情模块（deploy/remote-board/snapshotOps.mjs）。
+ * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
+ */
+
+/** 将 ISO 时间格式化为北京时间 HH:mm:ss */
+export function formatBeijingTime(iso) {
+  const ms = Date.parse(iso || "");
+  const bj = new Date((Number.isFinite(ms) ? ms : Date.now()) + 8 * 3600_000);
+  const p = (n) => String(n).padStart(2, "0");
+  return `${p(bj.getUTCHours())}:${p(bj.getUTCMinutes())}:${p(bj.getUTCSeconds())}`;
+}
+
+/** 将单个视图的字段/时间线/会话增量补丁合入前序视图 */
+export function applyViewPatch(prevView, patch) {
+  if (!patch || typeof patch !== "object") return prevView;
+  if (patch.mode === "full" && patch.data) return patch.data;
+  if (!prevView) return null;
+
+  const next = { ...prevView };
+  for (const [k, v] of Object.entries(patch.fields || {})) {
+    if (v === null) delete next[k];
+    else next[k] = v;
+  }
+  if (patch.callTimelineDelta) {
+    const d = patch.callTimelineDelta;
+    if (d.mode === "replace" && Array.isArray(d.nodes)) {
+      next.callTimeline = d.nodes;
+    } else if (d.mode === "splice" && Array.isArray(d.tailNodes)) {
+      const prevNodes = Array.isArray(prevView.callTimeline) ? prevView.callTimeline : [];
+      const startIdx = d.startIdx || 0;
+      const keepCount = d.keepCount || 0;
+      next.callTimeline = [...prevNodes.slice(startIdx, startIdx + keepCount), ...d.tailNodes];
+    } else if (d.mode === "append" && Array.isArray(d.nodes)) {
+      const prevNodes = Array.isArray(prevView.callTimeline) ? prevView.callTimeline : [];
+      const minSeq = Number.isFinite(d.minSeq) ? d.minSeq : -Infinity;
+      next.callTimeline = [...prevNodes.filter((n) => n.seq >= minSeq && n.seq <= d.afterSeq), ...d.nodes];
+    }
+  }
+  if (patch.conversationsDelta) {
+    const cd = patch.conversationsDelta;
+    if (cd.mode === "replace" && Array.isArray(cd.items)) {
+      next.conversations = cd.items;
+    } else if (cd.mode === "patch") {
+      const byId = new Map((prevView.conversations || []).map((c) => [c.conversationId, c]));
+      for (const c of cd.upsert || []) byId.set(c.conversationId, c);
+      next.conversations = Array.isArray(cd.orderIds)
+        ? cd.orderIds.map((id) => byId.get(id)).filter(Boolean)
+        : [...byId.values()];
+    }
+  }
+  return next;
+}
+
+/** 为快照中各视图写入远程同步时间标签 */
+export function applySyncLabel(snap) {
+  const syncLabel = `远程只读镜像 · 同步于 ${formatBeijingTime(snap.syncedAt || snap.receivedAt)}`;
+  if (snap.health) {
+    for (const sid of Object.keys(snap.health)) {
+      if (snap.health[sid]) snap.health[sid] = { ...snap.health[sid], dataDir: syncLabel };
+    }
+  }
+  for (const key of Object.keys(snap.summaries || {})) {
+    const v = snap.summaries[key];
+    if (v?.health) snap.summaries[key] = { ...v, health: { ...v.health, dataDir: syncLabel } };
+  }
+}
+
+/** 将整包增量补丁合入内存主快照 */
+export function applyDeltaSnapshot(prevSnap, payload) {
+  if (!prevSnap || !prevSnap.summaries) return { ok: false, reason: "no_base" };
+  if (!payload.baseRevision || prevSnap.revision !== payload.baseRevision) {
+    return { ok: false, reason: "revision_mismatch", serverRevision: prevSnap.revision || null };
+  }
+  const nextSummaries = { ...prevSnap.summaries };
+  for (const key of payload.removedViewKeys || []) delete nextSummaries[key];
+  for (const [key, patch] of Object.entries(payload.viewPatches || {})) {
+    const merged = applyViewPatch(prevSnap.summaries[key], patch);
+    if (!merged) return { ok: false, reason: `missing_view_base:${key}`, serverRevision: prevSnap.revision };
+    nextSummaries[key] = merged;
+  }
+
+  let nextSourcesByFilter = prevSnap.sourcesByFilter;
+  if (payload.sourcesByFilter !== undefined || Array.isArray(payload.prunedSourceFilterKeys)) {
+    nextSourcesByFilter = payload.replaceSourcesByFilter ? {} : { ...(prevSnap.sourcesByFilter || {}) };
+    for (const [k, v] of Object.entries(payload.sourcesByFilter || {})) {
+      if (v === null) delete nextSourcesByFilter[k];
+      else nextSourcesByFilter[k] = v;
+    }
+    for (const k of payload.prunedSourceFilterKeys || []) delete nextSourcesByFilter[k];
+  }
+
+  const nextSnap = {
+    schemaVersion: prevSnap.schemaVersion || 2,
+    revision: payload.nextRevision,
+    syncedAt: payload.syncedAt || new Date().toISOString(),
+    receivedAt: new Date().toISOString(),
+    sources: payload.sources ?? prevSnap.sources,
+    sourcesByFilter: nextSourcesByFilter,
+    resets: payload.resets !== undefined ? payload.resets : prevSnap.resets,
+    calibrations: payload.calibrations !== undefined ? payload.calibrations : prevSnap.calibrations,
+    health: payload.health !== undefined ? payload.health : prevSnap.health,
+    summaries: nextSummaries,
+  };
+  applySyncLabel(nextSnap);
+  return { ok: true, snapshot: nextSnap };
+}
+
+/** 按工作区、关键字、归档标记与节点窗口裁剪远程汇总视图 */
+export function filterSummaryInMemory(base, workspace, search, includeArchived, nodeLimit) {
+  let out = base;
+  if (workspace || search || includeArchived === false) {
+    const q = (search || "").toLowerCase();
+    const convs = (base.conversations || []).filter((c) => {
+      if (includeArchived === false && c.archived) return false;
+      if (workspace && c.workspaceName !== workspace) return false;
+      if (q && !`${c.title || ""} ${c.workspaceName || ""} ${c.primaryModel || ""}`.toLowerCase().includes(q)) {
+        return false;
+      }
+      return true;
+    });
+    const convIdSet = new Set(convs.map((c) => c.conversationId));
+    const sum = (fn) => convs.reduce((a, c) => a + (Number(fn(c)) || 0), 0);
+    const inputTokens = sum((c) => c.inputTokens);
+    const cacheReadTokens = sum((c) => c.cacheReadTokens);
+    const denom = inputTokens + cacheReadTokens;
+    out = {
+      ...base,
+      conversations: convs,
+      callTimeline: (base.callTimeline || []).filter((n) => convIdSet.has(n.conversationId)),
+      totals: {
+        ...base.totals,
+        conversationCount: convs.length,
+        subagentCount: convs.filter((c) => Boolean(c.parentConversationId)).length,
+        callCount: sum((c) => c.callCount),
+        inputTokens,
+        cacheReadTokens,
+        outputTokens: sum((c) => c.outputTokens),
+        thinkingTokens: sum((c) => c.thinkingTokens),
+        responseTokens: sum((c) => c.responseTokens),
+        totalTokens: sum((c) => c.totalTokens),
+        cacheHitRate: denom > 0 ? cacheReadTokens / denom : 0,
+        estimatedCostUsd: sum((c) => c.estimatedCostUsd),
+        cacheSavedUsd: sum((c) => c.cacheSavedUsd),
+      },
+    };
+  }
+  if (Number.isFinite(nodeLimit) && nodeLimit >= 0 && Array.isArray(out.callTimeline) && out.callTimeline.length > nodeLimit) {
+    if (nodeLimit === 0) {
+      out = { ...out, callTimeline: [] };
+    } else {
+      const nowBj = new Date(Date.now() + 8 * 3600_000);
+      const bjMidnightMs = Date.UTC(nowBj.getUTCFullYear(), nowBj.getUTCMonth(), nowBj.getUTCDate()) - 8 * 3600_000;
+      const tail = out.callTimeline.slice(-nodeLimit);
+      const tailSet = new Set(tail);
+      const todayHead = out.callTimeline.filter((n) => !tailSet.has(n) && Date.parse(n.timestamp || "") >= bjMidnightMs);
+      out = { ...out, callTimeline: [...todayHead, ...tail] };
+    }
+  }
+  return out;
+}
+
+/** 从远程汇总快照与调用时间线合成单会话脱敏详情 */
+export function buildSyntheticConversationDetail(snap, convId, source) {
+  const summaries = snap?.summaries || {};
+  const candidates = [
+    summaries[`${source}|all|`],
+    summaries["all|all|"],
+    summaries[`${source}|7d|`],
+    summaries["all|7d|"],
+  ].filter(Boolean);
+  for (const s of candidates) {
+    const found = (s.conversations || []).find((c) => c.conversationId === convId);
+    if (!found) continue;
+    const steps = (s.callTimeline || [])
+      .filter((n) => n.conversationId === convId)
+      .map((n, i) => {
+        const inputTokens = Number(n.inputTokens) || 0;
+        const cacheReadTokens = Number(n.cacheReadTokens) || 0;
+        const outputTokens = Number(n.outputTokens) || 0;
+        const thinkingTokens = Number(n.thinkingTokens) || 0;
+        const callIndex = Number.isFinite(Number(n.callIndex)) ? Number(n.callIndex) : i;
+        return {
+          callIndex,
+          stepIndex: Number.isFinite(Number(n.stepIndex)) ? Number(n.stepIndex) : callIndex + 1,
+          timestamp: n.timestamp || "",
+          modelName: n.modelName || found.primaryModel || "",
+          modelId: n.modelId || "",
+          inputTokens,
+          cacheReadTokens,
+          outputTokens,
+          thinkingTokens,
+          responseTokens: Number(n.responseTokens) || (thinkingTokens > 0 ? Math.max(0, outputTokens - thinkingTokens) : outputTokens),
+          totalTokens: Number(n.totalTokens) || inputTokens + cacheReadTokens + outputTokens,
+          contextUsed: Number(n.contextUsed) || inputTokens + cacheReadTokens,
+          contextLimit: Number(n.contextLimit) || Number(found.contextLimit) || 0,
+          cacheHitRate: Number(n.cacheHitRate) || (inputTokens + cacheReadTokens > 0 ? cacheReadTokens / (inputTokens + cacheReadTokens) : 0),
+          estimatedCostUsd: Number(n.estimatedCostUsd) || 0,
+          cacheSavedUsd: Number(n.cacheSavedUsd) || 0,
+          latencyMs: Number(n.latencyMs) || 0,
+          ttftMs: Number(n.ttftMs) || 0,
+          outputTps: Number(n.outputTps) || 0,
+          streamingTps: Number(n.streamingTps) || 0,
+          dataSource: "hybrid",
+          toolNames: Array.isArray(n.toolNames) ? n.toolNames : [],
+        };
+      });
+    return { ...found, steps, toolUsageCounts: {} };
+  }
+  return null;
+}

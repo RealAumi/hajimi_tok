@@ -90,7 +90,19 @@ function extractPlistEnvVars(xml) {
   return vars;
 }
 
-/** 检测已有 plist 是否归属当前仓库且缺少 PATH/HOME（兼容从旧版常驻配置平滑迁移）。 */
+/** 解析常驻服务优先入口（已构建 build/server.mjs 时脱离 tsx 直跑以降低常驻内存，否则回退 tsx）。 */
+function resolveDaemonProgramArgs() {
+  const nodeBin = process.execPath;
+  const compiledEntry = path.join(ROOT, "build", "server.mjs");
+  if (fs.existsSync(compiledEntry)) {
+    return [nodeBin, "--no-warnings", compiledEntry];
+  }
+  const tsxCli = path.join(ROOT, "node_modules/tsx/dist/cli.mjs");
+  const entryFile = path.join(ROOT, "server/index.ts");
+  return [nodeBin, "--no-warnings", tsxCli, entryFile];
+}
+
+/** 检测已有 plist 是否归属当前仓库且缺少 PATH/HOME，或已编译 build/server.mjs 但仍指向旧 tsx 入口。 */
 function shouldMigrateLegacyPlist() {
   if (!fs.existsSync(PLIST_PATH)) return false;
   try {
@@ -98,7 +110,10 @@ function shouldMigrateLegacyPlist() {
     const wdMatch = xml.match(/<key>WorkingDirectory<\/key>\s*<string>([^<]*)<\/string>/);
     const wd = wdMatch ? unescapeXml(wdMatch[1]).trim() : "";
     if (!wd || normalizeRealPath(wd) !== normalizeRealPath(ROOT)) return false;
-    return !xml.includes("<key>PATH</key>") || !xml.includes("<key>HOME</key>");
+    const missingEnv = !xml.includes("<key>PATH</key>") || !xml.includes("<key>HOME</key>");
+    const compiledEntry = path.join(ROOT, "build", "server.mjs");
+    const staleTsxEntry = fs.existsSync(compiledEntry) && xml.includes("node_modules/tsx/dist/cli.mjs");
+    return missingEnv || staleTsxEntry;
   } catch {
     return false;
   }
@@ -110,9 +125,7 @@ function shouldMigrateLegacyPlist() {
  * 返回值：标准 Apple PropertyList 1.0 XML 字符串。
  */
 function buildPlistXml(prevPlistXml = null) {
-  const nodeBin = process.execPath;
-  const tsxCli = path.join(ROOT, "node_modules/tsx/dist/cli.mjs");
-  const entryFile = path.join(ROOT, "server/index.ts");
+  const programArgs = resolveDaemonProgramArgs();
   const outLog = path.join(LOG_DIR, "daemon.out.log");
   const errLog = path.join(LOG_DIR, "daemon.err.log");
 
@@ -136,6 +149,9 @@ function buildPlistXml(prevPlistXml = null) {
   const envEntries = Object.entries(mergedEnv)
     .map(([k, v]) => `    <key>${escapeXml(k)}</key>\n    <string>${escapeXml(v)}</string>`)
     .join("\n");
+  const programArgsXml = programArgs
+    .map((arg) => `    <string>${escapeXml(arg)}</string>`)
+    .join("\n");
 
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -145,10 +161,7 @@ function buildPlistXml(prevPlistXml = null) {
   <string>${escapeXml(LABEL)}</string>
   <key>ProgramArguments</key>
   <array>
-    <string>${escapeXml(nodeBin)}</string>
-    <string>--no-warnings</string>
-    <string>${escapeXml(tsxCli)}</string>
-    <string>${escapeXml(entryFile)}</string>
+${programArgsXml}
   </array>
   <key>WorkingDirectory</key>
   <string>${escapeXml(ROOT)}</string>
@@ -323,7 +336,7 @@ async function main(action) {
   // 1.2. 原地热重启常驻进程（若发现旧版 plist 缺少 PATH/HOME 则自动走一次 install 平滑迁移）
   if (action === "restart") {
     if (shouldMigrateLegacyPlist()) {
-      console.log(`↻ 检测到旧版常驻 plist 缺少 PATH/HOME，自动升级并重启 ${LABEL}...`);
+      console.log(`检测到旧版常驻 plist（缺少环境或仍指向旧入口），自动升级并重启 ${LABEL}...`);
       return main("install");
     }
     execFileSync("launchctl", ["kickstart", "-k", SERVICE_TARGET], { stdio: "inherit" });

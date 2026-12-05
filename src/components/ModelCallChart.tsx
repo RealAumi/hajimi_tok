@@ -1,5 +1,5 @@
 /**
- * Input: React 钩子与引用、CallNodePoint 类型、@/lib/format 格式化工具、@/lib/cacheTtl 缓存归因与间隔格式化工具、SvgChartPrimitives 容器宽度钩子、@/components/ui 卡片/徽章/选项卡组件与 lucide-react 图标。
+ * Input: React 钩子、CallNodePoint 类型、@/lib/callChartModel 数据建模器、@/lib/format、@/lib/cacheTtl、SvgChartPrimitives、@/components/ui 与 lucide-react 图标。
  * Output: 导出 ModelCallChart 模型调用节点折线图组件与 resolveModelStyle 模型图例样式解析器。
  * Pos: 看板中部紧凑趋势可视化层，将每次增量读取的模型推理调用渲染为可交互 Token、缓存率或 TPS 折线节点（src/components/ModelCallChart.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
@@ -7,11 +7,10 @@
 import { memo, type ReactNode, useEffect, useMemo, useState } from "react";
 import { Gauge, Percent, TrendingUp } from "lucide-react";
 import type { CallNodePoint, ModelUsageBreakdown } from "@/types/telemetry";
-import { formatCompactGap, resolveCallNodeCacheMeta, type CallCacheKind, type CallNodeCacheMeta } from "@/lib/cacheTtl";
+import { formatCompactGap, type CallCacheKind } from "@/lib/cacheTtl";
+import { buildModelCallChartData } from "@/lib/callChartModel";
 import {
   calcCacheHitRate,
-  computeAdaptiveLinearBounds,
-  computeAdaptivePercentBounds,
   formatDateTime,
   formatDurationMs,
   formatPercent,
@@ -20,7 +19,6 @@ import {
   readStoredJson,
   writeStoredJson,
 } from "@/lib/format";
-import { buildSmoothAreaPath, buildSmoothLinePath } from "@/lib/chartPath";
 import {
   CURATED_SERIES_PALETTE,
   ensureDistinctColors,
@@ -146,160 +144,25 @@ export const ModelCallChart = memo(function ModelCallChart({
     return nodes.slice(-limit);
   }, [nodes, windowKey]);
 
-  // 1.2. 构建同池内各模型的图例样式（带各自累计消耗与防撞色）并计算每个节点的像素坐标 (x, y)
-  const chartData = useMemo(() => {
-    const styleMap = new Map<string, ModelSeriesStyle>();
-    let fallbackCounter = 0;
-
-    for (const m of byModel) {
-      const probe = resolveModelStyle(m.modelName, fallbackCounter);
-      const existing = styleMap.get(probe.familyKey);
-      if (existing) {
-        const nextTokens = existing.poolTokens + m.totalTokens;
-        existing.avgTps =
-          nextTokens > 0
-            ? (existing.avgTps * existing.poolTokens + m.avgOutputTps * m.totalTokens) / nextTokens
-            : m.avgOutputTps;
-        existing.avgCacheHitRate =
-          nextTokens > 0
-            ? ((existing.avgCacheHitRate ?? 0) * existing.poolTokens + m.cacheHitRate * m.totalTokens) /
-              nextTokens
-            : m.cacheHitRate;
-        existing.poolTokens = nextTokens;
-      } else {
-        styleMap.set(probe.familyKey, {
-          ...probe,
-          poolTokens: m.totalTokens,
-          avgTps: m.avgOutputTps,
-          avgCacheHitRate: m.cacheHitRate,
-        });
-        fallbackCounter += 1;
-      }
-    }
-
-    for (const n of visibleNodes) {
-      const probe = resolveModelStyle(n.modelName, fallbackCounter);
-      if (!styleMap.has(probe.familyKey)) {
-        styleMap.set(probe.familyKey, probe);
-        fallbackCounter += 1;
-      }
-    }
-
-    // 保证同图内所有模型颜色互不重复
-    const distinctLegend = ensureDistinctColors([...styleMap.values()]);
-    const distinctStyleMap = new Map(distinctLegend.map((s) => [s.familyKey, s]));
-
-    const activeNodes = visibleNodes.filter(
-      (n) =>
-        !hiddenFamilies.has(resolveModelStyle(n.modelName, 0).familyKey) &&
-        (!isCacheRate || n.inputTokens + n.cacheReadTokens > 0)
-    );
-
-    const valueOf = (n: CallNodePoint) =>
-      isCacheRate
-        ? calcCacheHitRate(n.inputTokens, n.cacheReadTokens) * 100
-        : isTps
-          ? n.outputTps
-          : n.totalTokens;
-
-    // 方案 A：复用完整会话原序 TTL 标注，区分冷启动（灰圈）、上下文压缩（紫点）、切换模型（琥珀点）与真掉缓存（红点）
-    const defaultMeta: CallNodeCacheMeta = { kind: "normal", gapMs: null, ttlStatus: "normal" };
-    const cacheMetaList = isCacheRate ? resolveCallNodeCacheMeta(nodes, activeNodes) : [];
-    const realMissCount = cacheMetaList.reduce((acc, m) => acc + (m.kind === "miss" ? 1 : 0), 0);
-
-    const boundSource = isCacheRate ? activeNodes.filter((_, i) => cacheMetaList[i]?.kind !== "cold-start") : activeNodes;
-    const bounds = isCacheRate
-      ? computeAdaptivePercentBounds((boundSource.length > 0 ? boundSource : activeNodes).map(valueOf))
-      : computeAdaptiveLinearBounds(activeNodes.map(valueOf), isTps ? 100 : 1000);
-    const minY = bounds.minY;
-    const maxY = bounds.maxY;
-    const ySpan = Math.max(1, maxY - minY);
-    const plotW = Math.max(80, svgWidth - PAD_LEFT - PAD_RIGHT);
-    const plotH = CHART_HEIGHT - PAD_TOP - PAD_BOTTOM;
-
-    const plotted = activeNodes.map((node, idx) => {
-      const fk = resolveModelStyle(node.modelName, 0).familyKey;
-      const style = distinctStyleMap.get(fk) ?? resolveModelStyle(node.modelName, 0);
-      const cacheMeta = isCacheRate ? (cacheMetaList[idx] ?? defaultMeta) : defaultMeta;
-      const cacheKind = cacheMeta.kind;
-      const x = activeNodes.length === 1 ? PAD_LEFT + plotW / 2 : PAD_LEFT + (idx / (activeNodes.length - 1)) * plotW;
-      const val = valueOf(node);
-      const y = cacheKind === "cold-start" ? PAD_TOP + plotH : PAD_TOP + plotH - Math.min(1, Math.max(0, (val - minY) / ySpan)) * plotH;
-      return { node, style, x, y, val, cacheKind, cacheMeta, plotIdx: idx };
-    });
-
-    // 按模型家族分组并仅在跨大段异模型区间或长时静默空窗时断线，避免双模型并行混跑被切碎成散点与短横
-    const linePlotted = isCacheRate ? plotted.filter((p) => p.cacheKind !== "cold-start") : plotted;
-    const baseLineY = PAD_TOP + plotH;
-    const maxIndexGap = Math.max(16, Math.round(plotted.length * 0.2));
-    const MAX_SEGMENT_TIME_GAP_MS = 30 * 60_000;
-    const seriesPaths = distinctLegend
-      .filter((style) => !hiddenFamilies.has(style.familyKey))
-      .map((style) => {
-        const pts = linePlotted.filter((p) => p.style.familyKey === style.familyKey);
-        const segments: Array<typeof pts> = [];
-        let current: typeof pts = [];
-        for (const p of pts) {
-          const prev = current[current.length - 1];
-          const idxGap = prev ? p.plotIdx - prev.plotIdx : 0;
-          const timeGapMs = prev ? Date.parse(p.node.timestamp) - Date.parse(prev.node.timestamp) : 0;
-          const shouldBreak =
-            prev !== undefined &&
-            (idxGap > maxIndexGap ||
-              (idxGap > 6 && Number.isFinite(timeGapMs) && timeGapMs > MAX_SEGMENT_TIME_GAP_MS));
-          if (shouldBreak) {
-            segments.push(current);
-            current = [p];
-          } else {
-            current.push(p);
-          }
-        }
-        if (current.length > 0) segments.push(current);
-
-        const drawnSegments = segments
-          .filter((seg) => seg.length >= 2)
-          .map((seg) => ({
-            lineD: buildSmoothLinePath(seg, PAD_TOP, baseLineY),
-            areaD: buildSmoothAreaPath(seg, baseLineY, PAD_TOP, baseLineY),
-          }));
-        const isolatedPts = segments.filter((seg) => seg.length === 1).map((seg) => seg[0]);
-        return { style, pts, drawnSegments, isolatedPts };
-      });
-    const showSeriesArea = seriesPaths.filter((s) => s.pts.length > 0).length <= 1;
-
-    // 仅统计当前窗口内有效 TPS 的均值与峰值，供 TPS 图表标题栏摘要使用
-    const tpsVals = isTps ? plotted.map((p) => p.val).filter((v) => v > 0) : [];
-    const windowAvgTps = tpsVals.length > 0 ? tpsVals.reduce((s, v) => s + v, 0) / tpsVals.length : 0;
-    const windowPeakTps = tpsVals.length > 0 ? Math.max(...tpsVals) : 0;
-
-    const maxTicks = plotW < 360 ? 2 : 4;
-    const tickIndices =
-      plotted.length <= maxTicks
-        ? plotted.map((_, i) => i)
-        : maxTicks === 2
-          ? [0, plotted.length - 1]
-          : [
-              0,
-              Math.floor((plotted.length - 1) / 3),
-              Math.floor(((plotted.length - 1) * 2) / 3),
-              plotted.length - 1,
-            ];
-
-    return {
-      legend: distinctLegend,
-      plotted,
-      seriesPaths,
-      showSeriesArea,
-      minY,
-      maxY,
-      plotW,
-      plotH,
-      tickIndices,
-      realMissCount,
-      windowAvgTps,
-      windowPeakTps,
-    };
-  }, [nodes, visibleNodes, byModel, isTps, isCacheRate, hiddenFamilies, svgWidth]);
+  // 1.2. 委托纯函数模块构建多模型防撞色图例、节点坐标、断线路径与统计摘要
+  const chartData = useMemo(
+    () =>
+      buildModelCallChartData({
+        allNodes: nodes,
+        visibleNodes,
+        byModel,
+        isTps,
+        isCacheRate,
+        hiddenFamilies,
+        svgWidth,
+        chartHeight: CHART_HEIGHT,
+        padLeft: PAD_LEFT,
+        padRight: PAD_RIGHT,
+        padTop: PAD_TOP,
+        padBottom: PAD_BOTTOM,
+      }),
+    [nodes, visibleNodes, byModel, isTps, isCacheRate, hiddenFamilies, svgWidth]
+  );
 
   const hoveredIdx = useMemo(() => {
     if (hoveredSeq !== undefined) {

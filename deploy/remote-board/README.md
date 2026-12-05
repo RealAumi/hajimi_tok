@@ -1,5 +1,7 @@
 若本文件夹结构或内容变化，请更新本文件。
 
+- `modelPools.mjs` / `modelPools.d.mts`｜本地 TS 服务端、Vite 前端与远程零依赖 MJS 合并引擎共用的配额池分类单一真源（含 `orchestrator` 归入 Gemini 池，消除双端漂移）
+- `snapshotOps.mjs`｜纯函数远程快照增量补丁应用、同步时间标注、内存筛选裁剪与合成单会话详情构造模块
 - `server.mjs`｜零外部依赖的 MiTok 远程只读镜像服务端（支持口令门禁、可选 `COOKIE_NAME` 定制与失败退避、解压上限护栏、SW App Shell 秒开、按 `etagKey` 内存缓存合并后的 `/api/summary` JSON 与 gzip 响应、增量快照接收、无凭证远程配额刷新指令队列 `/api/quota/refresh` + `refresh-ack`、多机副机账本云端直合及带并发队列与乐观锁的 GCS / 磁盘持久化；直连默认按 socket IP 限流，Caddy/Nginx 反向代理部署需在 `.env.remote` 设置 `TRUST_PROXY=1` 以从 `X-Forwarded-For` 识别真实客户端 IP）
 - `peerMerge.mjs`｜多机云端直合引擎（按匿名邮箱哈希确定性归并同账号源、以内容指纹做步级去重防补录双算、实时更新当前视图本机/同步拆分与全机成就累计 `lifetimeTotalTokens`/`lifetimeBreakdown`，并在步过滤前预扫配额对齐 7d/5h 权威窗口与池子规则）
 - `peerStore.mjs`｜副机账本存储与双向增量协议层（`/api/peer-ledger` 鉴权收发、支持上传 Delta Upsert/字段删除 + 409 自愈、下载按会话 Delta Pull、服务端强制匿名/天数硬护栏、逐条 peer 结构校验防半残读回及带写入队列与 GCS generation 乐观锁的持久化）

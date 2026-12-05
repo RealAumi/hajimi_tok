@@ -127,7 +127,11 @@ function buildAndStageBundle(mode, extraServerEnv = null, envComments = []) {
 
   const stageDir = path.join(BUNDLE_ROOT, mode);
   fs.mkdirSync(stageDir, { recursive: true });
-  for (const name of ["server.mjs", "peerMerge.mjs", "peerStore.mjs", "login.html", "sw.js", "Dockerfile", "docker-compose.yml", "Caddyfile.example"]) {
+  const mjsFiles = fs.existsSync(TEMPLATE_DIR)
+    ? fs.readdirSync(TEMPLATE_DIR).filter((name) => name.endsWith(".mjs")).sort()
+    : [];
+  const staticAssets = ["login.html", "sw.js", "Dockerfile", "docker-compose.yml", "Caddyfile.example"];
+  for (const name of [...new Set([...mjsFiles, ...staticAssets])]) {
     const src = path.join(TEMPLATE_DIR, name);
     if (fs.existsSync(src)) fs.copyFileSync(src, path.join(stageDir, name));
   }

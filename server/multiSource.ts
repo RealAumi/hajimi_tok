@@ -1,13 +1,11 @@
 /**
- * Input: node:path、./sources、./scanner、./pricing、./aggregator、./resetStore、../src/lib/format 与 ../src/types/telemetry 类型契约。
+ * Input: node:os/path、./sources、./scanner、./pricing、./aggregator、./resetStore、./peerLedger、./multiSourceHelpers 与 ../src/types/telemetry 类型契约。
  * Output: 导出 createMultiSourceTelemetryService()，统一管理本机原生与 T3 Code 多账号遥测聚合、同账号多目录合并、周剩余摘要及状态隔离。
  * Pos: 服务端多数据源编排层，对上透明实现 TelemetryProvider 接口，零重复扫盘并隔离各账号校准与重置记录。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
-import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { computeWeeklyQuotaProjection, resolveWeeklyCalibration } from "../src/lib/format";
 import type {
   ConversationDetail,
   DashboardSummaryPayload,
@@ -15,351 +13,39 @@ import type {
   DataSourceInfo,
   ModelPriceRate,
   QuotaCycleMode,
-  SourcePoolQuotaBadge,
   TelemetryFilterOptions,
   TelemetryProvider,
 } from "../src/types/telemetry";
 import {
   createTelemetryService,
-  type InternalTelemetryProvider,
   type SummaryQueryOptions,
   type TelemetryServiceOptions,
 } from "./aggregator";
+import {
+  buildSourceInfo,
+  createAccountDirScanner,
+  createMergedScanner,
+  createTaggedScanner,
+  getFileStatSig,
+  inheritStateFileIfMissing,
+  resolveSourceWeeklyQuota,
+  type SourceEntry,
+} from "./multiSourceHelpers";
 import { DEFAULT_MODEL_PRICING } from "./pricing";
 import {
   buildLifetimeSummaryPatch, createPeerLedgerScanner, getPeerFilesSignature,
   hashAccountEmail, readPeerLifetimeExtraTokens, readPeerLiveQuotaSnapshots, resolvePeersDir, type PeerAccountMatch,
 } from "./peerLedger";
 import { computePerPoolQuotaRanges } from "./quotaCycle";
-import { mergeLiveQuotaSnapshots, readLiveQuotaSnapshots, resolveSharedResetsPath } from "./resetStore";
-import { resolveScanCachePath } from "./scanCache";
-import { createTelemetryScanner, openSqliteSafe } from "./scanner";
-import { createT3ThreadIndex, type T3ThreadIndex } from "./t3Threads";
+import { resolveSharedResetsPath } from "./resetStore";
+import { openSqliteSafe } from "./scanner";
+import { createT3ThreadIndex } from "./t3Threads";
 import { discoverDisabledLocalDataDirs, discoverLocalDataSources, type DiscoveredDataSource, type DiscoverSourcesOptions } from "./sources";
 
 /** 多数据源服务可选配置 */
 export interface MultiSourceServiceOptions
   extends TelemetryServiceOptions, Omit<DiscoverSourcesOptions, "t3UserdataDir"> {
   sources?: DiscoveredDataSource[]; // 可选显式数据源列表（供单测注入）
-}
-
-type TelemetryScannerInstance = ReturnType<typeof createTelemetryScanner>;
-
-interface SourceEntry {
-  meta: DiscoveredDataSource;
-  scanner: TelemetryScannerInstance;
-  provider: InternalTelemetryProvider;
-  liveQuotaPath?: string;
-  peerLiveQuota?: TelemetryServiceOptions["peerLiveQuota"];
-}
-
-/** 升级兼容：目标状态文件缺失时按优先级从旧目录非破坏复制到新目录（保留原件不动） */
-function inheritStateFileIfMissing(
-  targetFile: string,
-  legacyDirs: Array<string | undefined>,
-  fileName: string
-): void {
-  if (fs.existsSync(targetFile)) return;
-  for (const dir of legacyDirs) {
-    if (!dir) continue;
-    const srcFile = path.join(dir, fileName);
-    if (srcFile === targetFile || !fs.existsSync(srcFile)) continue;
-    try {
-      fs.mkdirSync(path.dirname(targetFile), { recursive: true });
-      fs.copyFileSync(srcFile, targetFile, fs.constants.COPYFILE_EXCL);
-      return;
-    } catch {
-      /* 并发已创建或无权限时静默跳过，原件始终保留 */
-    }
-  }
-}
-
-/** 判定跨目录/跨源同 conversationId 的两条快照哪条更完整（优先步数更多、Token 更多、状态明确与更新时间更新） */
-function isBetterConversationRecord(next: ConversationDetail, prev: ConversationDetail): boolean {
-  if (next.steps.length !== prev.steps.length) return next.steps.length > prev.steps.length;
-  if (next.totalTokens !== prev.totalTokens) return next.totalTokens > prev.totalTokens;
-  const nextKnown = Boolean(next.status && next.status !== "unknown");
-  const prevKnown = Boolean(prev.status && prev.status !== "unknown");
-  if (nextKnown !== prevKnown) return nextKnown;
-  return next.lastModifiedAt > prev.lastModifiedAt;
-}
-
-/**
- * 职责：通用组合扫描器——复用各子扫描器增量缓存，按 conversationId 去重择优，并汇总健康状态与告警。
- * 思路：同时服务于「同账号多目录合并」与「跨账号合并态 all」两类场景，消除重复合并状态机。
- */
-function combineScanners(
-  items: Array<{ key: string; scanner: TelemetryScannerInstance; tag?: DiscoveredDataSource }>,
-  dataDirLabel: string
-): TelemetryScannerInstance {
-  let compositeSig = "";
-  let combinedVersion = 0;
-  let lastCombined: ReturnType<TelemetryScannerInstance["scan"]> | null = null;
-
-  return {
-    peek(maxAgeMs = 15_000) {
-      if (!lastCombined) return null;
-      const parts: string[] = [];
-      for (const item of items) {
-        const snap = item.scanner.peek?.(maxAgeMs);
-        if (!snap) return null;
-        parts.push(`${item.key}:${snap.version}`);
-      }
-      return parts.join("|") === compositeSig ? lastCombined : null;
-    },
-    scan(forceRefresh = false) {
-      const snaps = items.map((item) => ({ item, snap: item.scanner.scan(forceRefresh) }));
-      const nextSig = snaps.map((x) => `${x.item.key}:${x.snap.version}`).join("|");
-      if (lastCombined && !forceRefresh && nextSig === compositeSig) {
-        return lastCombined;
-      }
-      compositeSig = nextSig;
-      combinedVersion += 1;
-
-      const byConvId = new Map<string, ConversationDetail>();
-      let exists = false;
-      let summaryDbAvailable = false;
-      let conversationDbCount = 0;
-      let transcriptCount = 0;
-      let scanDurationMs = 0;
-      let sqliteReadMode: DataSourceHealth["sqliteReadMode"] = "none";
-      const warnings: string[] = [];
-
-      for (const { item, snap } of snaps) {
-        if (snap.health.exists) exists = true;
-        if (snap.health.summaryDbAvailable) summaryDbAvailable = true;
-        conversationDbCount += snap.health.conversationDbCount;
-        transcriptCount += snap.health.transcriptCount;
-        scanDurationMs += snap.health.scanDurationMs;
-        if (snap.health.sqliteReadMode === "wal-readonly") {
-          sqliteReadMode = "wal-readonly";
-        } else if (sqliteReadMode === "none" && snap.health.sqliteReadMode === "immutable-fallback") {
-          sqliteReadMode = "immutable-fallback";
-        }
-        if (item.tag) {
-          for (const w of snap.health.warnings) warnings.push(`[${item.tag.label}] ${w}`);
-        } else {
-          warnings.push(...snap.health.warnings);
-        }
-        for (const c of snap.conversations) {
-          const rec: ConversationDetail = item.tag
-            ? { ...c, sourceId: item.tag.id, sourceLabel: item.tag.label }
-            : c;
-          const prev = byConvId.get(rec.conversationId);
-          if (!prev || isBetterConversationRecord(rec, prev)) {
-            byConvId.set(rec.conversationId, rec);
-          }
-        }
-      }
-
-      lastCombined = {
-        conversations: [...byConvId.values()],
-        health: {
-          dataDir: dataDirLabel,
-          exists,
-          summaryDbAvailable,
-          conversationDbCount,
-          transcriptCount,
-          sqliteReadMode,
-          scanDurationMs,
-          scannedAt: new Date().toISOString(),
-          warnings,
-        },
-        version: combinedVersion,
-      };
-      return lastCombined;
-    },
-  };
-}
-
-/** 为单个逻辑账号合并多个本地数据目录（如 T3 ACP 目录 + 同 Google 账号的原生 ~/.gemini/antigravity、antigravity-cli 与副机脱敏账本） */
-function createAccountDirScanner(
-  dirs: string[],
-  pricing: ModelPriceRate[],
-  t3UserdataDir?: string | null,
-  sharedT3ThreadIndex?: T3ThreadIndex,
-  scanCacheRootDir?: string | null,
-  peerScanner?: TelemetryScannerInstance | null
-): TelemetryScannerInstance {
-  const uniqueDirs = [...new Set(dirs.filter(Boolean))];
-  const toCachePath = (dir?: string) =>
-    scanCacheRootDir && dir ? resolveScanCachePath(scanCacheRootDir, dir) : undefined;
-  const items: Array<{ key: string; scanner: TelemetryScannerInstance }> = uniqueDirs.map((dir) => ({
-    key: dir,
-    scanner: createTelemetryScanner(dir, pricing, t3UserdataDir, sharedT3ThreadIndex, toCachePath(dir)),
-  }));
-  if (peerScanner) {
-    items.push({ key: "__peers__", scanner: peerScanner });
-  }
-  if (items.length <= 1) {
-    return items[0]?.scanner ?? createTelemetryScanner(uniqueDirs[0], pricing, t3UserdataDir, sharedT3ThreadIndex, toCachePath(uniqueDirs[0]));
-  }
-  return combineScanners(
-    items,
-    uniqueDirs.length > 1 ? `${uniqueDirs[0]} (+${uniqueDirs.length - 1} 目录)` : uniqueDirs[0] || "多源合并"
-  );
-}
-
-/** 将单个数据源的增量扫描器包装为自动附加 sourceId / sourceLabel 的代理扫描器 */
-function createTaggedScanner(
-  scanner: TelemetryScannerInstance,
-  meta: DiscoveredDataSource
-): TelemetryScannerInstance {
-  let lastVersion = -1;
-  let cachedTagged: ReturnType<TelemetryScannerInstance["scan"]> | null = null;
-  return {
-    peek(maxAgeMs = 15_000) {
-      const snap = scanner.peek?.(maxAgeMs);
-      return cachedTagged && snap && snap.version === lastVersion ? cachedTagged : null;
-    },
-    scan(forceRefresh = false) {
-      const snap = scanner.scan(forceRefresh);
-      if (cachedTagged && !forceRefresh && snap.version === lastVersion) {
-        return cachedTagged;
-      }
-      lastVersion = snap.version;
-      cachedTagged = {
-        ...snap,
-        conversations: snap.conversations.map((c) => ({
-          ...c,
-          sourceId: meta.id,
-          sourceLabel: meta.label,
-        })),
-      };
-      return cachedTagged;
-    },
-  };
-}
-
-/** 构造跨数据源合并扫描器，供合并态 "all" TelemetryProvider 使用 */
-function createMergedScanner(entries: SourceEntry[]): TelemetryScannerInstance {
-  return combineScanners(
-    entries.map((e) => ({ key: e.meta.id, scanner: e.scanner, tag: e.meta })),
-    `本机多账号合并 (${entries.length} 个数据源)`
-  );
-}
-
-/** 读取文件轻量指纹（mtimeMs:size:ino），路径缺失或文件不存在返回空串/"0" */
-function getFileStatSig(filePath?: string): string {
-  if (!filePath) return "";
-  try {
-    const st = fs.statSync(filePath);
-    return `${st.mtimeMs}:${st.size}:${st.ino}`;
-  } catch {
-    return "0";
-  }
-}
-
-/**
- * 职责：计算单个账号当前 7d 周周期下 Gemini / Claude 两池的周剩余百分比摘要（优先采用较新的 agy 官方实时值，其次采用手工校准实时推算值）。
- * 参数：entry — 数据源条目；explicitNowMs — 可选确定性基准时间戳（仅单测传入，避免击穿 15s 聚合缓存）。
- * 返回值：包含 gemini / claude 徽章的对象，均无数据时返回 undefined。
- */
-function resolveSourceWeeklyQuota(
-  entry: Omit<SourceEntry, "scanner">,
-  explicitNowMs?: number
-): DataSourceInfo["weeklyQuota"] {
-  let rawLiveCache: ReturnType<typeof readLiveQuotaSnapshots> | null = null;
-  const getRawLive = () => {
-    if (rawLiveCache === null) {
-      const nowMs = explicitNowMs ?? Date.now();
-      const local = entry.liveQuotaPath
-        ? readLiveQuotaSnapshots(entry.liveQuotaPath, nowMs, entry.meta.accountEmail)
-        : {};
-      rawLiveCache = mergeLiveQuotaSnapshots(local, entry.peerLiveQuota?.read(nowMs));
-    }
-    return rawLiveCache;
-  };
-  const calibrations = entry.provider.getCalibrations?.() ?? {};
-  const out: NonNullable<DataSourceInfo["weeklyQuota"]> = {};
-
-  for (const [badgeKey, poolKey] of [
-    ["gemini", "pool:gemini"],
-    ["claude", "pool:claude"],
-  ] as const) {
-    const poolSummary = entry.provider.getSummary({
-      cycle: "7d",
-      model: poolKey,
-      nodeLimit: 0,
-      ...(explicitNowMs !== undefined ? { nowMs: explicitNowMs } : {}),
-    });
-    const live = poolSummary.liveQuota?.[poolKey] ?? getRawLive()[poolKey];
-    const matchedCal = resolveWeeklyCalibration(
-      calibrations,
-      poolKey,
-      poolSummary.quotaWindow?.windowStart,
-      poolSummary.quotaWindow?.windowEnd
-    )?.calibration;
-
-    const liveMs = live ? Date.parse(live.updatedAt) : 0;
-    const calMs = matchedCal ? Date.parse(matchedCal.calibratedAt) : 0;
-    let badge: SourcePoolQuotaBadge | undefined;
-
-    if (live && (!matchedCal || (Number.isFinite(liveMs) && liveMs >= (Number.isFinite(calMs) ? calMs : 0)))) {
-      badge = {
-        remainingPct: Math.round(live.remainingPct * 10) / 10,
-        source: "live",
-        ...(live.resetTime ? { resetTime: live.resetTime } : {}),
-        ...(live.updatedAt ? { updatedAt: live.updatedAt } : {}),
-      };
-    } else if (matchedCal) {
-      const proj = computeWeeklyQuotaProjection(
-        matchedCal,
-        poolSummary.totals.estimatedCostUsd,
-        poolSummary.totals.totalTokens
-      );
-      if (proj) {
-        badge = {
-          remainingPct: Math.round(proj.estimatedRemainingPct * 10) / 10,
-          source: "calibrated",
-          ...(poolSummary.quotaWindow?.windowEnd ? { resetTime: poolSummary.quotaWindow.windowEnd } : {}),
-          ...(matchedCal.calibratedAt ? { updatedAt: matchedCal.calibratedAt } : {}),
-        };
-      }
-    }
-
-    if (badge) {
-      out[badgeKey] = badge;
-    }
-  }
-
-  return out.gemini || out.claude ? out : undefined;
-}
-
-/**
- * 职责：根据单源摘要结果构建对外展示的 DataSourceInfo 账单行（附带同账号归并端标记与 7d 周剩余摘要）。
- * 参数：entry — 数据源条目；summary — 该数据源在同筛选条件下的汇总结果；explicitNowMs — 可选单测时间戳。
- * 返回值：DataSourceInfo 对象。
- */
-function buildSourceInfo(
-  entry: Omit<SourceEntry, "scanner">,
-  summary: DashboardSummaryPayload,
-  weeklyQuota?: DataSourceInfo["weeklyQuota"]
-): DataSourceInfo {
-  const { meta } = entry;
-  const lastActiveAt = summary.conversations.reduce(
-    (latest, conv) => (conv.lastModifiedAt > latest ? conv.lastModifiedAt : latest),
-    ""
-  );
-  const accountKey = hashAccountEmail(meta.accountEmail);
-  return {
-    id: meta.id,
-    label: meta.label,
-    kind: meta.kind,
-    dataDir: meta.dataDir,
-    exists: summary.health.exists,
-    conversationCount: summary.totals.conversationCount,
-    callCount: summary.totals.callCount,
-    totalTokens: summary.totals.totalTokens,
-    todayTotalTokens: summary.totals.todayTotalTokens,
-    todayEstimatedCostUsd: summary.totals.todayEstimatedCostUsd,
-    estimatedCostUsd: summary.totals.estimatedCostUsd,
-    cacheHitRate: summary.totals.cacheHitRate,
-    lastActiveAt,
-    ...(accountKey ? { accountKey } : {}),
-    ...(meta.mergedKinds && meta.mergedKinds.length > 1 ? { mergedKinds: meta.mergedKinds } : {}),
-    ...(weeklyQuota ? { weeklyQuota } : {}),
-  };
 }
 
 /**

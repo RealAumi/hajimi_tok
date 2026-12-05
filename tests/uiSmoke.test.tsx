@@ -1,0 +1,538 @@
+/**
+ * Input: vitest、react-dom/server、@/components 核心视图组件、@/lib/{models,callChartModel,cacheTtl} 与 deploy/remote-board/{modelPools,peerMerge}.mjs。
+ * Output: 验证本地 TS 与云端 MJS 模型池分类单一真源一致性、折线图纯数据模型，以及全部核心 React 组件在正常与空态下的无崩溃 SSR 冒烟渲染。
+ * Pos: 前端核心 UI 组件与跨端单一真源回归测试套件（tests/uiSmoke.test.tsx）。
+ * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
+ */
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it } from "vitest";
+import type {
+  CallNodePoint,
+  ConversationUsageSummary,
+  DataSourceInfo,
+  GlobalKpiTotals,
+  ModelUsageBreakdown,
+  StepUsageRecord,
+  UsageTimeBucket,
+} from "@/types/telemetry";
+import { analyzeStepCacheTtl } from "@/lib/cacheTtl";
+import { buildModelCallChartData } from "@/lib/callChartModel";
+import { matchesModelQuery, resolveModelPool } from "@/lib/models";
+import { THEME_PRESETS } from "@/lib/theme";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { CacheHitRateCard } from "@/components/CacheHitRateCard";
+import { ConversationCacheRateChart } from "@/components/ConversationCacheRateChart";
+import { ConversationExplorer } from "@/components/ConversationExplorer";
+import { DailyUsageCard } from "@/components/DailyUsageCard";
+import { KpiCards } from "@/components/KpiCards";
+import { ModelCallChart } from "@/components/ModelCallChart";
+import { SourceSwitcherBar } from "@/components/SourceSwitcherBar";
+import { ThemeSwitcher } from "@/components/ThemeSwitcher";
+
+const MODEL_POOLS_URL = pathToFileURL(
+  path.resolve(process.cwd(), "deploy", "remote-board", "modelPools.mjs")
+).href;
+const PEER_MERGE_URL = pathToFileURL(
+  path.resolve(process.cwd(), "deploy", "remote-board", "peerMerge.mjs")
+).href;
+
+function sampleTotals(overrides: Partial<GlobalKpiTotals> = {}): GlobalKpiTotals {
+  return {
+    conversationCount: 12,
+    subagentCount: 4,
+    callCount: 120,
+    inputTokens: 123_000_000,
+    cacheReadTokens: 2_300_000_000,
+    outputTokens: 13_180_000,
+    thinkingTokens: 5_840_000,
+    responseTokens: 7_340_000,
+    totalTokens: 2_436_180_000,
+    localTotalTokens: 649_960_000,
+    peerTotalTokens: 1_786_220_000,
+    cacheHitRate: 0.949,
+    avgLatencyMs: 2400,
+    avgTtftMs: 900,
+    avgOutputTps: 53.6,
+    avgStreamingTps: 112.4,
+    estimatedCostUsd: 872.82,
+    cacheSavedUsd: 6337.34,
+    todayTotalTokens: 450_000_000,
+    todayEstimatedCostUsd: 151.76,
+    ...overrides,
+  };
+}
+
+function sampleByModel(): ModelUsageBreakdown[] {
+  return [
+    {
+      modelName: "Gemini 4 Neon",
+      modelId: "gemini-4-neon",
+      conversationCount: 9,
+      callCount: 90,
+      inputTokens: 100_000_000,
+      cacheReadTokens: 2_000_000_000,
+      outputTokens: 10_000_000,
+      thinkingTokens: 4_500_000,
+      responseTokens: 5_500_000,
+      totalTokens: 2_110_000_000,
+      cacheHitRate: 0.952,
+      avgLatencyMs: 2200,
+      avgOutputTps: 55,
+      avgStreamingTps: 118,
+      estimatedCostUsd: 833.18,
+      cacheSavedUsd: 5900,
+      shareOfTotalTokens: 0.866,
+    },
+    {
+      modelName: "Gemini 4 Hydrogen",
+      modelId: "gemini-4-hydrogen",
+      conversationCount: 3,
+      callCount: 30,
+      inputTokens: 23_000_000,
+      cacheReadTokens: 300_000_000,
+      outputTokens: 3_180_000,
+      thinkingTokens: 1_340_000,
+      responseTokens: 1_840_000,
+      totalTokens: 326_180_000,
+      cacheHitRate: 0.929,
+      avgLatencyMs: 1400,
+      avgOutputTps: 72,
+      avgStreamingTps: 140,
+      estimatedCostUsd: 39.64,
+      cacheSavedUsd: 437.34,
+      shareOfTotalTokens: 0.134,
+    },
+  ];
+}
+
+function sampleDaily(): UsageTimeBucket[] {
+  return [
+    {
+      bucketKey: "2026-12-04",
+      label: "12-04",
+      callCount: 50,
+      inputTokens: 50_000_000,
+      cacheReadTokens: 1_000_000_000,
+      outputTokens: 6_000_000,
+      thinkingTokens: 2_500_000,
+      totalTokens: 1_056_000_000,
+      estimatedCostUsd: 400,
+      models: [
+        {
+          modelName: "Gemini 4 Neon",
+          modelId: "gemini-4-neon",
+          callCount: 40,
+          inputTokens: 40_000_000,
+          cacheReadTokens: 850_000_000,
+          outputTokens: 5_000_000,
+          totalTokens: 895_000_000,
+          estimatedCostUsd: 380,
+        },
+      ],
+    },
+    {
+      bucketKey: "2026-12-05",
+      label: "12-05",
+      callCount: 70,
+      inputTokens: 73_000_000,
+      cacheReadTokens: 1_300_000_000,
+      outputTokens: 7_180_000,
+      thinkingTokens: 3_340_000,
+      totalTokens: 1_380_180_000,
+      estimatedCostUsd: 472.82,
+      models: [
+        {
+          modelName: "Gemini 4 Neon",
+          modelId: "gemini-4-neon",
+          callCount: 50,
+          inputTokens: 60_000_000,
+          cacheReadTokens: 1_150_000_000,
+          outputTokens: 5_000_000,
+          totalTokens: 1_215_000_000,
+          estimatedCostUsd: 453.18,
+        },
+      ],
+    },
+  ];
+}
+
+function sampleNodes(): CallNodePoint[] {
+  const base = Date.parse("2026-12-05T10:00:00.000Z");
+  return [
+    {
+      seq: 1,
+      timestamp: new Date(base).toISOString(),
+      conversationId: "conv-1",
+      conversationTitle: "主会话 A",
+      modelName: "Gemini 4 Neon",
+      inputTokens: 5000,
+      cacheReadTokens: 0,
+      outputTokens: 600,
+      totalTokens: 5600,
+      cumulativeTokens: 5600,
+      modelCumulativeTokens: 5600,
+      estimatedCostUsd: 0.03,
+      latencyMs: 1200,
+      ttftMs: 400,
+      outputTps: 50,
+      callIndex: 0,
+    },
+    {
+      seq: 2,
+      timestamp: new Date(base + 30_000).toISOString(),
+      conversationId: "conv-1",
+      conversationTitle: "主会话 A",
+      modelName: "Gemini 4 Neon",
+      inputTokens: 1000,
+      cacheReadTokens: 50_000,
+      outputTokens: 800,
+      totalTokens: 51_800,
+      cumulativeTokens: 57_400,
+      modelCumulativeTokens: 57_400,
+      estimatedCostUsd: 0.02,
+      latencyMs: 1400,
+      ttftMs: 350,
+      outputTps: 58,
+      callIndex: 1,
+    },
+    {
+      seq: 3,
+      timestamp: new Date(base + 45 * 60_000).toISOString(),
+      conversationId: "conv-1",
+      conversationTitle: "主会话 A",
+      modelName: "Gemini 4 Hydrogen",
+      inputTokens: 40_000,
+      cacheReadTokens: 1000,
+      outputTokens: 700,
+      totalTokens: 41_700,
+      cumulativeTokens: 99_100,
+      modelCumulativeTokens: 41_700,
+      estimatedCostUsd: 0.06,
+      latencyMs: 900,
+      ttftMs: 250,
+      outputTps: 75,
+      callIndex: 2,
+    },
+  ];
+}
+
+function sampleStep(idx: number, modelName: string, tsMs: number): StepUsageRecord {
+  return {
+    callIndex: idx,
+    stepIndex: idx + 1,
+    timestamp: new Date(tsMs).toISOString(),
+    modelId: modelName.toLowerCase().replace(/\s+/g, "-"),
+    modelName,
+    inputTokens: idx === 0 ? 10_000 : 1_000,
+    cacheReadTokens: idx === 0 ? 0 : 90_000,
+    outputTokens: 500,
+    thinkingTokens: 200,
+    responseTokens: 300,
+    totalTokens: idx === 0 ? 10_500 : 91_500,
+    contextUsed: 91_000,
+    contextLimit: 1_000_000,
+    latencyMs: 1200,
+    ttftMs: 400,
+    estimatedCostUsd: 0.05,
+    cacheSavedUsd: 0.25,
+    toolNames: idx % 2 === 0 ? ["read_file"] : [],
+    dataSource: "hybrid",
+  };
+}
+
+describe("single-source modelPools parity & chart model", () => {
+  it("classifies every model identically across src/lib/models.ts, modelPools.mjs, and peerMerge.mjs", async () => {
+    const pools = (await import(MODEL_POOLS_URL)) as {
+      resolveModelPool: (text: string) => string;
+      matchesModelQuery: (name: string, id: string, q: string) => boolean;
+    };
+    const pm = (await import(PEER_MERGE_URL)) as {
+      mergePeerLedgersIntoSummary: (
+        base: unknown,
+        peers: Record<string, unknown>,
+        opts: Record<string, unknown>
+      ) => { totals: { totalTokens: number } };
+    };
+
+    const cases = [
+      ["Gemini Pro Orchestrator", "gemini-pro-orchestrator", "gemini"],
+      ["Orchestrator (Neon)", "orchestrator-neon", "gemini"],
+      ["Gemini 4 Neon", "gemini-4-neon", "gemini"],
+      ["Gemini 4 Argon", "gemini-4-argon", "gemini"],
+      ["Gemini 4 Carbon", "gemini-4-carbon", "gemini"],
+      ["Claude Opus 5.5", "claude-opus-5-5", "claude"],
+      ["Claude Fable 5", "claude-fable-5", "claude"],
+      ["Unknown Experimental", "custom-x1", "other"],
+    ] as const;
+
+    for (const [name, id, expected] of cases) {
+      expect(resolveModelPool(`${name} ${id}`)).toBe(expected);
+      expect(pools.resolveModelPool(`${name} ${id}`)).toBe(expected);
+      expect(matchesModelQuery(name, id, "pool:gemini")).toBe(expected === "gemini");
+      expect(pools.matchesModelQuery(name, id, "pool:gemini")).toBe(expected === "gemini");
+      expect(matchesModelQuery(name, id, "pool:claude")).toBe(expected === "claude");
+      expect(pools.matchesModelQuery(name, id, "pool:claude")).toBe(expected === "claude");
+    }
+
+    // 确认云端 peerMerge 对 Orchestrator 步骤同样归入 pool:gemini（防止回归漂移）
+    const baseView = {
+      totals: sampleTotals({ totalTokens: 0, inputTokens: 0, cacheReadTokens: 0, outputTokens: 0 }),
+      conversations: [],
+      callTimeline: [],
+      byModel: [],
+      dailyTrend: [],
+      quotaWindow: {
+        mode: "all",
+        label: "全量",
+        windowStart: "2026-12-01T00:00:00.000Z",
+        windowEnd: "2026-12-10T00:00:00.000Z",
+        resetsInMs: 0,
+      },
+    };
+    const merged = pm.mergePeerLedgersIntoSummary(
+      baseView,
+      {
+        peers: {
+          office: {
+            peerId: "office",
+            label: "Office",
+            accounts: [
+              {
+                sourceId: "t3:minyi_anti",
+                accountKey: "acc1",
+                conversations: [
+                  {
+                    conversationId: "c-orch",
+                    title: "Orchestrator Run",
+                    steps: [
+                      {
+                        callIndex: 0,
+                        stepIndex: 1,
+                        timestamp: "2026-12-05T10:00:00.000Z",
+                        modelName: "Orchestrator",
+                        modelId: "orchestrator-v1",
+                        inputTokens: 1000,
+                        cacheReadTokens: 4000,
+                        outputTokens: 500,
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      },
+      { sourceParam: "all", cycle: "all", model: "pool:gemini" }
+    );
+    expect(merged.totals.totalTokens).toBe(5500);
+  });
+
+  it("buildModelCallChartData computes distinct colors, series paths, and TPS stats cleanly", () => {
+    const nodes = sampleNodes();
+    const res = buildModelCallChartData({
+      allNodes: nodes,
+      visibleNodes: nodes,
+      byModel: sampleByModel(),
+      isTps: true,
+      isCacheRate: false,
+      hiddenFamilies: new Set(),
+      svgWidth: 560,
+      chartHeight: 188,
+      padLeft: 48,
+      padRight: 14,
+      padTop: 12,
+      padBottom: 22,
+    });
+    expect(res.legend).toHaveLength(2);
+    expect(res.legend[0].color).not.toBe(res.legend[1].color);
+    expect(res.plotted).toHaveLength(3);
+    expect(res.windowPeakTps).toBe(75);
+    expect(res.seriesPaths.some((s) => s.drawnSegments.length > 0)).toBe(true);
+  });
+});
+
+describe("core UI components SSR smoke render", () => {
+  it("renders KpiCards with local/peer breakdown, mobile output declutter, and zero-state safety", () => {
+    const html = renderToStaticMarkup(
+      <TooltipProvider>
+        <KpiCards
+          totals={sampleTotals()}
+          byModel={sampleByModel()}
+          dailyTrend={sampleDaily()}
+          callTimeline={sampleNodes()}
+          mainConversationCount={8}
+        />
+      </TooltipProvider>
+    );
+    expect(html).toContain("2.44B");
+    expect(html).toContain("649.96M");
+    expect(html).toContain("1.79B");
+    expect(html).toContain("hidden items-center gap-1 whitespace-nowrap sm:inline-flex");
+
+    const emptyHtml = renderToStaticMarkup(
+      <TooltipProvider>
+        <KpiCards
+          totals={sampleTotals({
+            totalTokens: 0,
+            inputTokens: 0,
+            cacheReadTokens: 0,
+            outputTokens: 0,
+            localTotalTokens: undefined,
+            peerTotalTokens: undefined,
+            estimatedCostUsd: 0,
+            cacheSavedUsd: 0,
+            cacheHitRate: 0,
+          })}
+          mainConversationCount={0}
+        />
+      </TooltipProvider>
+    );
+    expect(emptyHtml).not.toContain("NaN");
+  });
+
+  it("renders SourceSwitcherBar, DailyUsageCard, CacheHitRateCard, ModelCallChart, ConversationExplorer, ConversationCacheRateChart, and ThemeSwitcher without runtime errors", () => {
+    const sources: DataSourceInfo[] = [
+      {
+        id: "t3:a",
+        label: "自用",
+        kind: "t3",
+        dataDir: "",
+        exists: true,
+        conversationCount: 10,
+        callCount: 100,
+        totalTokens: 2_000_000_000,
+        todayTotalTokens: 300_000_000,
+        todayEstimatedCostUsd: 100,
+        estimatedCostUsd: 700,
+        cacheHitRate: 0.95,
+        lastActiveAt: "2026-12-05T10:00:00.000Z",
+        weeklyQuota: { gemini: { remainingPct: 58.5, source: "live" } },
+      },
+      {
+        id: "t3:b",
+        label: "备用",
+        kind: "t3",
+        dataDir: "",
+        exists: true,
+        conversationCount: 2,
+        callCount: 20,
+        totalTokens: 100_000_000,
+        todayTotalTokens: 0,
+        todayEstimatedCostUsd: 0,
+        estimatedCostUsd: 30,
+        cacheHitRate: 0.9,
+        lastActiveAt: "2026-12-05T08:00:00.000Z",
+      },
+    ];
+    const convs: ConversationUsageSummary[] = [
+      {
+        conversationId: "conv-1",
+        title: "架构重构与冒烟测试",
+        workspaceName: "hajimi_tok",
+        workspacePath: "/tmp/hajimi_tok",
+        workspaceUri: "",
+        status: "done",
+        archived: false,
+        orchestrator: true,
+        primaryModel: "Gemini 4 Neon",
+        models: ["Gemini 4 Neon", "Gemini 4 Hydrogen"],
+        callCount: 12,
+        stepCount: 24,
+        inputTokens: 100_000,
+        cacheReadTokens: 2_000_000,
+        outputTokens: 20_000,
+        thinkingTokens: 8_000,
+        responseTokens: 12_000,
+        totalTokens: 2_120_000,
+        cacheHitRate: 0.952,
+        peakContextUsed: 200_000,
+        latestContextUsed: 180_000,
+        contextLimit: 1_000_000,
+        totalLatencyMs: 18_000,
+        estimatedCostUsd: 1.5,
+        cacheSavedUsd: 6.0,
+        firstPromptPreview: "",
+        createdAt: "2026-12-05T09:00:00.000Z",
+        lastModifiedAt: "2026-12-05T10:00:00.000Z",
+        subagentCount: 1,
+        nestingDepth: 0,
+        agentName: "",
+        parentConversationId: "",
+      },
+    ];
+
+    const baseTs = Date.parse("2026-12-05T08:00:00.000Z");
+    const longSteps: StepUsageRecord[] = Array.from({ length: 160 }, (_, i) =>
+      sampleStep(i, i % 3 === 0 ? "Gemini 4 Hydrogen" : "Gemini 4 Neon", baseTs + i * 20_000)
+    );
+    const ttl = analyzeStepCacheTtl(longSteps);
+
+    const html = renderToStaticMarkup(
+      <TooltipProvider>
+        <SourceSwitcherBar sources={sources} activeSource="all" onSelectSource={() => {}} />
+        <DailyUsageCard
+          dailyTrend={sampleDaily()}
+          callTimeline={sampleNodes()}
+          byModel={sampleByModel()}
+          windowKey="60"
+          onWindowKeyChange={() => {}}
+          hoveredSeq={null}
+          onHoverSeq={() => {}}
+          onSelectConversationId={() => {}}
+        />
+        <CacheHitRateCard
+          dailyTrend={sampleDaily()}
+          callTimeline={sampleNodes()}
+          byModel={sampleByModel()}
+          windowKey="60"
+          onWindowKeyChange={() => {}}
+          hoveredSeq={null}
+          onHoverSeq={() => {}}
+          onSelectConversationId={() => {}}
+        />
+        <ModelCallChart
+          nodes={sampleNodes()}
+          byModel={sampleByModel()}
+          totalCallCount={3}
+          onSelectConversationId={() => {}}
+          variant="cacheRate"
+        />
+        <ConversationExplorer
+          conversations={convs}
+          selectedWorkspace=""
+          onWorkspaceChange={() => {}}
+          selectedModel=""
+          onModelChange={() => {}}
+          onInspectConversation={() => {}}
+        />
+        <ConversationCacheRateChart
+          steps={longSteps}
+          annotations={ttl.annotations}
+          ttlSummary={ttl.summary}
+          overallCacheHitRate={0.94}
+          onSelectCallIndex={() => {}}
+        />
+        <ThemeSwitcher
+          theme={{
+            preset: "classic",
+            presetMeta: THEME_PRESETS[0],
+            mode: "light",
+            resolvedMode: "light",
+            setPreset: () => {},
+            setMode: () => {},
+            toggleQuickMode: () => {},
+          }}
+        />
+      </TooltipProvider>
+    );
+
+    expect(html).toContain("58.5%");
+    expect(html).toContain("架构重构与冒烟测试");
+    expect(html).toContain("<svg");
+    expect(html).toContain('aria-label="单步缓存率区间滑块"');
+    expect(html).not.toContain("NaN");
+  });
+});
