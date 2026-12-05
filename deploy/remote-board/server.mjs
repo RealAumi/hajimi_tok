@@ -732,32 +732,26 @@ const server = http.createServer(async (req, res) => {
       }
 
       const templateBase =
-        snap.summaries[`${sourceParam}|${cycle}|${model}`] ||
-        snap.summaries[`${sourceParam}|${cycle}|`] ||
-        snap.summaries[`${sourceParam}|7d|${model}`] ||
-        snap.summaries[`${sourceParam}|7d|`] ||
-        snap.summaries[`all|${cycle}|${model}`] ||
-        snap.summaries[`all|${cycle}|`] ||
-        snap.summaries["all|7d|"];
-      if (!templateBase) {
-        sendJson(res, 404, { error: "Summary view not found" }, req);
-        return;
-      }
+        snap.summaries[`${sourceParam}|${cycle}|${model}`] || snap.summaries[`${sourceParam}|${cycle}|`] ||
+        snap.summaries[`${sourceParam}|7d|${model}`] || snap.summaries[`${sourceParam}|7d|`] ||
+        snap.summaries[`all|${cycle}|${model}`] || snap.summaries[`all|${cycle}|`] || snap.summaries["all|7d|"];
+      if (!templateBase) { sendJson(res, 404, { error: "Summary view not found" }, req); return; }
+      const effSource = sourceParam === "all" || sourceParam.startsWith("peer:") || snap.summaries[`${sourceParam}|${cycle}|${model}`] || snap.summaries[`${sourceParam}|7d|`] ? sourceParam : "all";
       const syncLabel = `远程只读镜像 · 同步于 ${formatBeijingTime(snap.syncedAt || snap.receivedAt)}`;
       const filterSources =
-        (sourceParam !== "all" ? snap.sourcesByFilter?.[`single|${cycle}|${model}`] || snap.sourcesByFilter?.[`single|${cycle}|`] : null) ||
+        (effSource !== "all" ? snap.sourcesByFilter?.[`single|${cycle}|${model}`] || snap.sourcesByFilter?.[`single|${cycle}|`] : null) ||
         snap.sourcesByFilter?.[`${cycle}|${model}`] || snap.sourcesByFilter?.[`${cycle}|`] || snap.sources || templateBase.sources || [];
-      const hydrated = sourceParam.startsWith("peer:")
+      const hydrated = effSource.startsWith("peer:")
         ? buildEmptyPeerViewShell(templateBase, filterSources, syncLabel, cycle)
-        : { ...templateBase, sources: filterSources, health: { ...(snap.health?.[sourceParam] || templateBase.health || {}), dataDir: syncLabel } };
+        : { ...templateBase, sources: filterSources, health: { ...(snap.health?.[effSource] || templateBase.health || {}), dataDir: syncLabel } };
       const sourceWindows = {};
-      if (sourceParam === "all" && (cycle === "7d" || cycle === "prev-7d")) {
+      if (effSource === "all" && (cycle === "7d" || cycle === "prev-7d")) {
         for (const s of filterSources) {
           const qw = (snap.summaries[`${s.id}|${cycle}|${model}`] || snap.summaries[`${s.id}|${cycle}|`])?.quotaWindow;
           if (qw?.windowStart && qw?.windowEnd) sourceWindows[s.id] = { startMs: Date.parse(qw.windowStart), endMs: Date.parse(qw.windowEnd) };
         }
       }
-      const merged = mergePeerLedgersIntoSummary(hydrated, peerState, { sourceParam, model, sourceWindows });
+      const merged = mergePeerLedgersIntoSummary(hydrated, peerState, { sourceParam: effSource, model, sourceWindows });
       sendJson(res, 200, filterSummaryInMemory(merged, workspace, search, includeArchived, nodeLimit), req, { ETag: etag, "X-Hamiji-Build": BUILD_ID });
       return;
     }

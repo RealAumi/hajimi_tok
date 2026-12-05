@@ -264,7 +264,7 @@ function getFileStatSig(filePath?: string): string {
  * 返回值：包含 gemini / claude 徽章的对象，均无数据时返回 undefined。
  */
 function resolveSourceWeeklyQuota(
-  entry: SourceEntry,
+  entry: Omit<SourceEntry, "scanner">,
   explicitNowMs?: number
 ): DataSourceInfo["weeklyQuota"] {
   let rawLiveCache: ReturnType<typeof readLiveQuotaSnapshots> | null = null;
@@ -340,7 +340,7 @@ function resolveSourceWeeklyQuota(
  * 返回值：DataSourceInfo 对象。
  */
 function buildSourceInfo(
-  entry: SourceEntry,
+  entry: Omit<SourceEntry, "scanner">,
   summary: DashboardSummaryPayload,
   weeklyQuota?: DataSourceInfo["weeklyQuota"]
 ): DataSourceInfo {
@@ -473,7 +473,17 @@ export function createMultiSourceTelemetryService(
       ...(singlePeerLiveQuota ? { peerLiveQuota: singlePeerLiveQuota } : {}),
       ...(only?.accountEmail && !options.expectedAccountEmail ? { expectedAccountEmail: only.accountEmail } : {}),
     };
-    return createTelemetryService(only?.dataDir ?? customDataDir, pricing, singleOpts);
+    const base = createTelemetryService(only?.dataDir ?? customDataDir, pricing, singleOpts);
+    if (!only) return base;
+    const onlyEntry = { meta: only, provider: base, liveQuotaPath: singleLiveQuotaPath, peerLiveQuota: singlePeerLiveQuota };
+    return {
+      ...base,
+      getSources: () => [buildSourceInfo(onlyEntry, base.getSummary({ cycle: "all", nodeLimit: 0 }), resolveSourceWeeklyQuota(onlyEntry))],
+      getSummary: (filterOpts = {}) => {
+        const s = base.getSummary(filterOpts);
+        return { ...s, activeSource: only.id, sources: [buildSourceInfo(onlyEntry, s, resolveSourceWeeklyQuota(onlyEntry, filterOpts.nowMs))] };
+      },
+    };
   }
 
   // 1.1. 为每个逻辑账号创建组合扫描器与独立校准/重置存储的单源服务（同时继承仓库公共强制重置日历 shared-resets.json）

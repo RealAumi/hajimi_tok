@@ -410,6 +410,7 @@ export function listT3AntigravityProfiles(options = {}) {
         labelMap.set(hash, {
           instanceKey: key,
           label: typeof cfg.displayName === "string" && cfg.displayName.trim() ? cfg.displayName.trim() : key,
+          enabled: cfg.enabled !== false,
         });
       }
     } catch {
@@ -428,6 +429,7 @@ export function listT3AntigravityProfiles(options = {}) {
     const acpDir = path.join(profileDir, "antigravity-acp");
     if (!fs.existsSync(acpDir) || !fs.statSync(acpDir).isDirectory()) continue;
     const meta = labelMap.get(ent.name);
+    if (meta && !meta.enabled) continue;
     const id = `t3:${meta?.instanceKey || ent.name.slice(0, 8)}`;
     const rawSlug = id.replace(/[^a-zA-Z0-9_-]+/g, "_").replace(/^_+|_+$/g, "") || "source";
     const lowerRawSlug = rawSlug.toLowerCase();

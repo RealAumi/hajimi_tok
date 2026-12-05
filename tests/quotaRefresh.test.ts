@@ -18,7 +18,7 @@ import { createManualQuotaRefresher } from "../server/index";
 import { createMultiSourceTelemetryService } from "../server/multiSource";
 import { hashAccountEmail, writePeerLedgersToDir } from "../server/peerLedger";
 import { createResetStore } from "../server/resetStore";
-import { detectAccountEmailFromLogs } from "../server/sources";
+import { detectAccountEmailFromLogs, discoverLocalDataSources } from "../server/sources";
 
 const REMOTE_SERVER_SCRIPT = path.resolve(process.cwd(), "deploy", "remote-board", "server.mjs");
 const spawnedProcs: ChildProcess[] = [];
@@ -397,5 +397,53 @@ describe("manual live quota refresh", () => {
     const peerCard = mergedSingle.sources.find((s) => s.id === "peer:office-mac:native");
     expect(peerCard?.estimatedCostUsd).toBe(2.5);
     expect(peerCard?.weeklyQuota?.gemini?.remainingPct).toBe(83.1);
+  });
+
+  it("hides T3 instances marked enabled=false and preserves single-source accountKey for peer deduplication", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mitok-disabled-t3-"));
+    tempDirs.push(tmpDir);
+    const homeDir = path.join(tmpDir, "home");
+    const t3Root = path.join(homeDir, ".t3", "userdata");
+    const stateRoot = path.join(tmpDir, "state");
+    const enabledHash = crypto.createHash("sha256").update("minyi_anti").digest("hex");
+    const disabledHash = crypto.createHash("sha256").update("antigravity").digest("hex");
+    const enabledDir = path.join(t3Root, "providers", "antigravity", enabledHash, "antigravity-acp");
+    const disabledDir = path.join(t3Root, "providers", "antigravity", disabledHash, "antigravity-acp");
+    fs.mkdirSync(path.join(enabledDir, "log"), { recursive: true });
+    fs.mkdirSync(path.join(disabledDir, "log"), { recursive: true });
+    fs.writeFileSync(
+      path.join(t3Root, "settings.json"),
+      JSON.stringify({
+        providerInstances: {
+          minyi_anti: { driver: "antigravity", displayName: "自用", enabled: true },
+          antigravity: { driver: "antigravity", displayName: "Huang车", enabled: false },
+        },
+      })
+    );
+    fs.writeFileSync(
+      path.join(enabledDir, "log", "cli-20261205_000001.log"),
+      "Using file-based token storage\napplyAuthResult: email=active@example.com, authMethod=consumer\n"
+    );
+    fs.writeFileSync(
+      path.join(disabledDir, "log", "cli-20261205_000001.log"),
+      "Using file-based token storage\napplyAuthResult: email=retired@example.com, authMethod=consumer\n"
+    );
+
+    const discovered = discoverLocalDataSources({ customDataDir: "", homeDir, t3UserdataDir: t3Root, stateRootDir: stateRoot });
+    expect(discovered.map((d) => d.id)).toEqual(["t3:minyi_anti"]);
+
+    const bridge = (await import(pathToFileURL(path.resolve(process.cwd(), "scripts", "statusline-bridge.mjs")).href)) as {
+      listT3AntigravityProfiles: (opts: Record<string, string>) => Array<{ id: string }>;
+    };
+    expect(bridge.listT3AntigravityProfiles({ t3Root, stateRoot }).map((p) => p.id)).toEqual(["t3:minyi_anti"]);
+
+    const svc = createMultiSourceTelemetryService("", undefined, { homeDir, t3UserdataDir: t3Root, stateRootDir: stateRoot });
+    const sources = svc.getSources?.() ?? [];
+    expect(sources).toHaveLength(1);
+    expect(sources[0].id).toBe("t3:minyi_anti");
+    expect(sources[0].accountKey).toBe(hashAccountEmail("active@example.com"));
+    const sum = svc.getSummary({ source: "t3:antigravity", cycle: "7d" });
+    expect(sum.activeSource).toBe("t3:minyi_anti");
+    expect(sum.sources).toHaveLength(1);
   });
 });

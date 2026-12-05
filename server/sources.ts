@@ -200,13 +200,13 @@ function hasTelemetryArtifacts(dir: string): boolean {
  */
 function readT3ProviderLabels(
   t3Root: string
-): Map<string, { instanceKey: string; label: string }> {
-  const map = new Map<string, { instanceKey: string; label: string }>();
+): Map<string, { instanceKey: string; label: string; enabled: boolean }> {
+  const map = new Map<string, { instanceKey: string; label: string; enabled: boolean }>();
   const settingsPath = path.join(t3Root, "settings.json");
   if (!fs.existsSync(settingsPath)) return map;
   try {
     const parsed = JSON.parse(fs.readFileSync(settingsPath, "utf8")) as {
-      providerInstances?: Record<string, { driver?: string; displayName?: string }>;
+      providerInstances?: Record<string, { driver?: string; displayName?: string; enabled?: boolean }>;
     };
     const instances = parsed?.providerInstances;
     if (!instances || typeof instances !== "object") return map;
@@ -216,7 +216,7 @@ function readT3ProviderLabels(
       const label = typeof cfg.displayName === "string" && cfg.displayName.trim()
         ? cfg.displayName.trim()
         : key;
-      map.set(hash, { instanceKey: key, label });
+      map.set(hash, { instanceKey: key, label, enabled: cfg.enabled !== false });
     }
   } catch {
     /* settings.json 缺失或格式变动时静默回退为短哈希标签 */
@@ -305,6 +305,7 @@ export function discoverLocalDataSources(
         const acpDir = path.join(t3ProvidersDir, ent.name, "antigravity-acp");
         if (!fs.existsSync(acpDir) || !fs.statSync(acpDir).isDirectory()) continue;
         const meta = labelMap.get(ent.name);
+        if (meta && !meta.enabled) continue;
         const instanceKey = meta?.instanceKey || ent.name.slice(0, 8);
         const id = `t3:${instanceKey}`;
         const label = meta?.label || `T3 (${ent.name.slice(0, 8)})`;
