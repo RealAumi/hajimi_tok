@@ -390,7 +390,7 @@ export function mergePeerLedgersIntoSummary(baseView, peerState, opts = {}) {
         if (removedSteps.length > 0) { kept.nodes = kept.nodes.filter((n) => !removedTimelineNodes.has(n)); kept.totalKept = kept.nodes.length; }
         for (const s of deltaSteps) { kept.nodes.push(s); kept.totalKept += 1; if (s._ts < kept.minTs) kept.minTs = s._ts; }
         const preserveHomeWs = Boolean(prev?.workspaceName && (!proj.summary.workspaceName || proj.summary.workspaceName === peer.label));
-        const taggedSummary = { ...proj.summary, ...(preserveHomeWs ? { workspaceName: prev.workspaceName } : {}), sourceId: target.id, sourceLabel: target.label };
+        const taggedSummary = { ...proj.summary, ...(preserveHomeWs ? { workspaceName: prev.workspaceName } : {}), sourceId: target.id, sourceLabel: target.label, peerId: peer.peerId };
         existingById.set(rawConv.conversationId, taggedSummary);
         versionBumps.delete(rawConv.conversationId);
         additions.push({ target, prev, projected: taggedSummary, deltaSteps, removedSteps, signedReconcile, isNew: !prev });
@@ -427,18 +427,27 @@ export function mergePeerLedgersIntoSummary(baseView, peerState, opts = {}) {
     return { rows, cur7dTok, cur7dEndIso: Number.isFinite(liveResetMs) ? new Date(liveResetMs).toISOString() : (anchored7d.active ? new Date(anchored7d.active.end).toISOString() : "") };
   };
 
+  let reportedPeerLifetime = 0;
+  for (const peer of peers) for (const acc of peer?.accounts || []) {
+    const winSum = (acc?.conversations || []).reduce((s, c) => s + (Number(c?.totalTokens) || 0), 0);
+    reportedPeerLifetime += Math.max(Number(acc?.lifetimeTotalTokens) || 0, winSum);
+  }
+  const baseLb = baseView.lifetimeBreakdown;
+  const resolveLifetimePatch = (peerDelta = 0) => {
+    if (baseLb) {
+      const peerTokens = Math.max((Number(baseLb.peerTokens) || 0) + Math.max(0, peerDelta), reportedPeerLifetime);
+      const localTokens = Number(baseLb.localTokens) || 0, archivedTokens = Number(baseLb.archivedTokens) || 0;
+      return { lifetimeTotalTokens: Math.max(Number(baseView.lifetimeTotalTokens) || 0, localTokens + peerTokens + archivedTokens), lifetimeBreakdown: { localTokens, peerTokens, ...(archivedTokens > 0 ? { archivedTokens } : {}) } };
+    }
+    return peerDelta > 0 && Number.isFinite(Number(baseView.lifetimeTotalTokens)) ? { lifetimeTotalTokens: Number(baseView.lifetimeTotalTokens) + peerDelta } : {};
+  };
+  const ltPatch0 = baseLb && reportedPeerLifetime > (Number(baseLb.peerTokens) || 0) ? resolveLifetimePatch(0) : null;
   const hasQuotaUpdates = peerQuotaBySource.size > 0 || hasLiveQuotaUpdates || otherSyntheticPeers.length > 0;
   if (additions.length === 0 && !hasQuotaUpdates) {
-    const bumpedConvs = versionBumps.size > 0
-      ? (baseView.conversations || []).map((c) => (versionBumps.has(c.conversationId) ? { ...c, sourceUpdatedAt: versionBumps.get(c.conversationId) } : c))
-      : null;
-    if (!isPeerOnlyShell || !baseView.quotaWindow) return bumpedConvs ? { ...baseView, conversations: bumpedConvs } : baseView;
+    const bumpedConvs = versionBumps.size > 0 ? (baseView.conversations || []).map((c) => (versionBumps.has(c.conversationId) ? { ...c, sourceUpdatedAt: versionBumps.get(c.conversationId) } : c)) : null;
+    if (!isPeerOnlyShell || !baseView.quotaWindow) return bumpedConvs || ltPatch0 ? { ...baseView, ...(bumpedConvs ? { conversations: bumpedConvs } : {}), ...(ltPatch0 || {}) } : baseView;
     const pMeta = buildPeerCyclesAndActive();
-    return {
-      ...baseView,
-      ...(bumpedConvs ? { conversations: bumpedConvs } : {}),
-      quotaWindow: { ...baseView.quotaWindow, active7dTokens: pMeta.cur7dTok, ...(pMeta.cur7dEndIso ? { active7dResetsAt: pMeta.cur7dEndIso } : {}), active5hTokens: peer5h.activeTokens, ...(peer5h.resetsAtIso ? { active5hResetsAt: peer5h.resetsAtIso } : {}), available7dCycles: pMeta.rows },
-    };
+    return { ...baseView, ...(bumpedConvs ? { conversations: bumpedConvs } : {}), ...(ltPatch0 || {}), quotaWindow: { ...baseView.quotaWindow, active7dTokens: pMeta.cur7dTok, ...(pMeta.cur7dEndIso ? { active7dResetsAt: pMeta.cur7dEndIso } : {}), active5hTokens: peer5h.activeTokens, ...(peer5h.resetsAtIso ? { active5hResetsAt: peer5h.resetsAtIso } : {}), available7dCycles: pMeta.rows } };
   }
 
   // 1. 合并 conversations、totals、byModel、byWorkspace、dailyTrend、callTimeline 与 sources
@@ -458,7 +467,7 @@ export function mergePeerLedgersIntoSummary(baseView, peerState, opts = {}) {
   const active7dStartMs = qwMode === "7d" && Number.isFinite(winStartMs) ? winStartMs : (active7dEndMs > 0 ? active7dEndMs - SEVEN_DAYS_MS : 0);
   const active5hEndMs = hasBase5h ? active5hResetParsed : (peer5h.active ? peer5h.active.end : 0);
   const active5hStartMs = hasBase5h ? active5hEndMs - FIVE_HOURS_MS : (peer5h.active ? peer5h.active.start : 0);
-  let dActive7dTok = 0, dActive5hTok = 0;
+  let dActive7dTok = 0, dActive5hTok = 0, totalPeerDelta = 0;
 
   for (const [sid, wq] of peerQuotaBySource.entries()) {
     const existingSrc = sourcesMap.get(sid);
@@ -592,7 +601,7 @@ export function mergePeerLedgersIntoSummary(baseView, peerState, opts = {}) {
 
     totals.callCount = (totals.callCount || 0) + dCalls; totals.inputTokens = (totals.inputTokens || 0) + dInp; totals.cacheReadTokens = (totals.cacheReadTokens || 0) + dCr;
     totals.outputTokens = (totals.outputTokens || 0) + dOut; totals.thinkingTokens = (totals.thinkingTokens || 0) + dTh; totals.responseTokens = (totals.responseTokens || 0) + dResp;
-    totals.totalTokens = (totals.totalTokens || 0) + dTot; totals.estimatedCostUsd = (totals.estimatedCostUsd || 0) + dCost; totals.cacheSavedUsd = (totals.cacheSavedUsd || 0) + dSaved;
+    totals.totalTokens = (totals.totalTokens || 0) + dTot; totalPeerDelta += dTot; totals.estimatedCostUsd = (totals.estimatedCostUsd || 0) + dCost; totals.cacheSavedUsd = (totals.cacheSavedUsd || 0) + dSaved;
     totals.todayTotalTokens = (totals.todayTotalTokens || 0) + dTodayTok; totals.todayEstimatedCostUsd = (totals.todayEstimatedCostUsd || 0) + dTodayCost;
 
     // byWorkspace（工作区改名/迁移时从旧桶扣除 prev 并向新桶入账完整 projected，绝不产生负数工作区）
@@ -636,6 +645,11 @@ export function mergePeerLedgersIntoSummary(baseView, peerState, opts = {}) {
     if ((projected.lastModifiedAt || "") > (srcCard.lastActiveAt || "")) srcCard.lastActiveAt = projected.lastModifiedAt;
   }
 
+  if (isPeerOnlyShell) { totals.peerTotalTokens = totals.totalTokens || 0; totals.localTotalTokens = 0; }
+  else if (totals.peerTotalTokens !== undefined || totalPeerDelta > 0) {
+    totals.peerTotalTokens = Math.max(0, (Number(totals.peerTotalTokens) || 0) + totalPeerDelta);
+    totals.localTotalTokens = Math.max(0, (totals.totalTokens || 0) - totals.peerTotalTokens);
+  }
   const grandPrompt = (totals.inputTokens || 0) + (totals.cacheReadTokens || 0);
   totals.cacheHitRate = grandPrompt > 0 ? (totals.cacheReadTokens || 0) / grandPrompt : 0;
   const grandTotal = totals.totalTokens || 0;
@@ -721,7 +735,7 @@ export function mergePeerLedgersIntoSummary(baseView, peerState, opts = {}) {
   }
 
   return {
-    ...baseView,
+    ...baseView, ...resolveLifetimePatch(totalPeerDelta),
     ...(nextQuotaWindow !== baseView.quotaWindow ? { quotaWindow: nextQuotaWindow } : {}),
     health: nextHealth, totals, byModel, byWorkspace, dailyTrend, conversations, callTimeline,
     availableWorkspaces: [...availWs].sort(), availableModels: [...availModels].sort(), sources,
@@ -731,37 +745,15 @@ export function mergePeerLedgersIntoSummary(baseView, peerState, opts = {}) {
 
 /** 为副机独有账号构造空视图壳，剥离主机周期重置与配额信息，支持显式 requestedCycle（含 window:<start>:<end>）。 */
 export function buildEmptyPeerViewShell(templateView, allSources, syncLabel, requestedCycle = "") {
-  const tplQw = templateView?.quotaWindow;
-  const reqMode = (requestedCycle || "").trim();
-  const mode = reqMode || String(tplQw?.mode || "all").trim();
-  const winMatch = /^window:(\d+):(\d+)$/.exec(mode);
-  const reqStart = winMatch ? Number(winMatch[1]) : NaN;
-  const reqEnd = winMatch ? Number(winMatch[2]) : NaN;
+  const tplQw = templateView?.quotaWindow, mode = (requestedCycle || "").trim() || String(tplQw?.mode || "all").trim();
+  const winMatch = /^window:(\d+):(\d+)$/.exec(mode), reqStart = winMatch ? Number(winMatch[1]) : NaN, reqEnd = winMatch ? Number(winMatch[2]) : NaN;
   const hasExplicitWin = Number.isFinite(reqStart) && Number.isFinite(reqEnd) && reqEnd > reqStart;
   const keepCal = !hasExplicitWin && (mode === "today" || mode.startsWith("window:"));
   const out = {
-    ...templateView,
-    health: { ...(templateView?.health || {}), dataDir: syncLabel },
-    ...(tplQw ? {
-      quotaWindow: {
-        ...tplQw, mode,
-        windowStart: hasExplicitWin ? new Date(reqStart).toISOString() : (keepCal ? tplQw.windowStart || "" : ""),
-        windowEnd: hasExplicitWin ? new Date(reqEnd).toISOString() : (keepCal ? tplQw.windowEnd || "" : ""),
-        hasWindow: hasExplicitWin ? true : (keepCal ? Boolean(tplQw.hasWindow) : false),
-        isIdleReset: hasExplicitWin ? false : (keepCal ? Boolean(tplQw.isIdleReset) : true),
-        resetsInMs: 0, active5hTokens: 0, active5hResetsAt: "", active7dTokens: 0, active7dResetsAt: "",
-        available7dCycles: [],
-      },
-    } : {}),
-    totals: {
-      conversationCount: 0, subagentCount: 0, callCount: 0,
-      inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, thinkingTokens: 0, responseTokens: 0, totalTokens: 0,
-      cacheHitRate: 0, avgLatencyMs: 0, avgTtftMs: 0, avgOutputTps: 0, avgStreamingTps: 0,
-      estimatedCostUsd: 0, cacheSavedUsd: 0, todayTotalTokens: 0, todayEstimatedCostUsd: 0,
-    },
-    callTimeline: [], dailyTrend: [], byModel: [], byWorkspace: [], conversations: [],
-    availableWorkspaces: [], availableModels: [],
-    sources: allSources || [],
+    ...templateView, health: { ...(templateView?.health || {}), dataDir: syncLabel },
+    ...(tplQw ? { quotaWindow: { ...tplQw, mode, windowStart: hasExplicitWin ? new Date(reqStart).toISOString() : (keepCal ? tplQw.windowStart || "" : ""), windowEnd: hasExplicitWin ? new Date(reqEnd).toISOString() : (keepCal ? tplQw.windowEnd || "" : ""), hasWindow: hasExplicitWin ? true : (keepCal ? Boolean(tplQw.hasWindow) : false), isIdleReset: hasExplicitWin ? false : (keepCal ? Boolean(tplQw.isIdleReset) : true), resetsInMs: 0, active5hTokens: 0, active5hResetsAt: "", active7dTokens: 0, active7dResetsAt: "", available7dCycles: [] } } : {}),
+    totals: { conversationCount: 0, subagentCount: 0, callCount: 0, inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, thinkingTokens: 0, responseTokens: 0, totalTokens: 0, localTotalTokens: 0, peerTotalTokens: 0, cacheHitRate: 0, avgLatencyMs: 0, avgTtftMs: 0, avgOutputTps: 0, avgStreamingTps: 0, estimatedCostUsd: 0, cacheSavedUsd: 0, todayTotalTokens: 0, todayEstimatedCostUsd: 0 },
+    callTimeline: [], dailyTrend: [], byModel: [], byWorkspace: [], conversations: [], availableWorkspaces: [], availableModels: [], sources: allSources || [],
   };
   delete out.liveQuota;
   return out;

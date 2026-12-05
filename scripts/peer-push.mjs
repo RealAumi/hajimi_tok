@@ -17,7 +17,7 @@ import { hashAccountEmail, sanitizeConversationForPeer, sanitizePeerId } from ".
 import { readLiveQuotaSnapshots } from "../server/resetStore";
 import { resolveScanCachePath } from "../server/scanCache";
 import { createTelemetryScanner, openSqliteSafe } from "../server/scanner";
-import { discoverLocalDataSources } from "../server/sources";
+import { discoverDisabledLocalDataDirs, discoverLocalDataSources } from "../server/sources";
 import { createT3ThreadIndex } from "../server/t3Threads";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -93,8 +93,10 @@ function buildPeerLedgerPayload(cfg) {
 
   const stateRoot = process.env.AGY_STATE_DIR?.trim() || path.join(os.homedir(), ".hamiji-sta");
   const sources = discoverLocalDataSources({ customDataDir: process.env.AGY_DATA_DIR, stateRootDir: stateRoot });
+  const disabledDirs = discoverDisabledLocalDataDirs({ customDataDir: process.env.AGY_DATA_DIR, stateRootDir: stateRoot });
   const sharedT3 = createT3ThreadIndex(openSqliteSafe);
   const accounts = [];
+  const allActiveConvIds = new Set();
 
   for (const src of sources) {
     const dirs = [...new Set([src.dataDir, ...(src.extraDataDirs ?? [])].filter(Boolean))];
@@ -104,8 +106,6 @@ function buildPeerLedgerPayload(cfg) {
       const scanner = createTelemetryScanner(dir, DEFAULT_MODEL_PRICING, undefined, sharedT3, cachePath);
       const snap = scanner.scan(false);
       for (const c of snap.conversations) {
-        const lastMs = Date.parse(c.lastModifiedAt || "");
-        if (Number.isFinite(lastMs) && lastMs < cutoffMs) continue;
         const prev = byConvId.get(c.conversationId);
         if (!prev || c.steps.length > prev.steps.length || c.totalTokens > prev.totalTokens) {
           byConvId.set(c.conversationId, c);
@@ -113,7 +113,17 @@ function buildPeerLedgerPayload(cfg) {
       }
     }
 
+    let lifetimeTotalTokens = 0;
+    for (const c of byConvId.values()) {
+      allActiveConvIds.add(c.conversationId);
+      lifetimeTotalTokens += Number(c.totalTokens) || 0;
+    }
+
     const rawConvs = [...byConvId.values()]
+      .filter((c) => {
+        const lastMs = Date.parse(c.lastModifiedAt || "");
+        return !Number.isFinite(lastMs) || lastMs >= cutoffMs;
+      })
       .map((c) => {
         if (!Array.isArray(c.steps) || c.steps.length === 0) return c;
         const kept = c.steps.filter((s) => { const t = Date.parse(s.timestamp || ""); return !Number.isFinite(t) || t >= cutoffMs; });
@@ -148,10 +158,27 @@ function buildPeerLedgerPayload(cfg) {
       label: src.label,
       ...(accountKey ? { accountKey } : {}),
       ...(targetSourceId ? { targetSourceId } : {}),
+      ...(lifetimeTotalTokens > 0 ? { lifetimeTotalTokens } : {}),
       ...(Object.keys(weeklyQuota).length > 0 ? { weeklyQuota } : {}),
       ...(Object.keys(liveQuota).length > 0 ? { liveQuota } : {}),
       conversations: sanitizedConvs,
     });
+  }
+
+  if (disabledDirs.length > 0 && accounts.length > 0) {
+    let disabledTok = 0;
+    const seenDisabled = new Set();
+    for (const dir of disabledDirs) {
+      const scanner = createTelemetryScanner(dir, DEFAULT_MODEL_PRICING, undefined, sharedT3, resolveScanCachePath(stateRoot, dir));
+      for (const c of scanner.scan(false).conversations) {
+        if (allActiveConvIds.has(c.conversationId) || seenDisabled.has(c.conversationId)) continue;
+        seenDisabled.add(c.conversationId);
+        disabledTok += Number(c.totalTokens) || 0;
+      }
+    }
+    if (disabledTok > 0) {
+      accounts[0].lifetimeTotalTokens = (Number(accounts[0].lifetimeTotalTokens) || 0) + disabledTok;
+    }
   }
 
   const fingerprint = crypto.createHash("sha1").update(JSON.stringify(accounts)).digest("hex").slice(0, 16);
@@ -180,7 +207,7 @@ export function buildStateIndex(remoteUrl, payload, cfgMeta) {
     const convHashes = {};
     for (const c of acc.conversations) convHashes[c.conversationId] = sha1(c);
     accounts[acc.sourceId] = {
-      metaHash: sha1({ label: acc.label, accountKey: acc.accountKey, targetSourceId: acc.targetSourceId, weeklyQuota: acc.weeklyQuota, liveQuota: acc.liveQuota }),
+      metaHash: sha1({ label: acc.label, accountKey: acc.accountKey, targetSourceId: acc.targetSourceId, lifetimeTotalTokens: acc.lifetimeTotalTokens, weeklyQuota: acc.weeklyQuota, liveQuota: acc.liveQuota }),
       hasWeeklyQuota: Boolean(acc.weeklyQuota && Object.keys(acc.weeklyQuota).length > 0),
       hasLiveQuota: Boolean(acc.liveQuota && Object.keys(acc.liveQuota).length > 0),
       convHashes,
@@ -215,6 +242,7 @@ export function buildPeerAccountDelta(prevAccounts, nextPayloadAccounts, nextSta
         label: acc.label,
         ...(acc.accountKey ? { accountKey: acc.accountKey } : {}),
         ...(acc.targetSourceId ? { targetSourceId: acc.targetSourceId } : {}),
+        ...(Number.isFinite(acc.lifetimeTotalTokens) && acc.lifetimeTotalTokens > 0 ? { lifetimeTotalTokens: acc.lifetimeTotalTokens } : {}),
         ...(hasWeekly ? { weeklyQuota: acc.weeklyQuota } : clearWeekly ? { weeklyQuota: null } : {}),
         ...(hasLive ? { liveQuota: acc.liveQuota } : clearLive ? { liveQuota: null } : {}),
         upsert,

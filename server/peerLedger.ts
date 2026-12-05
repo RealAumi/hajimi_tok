@@ -1,6 +1,6 @@
 /**
  * Input: node:crypto、node:fs、node:os、node:path 与 ../src/types/telemetry 领域类型契约。
- * Output: 导出 hashAccountEmail、sanitizePeerId、sanitizeConversationForPeer、resolvePeersDir、writePeerLedgersToDir、getPeerFilesSignature、readPeerLiveQuotaSnapshots 与 createPeerLedgerScanner，支撑多机脱敏账本读写、同账号副机实时配额合并与本机合并扫描。
+ * Output: 导出 hashAccountEmail、sanitizePeerId、sanitizeConversationForPeer、resolvePeersDir、writePeerLedgersToDir、getPeerFilesSignature、readPeerLiveQuotaSnapshots、readPeerLifetimeExtraTokens、buildLifetimeSummaryPatch 与 createPeerLedgerScanner，支撑多机脱敏账本读写、同账号副机实时配额合并与本机/同步/停用历史拆解。
  * Pos: 服务端跨机同步脱敏账本层（server/peerLedger.ts），按匿名邮箱单向哈希归并副机（如公司 Mac）的纯统计会话明细，零正文、零本地路径、零明文邮箱泄露。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -12,6 +12,7 @@ import type {
   ConversationDetail,
   DataSourceHealth,
   DataSourceInfo,
+  LifetimeTokenBreakdown,
   LivePoolQuotaSnapshot,
 } from "../src/types/telemetry";
 
@@ -21,6 +22,7 @@ export interface PeerLedgerAccount {
   label: string; // 副机侧账号名称
   accountKey?: string; // 小写邮箱单向 SHA-256 前 16 位（跨机自动匹配同 Google 账号）
   targetSourceId?: string; // 可选显式绑定的主机源 ID（未检测到邮箱时兜底）
+  lifetimeTotalTokens?: number; // 副机侧该账号全历史累计 Token（不受 14 天明细窗截断，供全机成就解锁）
   weeklyQuota?: DataSourceInfo["weeklyQuota"]; // 副机侧可选官方周剩快照
   liveQuota?: Record<string, LivePoolQuotaSnapshot>; // 副机侧可选详细 liveQuota
   conversations: ConversationDetail[]; // 脱敏后的完整会话与步级统计明细
@@ -174,7 +176,10 @@ export interface PeerAccountMatch {
   matchAll?: boolean;
 }
 
-function matchesPeerAccount(acc: PeerLedgerAccount, match: PeerAccountMatch): boolean {
+function matchesPeerAccount(
+  acc: Pick<PeerLedgerAccount, "accountKey" | "sourceId" | "targetSourceId">,
+  match: PeerAccountMatch
+): boolean {
   if (match.matchAll) return true;
   const accKey = typeof acc.accountKey === "string" ? acc.accountKey.trim() : "";
   const matchKey = typeof match.accountKey === "string" ? match.accountKey.trim() : "";
@@ -190,8 +195,51 @@ export function getPeerFilesSignature(peersDir: string): string {
   return listPeerFilesSignature(peersDir).sig;
 }
 
-type CachedPeerQuotaAcc = Pick<PeerLedgerAccount, "accountKey" | "sourceId" | "targetSourceId" | "liveQuota">;
-const peerQuotaCache = new Map<string, { sig: string; accounts: CachedPeerQuotaAcc[] }>();
+type CachedPeerAccMeta = Pick<PeerLedgerAccount, "accountKey" | "sourceId" | "targetSourceId" | "liveQuota"> & {
+  extraLifetimeTokens: number;
+};
+const peerMetaCache = new Map<string, { sig: string; accounts: CachedPeerAccMeta[] }>();
+
+function loadCachedPeerAccounts(peersDir: string): CachedPeerAccMeta[] {
+  const { sig, files } = listPeerFilesSignature(peersDir);
+  if (files.length === 0) {
+    peerMetaCache.delete(peersDir);
+    return [];
+  }
+  const cached = peerMetaCache.get(peersDir);
+  if (cached && cached.sig === sig) return cached.accounts;
+  const accounts: CachedPeerAccMeta[] = [];
+  for (const file of files) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as PeerLedgerPayload;
+      if (!parsed || !Array.isArray(parsed.accounts)) continue;
+      for (const acc of parsed.accounts) {
+        if (!acc || typeof acc !== "object") continue;
+        const winSum = Array.isArray(acc.conversations)
+          ? acc.conversations.reduce((s, c) => s + (Number(c?.totalTokens) || 0), 0)
+          : 0;
+        const lt = Number(acc.lifetimeTotalTokens);
+        const extraLifetimeTokens = Number.isFinite(lt) && lt > winSum ? Math.round(lt - winSum) : 0;
+        if (!acc.liveQuota && extraLifetimeTokens <= 0) continue;
+        accounts.push({
+          accountKey: acc.accountKey,
+          sourceId: acc.sourceId,
+          targetSourceId: acc.targetSourceId,
+          liveQuota: acc.liveQuota && typeof acc.liveQuota === "object" ? acc.liveQuota : undefined,
+          extraLifetimeTokens,
+        });
+      }
+    } catch {
+      /* 单个损坏副机文件静默跳过 */
+    }
+  }
+  if (peerMetaCache.size >= 16 && !peerMetaCache.has(peersDir)) {
+    const oldest = peerMetaCache.keys().next().value;
+    if (oldest !== undefined) peerMetaCache.delete(oldest);
+  }
+  peerMetaCache.set(peersDir, { sig, accounts });
+  return accounts;
+}
 
 /** 只读提取 peersDir 中匹配指定账号的副机 liveQuota 实时配额快照（按文件指纹缓存免重复解析大账本、按 updatedAt 择新、过滤超 7 天过期项） */
 export function readPeerLiveQuotaSnapshots(
@@ -199,42 +247,11 @@ export function readPeerLiveQuotaSnapshots(
   match: PeerAccountMatch,
   nowMs = Date.now()
 ): Record<string, LivePoolQuotaSnapshot> {
-  const { sig, files } = listPeerFilesSignature(peersDir);
-  if (files.length === 0) {
-    peerQuotaCache.delete(peersDir);
-    return {};
-  }
-  let cached = peerQuotaCache.get(peersDir);
-  if (!cached || cached.sig !== sig) {
-    const accounts: CachedPeerQuotaAcc[] = [];
-    for (const file of files) {
-      try {
-        const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as PeerLedgerPayload;
-        if (!parsed || !Array.isArray(parsed.accounts)) continue;
-        for (const acc of parsed.accounts) {
-          if (!acc || !acc.liveQuota || typeof acc.liveQuota !== "object") continue;
-          accounts.push({
-            accountKey: acc.accountKey,
-            sourceId: acc.sourceId,
-            targetSourceId: acc.targetSourceId,
-            liveQuota: acc.liveQuota,
-          });
-        }
-      } catch {
-        /* 单个损坏副机文件静默跳过 */
-      }
-    }
-    if (peerQuotaCache.size >= 16 && !peerQuotaCache.has(peersDir)) {
-      const oldest = peerQuotaCache.keys().next().value;
-      if (oldest !== undefined) peerQuotaCache.delete(oldest);
-    }
-    cached = { sig, accounts };
-    peerQuotaCache.set(peersDir, cached);
-  }
+  const accounts = loadCachedPeerAccounts(peersDir);
   const out: Record<string, LivePoolQuotaSnapshot> = {};
   const cutoffMs = nowMs - 7 * 86_400_000;
-  for (const acc of cached.accounts) {
-    if (!acc.liveQuota || !matchesPeerAccount(acc as PeerLedgerAccount, match)) continue;
+  for (const acc of accounts) {
+    if (!acc.liveQuota || !matchesPeerAccount(acc, match)) continue;
     for (const [poolKey, item] of Object.entries(acc.liveQuota)) {
       if (!item || typeof item !== "object") continue;
       const pct = Number(item.remainingPct);
@@ -251,6 +268,48 @@ export function readPeerLiveQuotaSnapshots(
     }
   }
   return out;
+}
+
+/** 读取副机账本中超出 14 天明细窗的额外全历史 Token 差额（按文件指纹缓存，零重复解析） */
+export function readPeerLifetimeExtraTokens(peersDir: string | null, match: PeerAccountMatch): number {
+  if (!peersDir) return 0;
+  let extra = 0;
+  for (const acc of loadCachedPeerAccounts(peersDir)) {
+    if (acc.extraLifetimeTokens > 0 && matchesPeerAccount(acc, match)) {
+      extra += acc.extraLifetimeTokens;
+    }
+  }
+  return extra;
+}
+
+/** 汇总活跃会话、副机窗外全历史差额与本机已停用历史目录，输出权威全机成就累计与来源拆解 */
+export function buildLifetimeSummaryPatch(
+  activeConvs: ConversationDetail[],
+  archivedConvs: ConversationDetail[],
+  peerExtraTokens = 0
+): { lifetimeTotalTokens: number; lifetimeBreakdown: LifetimeTokenBreakdown } {
+  let localTokens = 0;
+  let windowPeerTokens = 0;
+  const activeIds = new Set<string>();
+  for (const c of activeConvs) {
+    activeIds.add(c.conversationId);
+    if (c.peerId) windowPeerTokens += c.totalTokens;
+    else localTokens += c.totalTokens;
+  }
+  let archivedTokens = 0;
+  for (const c of archivedConvs) {
+    if (!activeIds.has(c.conversationId)) archivedTokens += c.totalTokens;
+  }
+  const peerTokens = windowPeerTokens + Math.max(0, peerExtraTokens);
+  const lifetimeBreakdown: LifetimeTokenBreakdown = {
+    localTokens,
+    peerTokens,
+    ...(archivedTokens > 0 ? { archivedTokens } : {}),
+  };
+  return {
+    lifetimeTotalTokens: localTokens + peerTokens + archivedTokens,
+    lifetimeBreakdown,
+  };
 }
 
 /**
@@ -282,12 +341,13 @@ export function createPeerLedgerScanner(
         try {
           const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as PeerLedgerPayload;
           if (!parsed || !Array.isArray(parsed.accounts)) continue;
+          const resolvedPeerId = sanitizePeerId(parsed.peerId || path.basename(file, ".json"));
           for (const acc of parsed.accounts) {
             if (!acc || !Array.isArray(acc.conversations)) continue;
             if (!matchesPeerAccount(acc, match)) continue;
             for (const c of acc.conversations) {
               if (!c || typeof c.conversationId !== "string" || !Array.isArray(c.steps)) continue;
-              conversations.push(c);
+              conversations.push(c.peerId ? c : { ...c, peerId: resolvedPeerId });
             }
           }
         } catch {

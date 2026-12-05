@@ -6,7 +6,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ResolvedThemeMode } from "@/lib/theme";
-import type { DashboardSummaryPayload } from "@/types/telemetry";
+import type { DashboardSummaryPayload, LifetimeTokenBreakdown } from "@/types/telemetry";
 
 /** 头像里程碑档位 ID（12 档全机累计 Token 成就） */
 export type AvatarMilestoneId =
@@ -40,6 +40,7 @@ export interface AvatarMilestoneMeta {
 
 export const AVATAR_PREF_STORAGE_KEY = "mitok_avatar_pref_v1";
 export const AVATAR_LAST_TOKENS_STORAGE_KEY = "mitok_lifetime_tokens_v2";
+export const AVATAR_LAST_BREAKDOWN_STORAGE_KEY = "mitok_lifetime_breakdown_v1";
 
 /** 12 档全机累计 Token 里程碑头像配置（按阈值升序排列） */
 export const AVATAR_MILESTONES: readonly AvatarMilestoneMeta[] = [
@@ -255,6 +256,36 @@ export function writeStoredLifetimeTokens(tokens: number): void {
   }
 }
 
+/** 读取最近一次已知全机累计来源拆解（本机 / 同步 / 停用历史） */
+export function readStoredLifetimeBreakdown(): LifetimeTokenBreakdown | undefined {
+  try {
+    const raw = window.localStorage.getItem(AVATAR_LAST_BREAKDOWN_STORAGE_KEY);
+    if (!raw) return undefined;
+    const p = JSON.parse(raw) as Partial<LifetimeTokenBreakdown>;
+    const localTokens = Number(p?.localTokens);
+    const peerTokens = Number(p?.peerTokens);
+    if (!Number.isFinite(localTokens) || !Number.isFinite(peerTokens)) return undefined;
+    const archivedTokens = Number(p?.archivedTokens);
+    return {
+      localTokens: Math.max(0, localTokens),
+      peerTokens: Math.max(0, peerTokens),
+      ...(Number.isFinite(archivedTokens) && archivedTokens > 0 ? { archivedTokens } : {}),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+/** 记录最近一次已知全机累计来源拆解 */
+export function writeStoredLifetimeBreakdown(b?: LifetimeTokenBreakdown): void {
+  if (!b) return;
+  try {
+    window.localStorage.setItem(AVATAR_LAST_BREAKDOWN_STORAGE_KEY, JSON.stringify(b));
+  } catch {
+    /* 忽略受限存储异常 */
+  }
+}
+
 /** 将当前激活头像对应的 Favicon 同步写入文档头 */
 export function syncDocumentFavicon(
   meta: AvatarMilestoneMeta,
@@ -270,6 +301,7 @@ export function syncDocumentFavicon(
 /** 头像里程碑控制器（供 BrandLogo 与 ThemeSwitcher 共享） */
 export interface AvatarMilestoneController {
   lifetimeTokens: number; // 当前用于判定解锁的全机全历史累计总 Token 数
+  lifetimeBreakdown?: LifetimeTokenBreakdown; // 可选：本机在用 / 远端同步 / 停用历史拆解
   active: AvatarMilestoneMeta; // 当前生效的头像档位
   highestUnlocked: AvatarMilestoneMeta; // 全机最高已解锁档位
   preference: AvatarPreference; // auto 或用户手动选择的已解锁档位
@@ -314,19 +346,27 @@ export function resolveMilestoneLifetimeTokens(summary: DashboardSummaryPayload 
 export function useAvatarMilestoneState(
   lifetimeTokens: number,
   resolvedMode: ResolvedThemeMode,
-  useStoredFallback = false
+  useStoredFallback = false,
+  lifetimeBreakdown?: LifetimeTokenBreakdown
 ): AvatarMilestoneController {
   const [preference, setPreference] = useState<AvatarPreference>(readStoredAvatarPreference);
   const fallbackRef = useRef<number>(readStoredLifetimeTokens());
+  const breakdownFallbackRef = useRef<LifetimeTokenBreakdown | undefined>(readStoredLifetimeBreakdown());
   const effectiveTokens =
     lifetimeTokens > 0 ? lifetimeTokens : useStoredFallback ? fallbackRef.current : 0;
+  const effectiveBreakdown =
+    lifetimeBreakdown ?? (useStoredFallback ? breakdownFallbackRef.current : undefined);
 
   useEffect(() => {
     if (lifetimeTokens > 0) {
       fallbackRef.current = lifetimeTokens;
       writeStoredLifetimeTokens(lifetimeTokens);
     }
-  }, [lifetimeTokens]);
+    if (lifetimeBreakdown) {
+      breakdownFallbackRef.current = lifetimeBreakdown;
+      writeStoredLifetimeBreakdown(lifetimeBreakdown);
+    }
+  }, [lifetimeTokens, lifetimeBreakdown]);
 
   useEffect(() => {
     const onStorage = (event: StorageEvent) => {
@@ -368,6 +408,7 @@ export function useAvatarMilestoneState(
 
   return {
     lifetimeTokens: effectiveTokens,
+    ...(effectiveBreakdown ? { lifetimeBreakdown: effectiveBreakdown } : {}),
     active,
     highestUnlocked,
     preference,
@@ -382,5 +423,5 @@ export function useDashboardAvatarMilestone(
   resolvedMode: ResolvedThemeMode
 ): AvatarMilestoneController {
   const tokens = resolveMilestoneLifetimeTokens(summary);
-  return useAvatarMilestoneState(tokens, resolvedMode, summary === null);
+  return useAvatarMilestoneState(tokens, resolvedMode, summary === null, summary?.lifetimeBreakdown);
 }

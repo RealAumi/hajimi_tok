@@ -73,6 +73,7 @@ export interface ConversationUsageSummary {
   subagentCount: number; // 直接挂载的子代理会话数量
   sourceId?: string; // 多数据源模式下归属源 ID（如 native / t3:antigravity）
   sourceLabel?: string; // 多数据源模式下归属源展示名称
+  peerId?: string; // 若来自副机脱敏账本（如 office-mac），记录归属副机 ID（本机会话为空）
   t3ThreadId?: string; // 归属的 T3 Code 线程脱敏分组键（供同线程多次 fresh_session 运行折叠合并）
   runTitle?: string; // 被 T3 正式标题替换前保留的单次运行原始标题（展开同线程历史运行时展示）
   orchestrator?: boolean; // 是否为 Orchestrator 编排会话（plan_execute:true 或调用 Orchestrator 模型）
@@ -211,6 +212,8 @@ export interface GlobalKpiTotals {
   thinkingTokens: number; // 累计思考 Token
   responseTokens: number; // 累计回复 Token
   totalTokens: number; // 累计总处理 Token
+  localTotalTokens?: number; // 当前视图中本机产生的 Token（仅存在副机同步数据时返回）
+  peerTotalTokens?: number; // 当前视图中远端副机同步上来的 Token（仅存在副机同步数据时返回）
   cacheHitRate: number; // 全局 Prompt 缓存命中率（0 ~ 1）
   avgLatencyMs: number; // 平均单步推理耗时（毫秒）
   avgTtftMs: number; // 平均首包延迟 TTFT（毫秒）
@@ -343,11 +346,19 @@ export interface LivePoolQuotaSnapshot {
   poolTokensAtSample?: number; // 截至采样时刻该池全工作区累计总 Token
 }
 
+/** 全机成就累计 Token 按来源拆解（本机在用 / 远端同步 / 本机停用历史） */
+export interface LifetimeTokenBreakdown {
+  localTokens: number; // 当前主机活跃账号全历史 Token
+  peerTokens: number; // 全部副机同步累计 Token（含副机上报的窗外全历史）
+  archivedTokens?: number; // 本机已停用/隐藏账号保留计入成就的历史 Token
+}
+
 /** /api/summary 返回的完整看板载荷 */
 export interface DashboardSummaryPayload {
   health: DataSourceHealth; // 数据源健康状态
   totals: GlobalKpiTotals; // 顶部核心指标
-  lifetimeTotalTokens?: number; // 本机全账号全历史累计总 Token（不受周期/模型池/项目筛选影响，专供全局成就头像解锁）
+  lifetimeTotalTokens?: number; // 全机全账号全历史累计总 Token（含本机、副机与本机停用历史，专供全局成就头像解锁）
+  lifetimeBreakdown?: LifetimeTokenBreakdown; // 全机成就累计按本机/同步/停用历史拆解
   quotaWindow?: QuotaCycleInfo; // 当前选中配额池的 5h/7d 周期窗口与预计重置信息
   callTimeline: CallNodePoint[]; // 按时间升序排列的模型调用增量节点序列
   dailyTrend: UsageTimeBucket[]; // 按天趋势桶

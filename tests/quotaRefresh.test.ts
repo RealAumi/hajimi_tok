@@ -16,9 +16,16 @@ import type { TelemetryProvider } from "../src/types/telemetry";
 import { createTelemetryHttpServer } from "../server/app";
 import { createManualQuotaRefresher } from "../server/index";
 import { createMultiSourceTelemetryService } from "../server/multiSource";
-import { hashAccountEmail, readPeerLiveQuotaSnapshots, sanitizeConversationForPeer, writePeerLedgersToDir } from "../server/peerLedger";
+import {
+  buildLifetimeSummaryPatch,
+  hashAccountEmail,
+  readPeerLifetimeExtraTokens,
+  readPeerLiveQuotaSnapshots,
+  sanitizeConversationForPeer,
+  writePeerLedgersToDir,
+} from "../server/peerLedger";
 import { createResetStore } from "../server/resetStore";
-import { detectAccountEmailFromLogs, discoverLocalDataSources } from "../server/sources";
+import { detectAccountEmailFromLogs, discoverDisabledLocalDataDirs, discoverLocalDataSources } from "../server/sources";
 
 const REMOTE_SERVER_SCRIPT = path.resolve(process.cwd(), "deploy", "remote-board", "server.mjs");
 const spawnedProcs: ChildProcess[] = [];
@@ -507,5 +514,104 @@ describe("manual live quota refresh", () => {
     }, { peerLabel: "公司 Mac" });
     expect(slim.estimatedCostUsd).toBe(0.123457);
     expect(slim.steps[0].estimatedCostUsd).toBe(0.123457);
+  });
+
+  it("splits local vs synced peer tokens, preserves disabled T3 history, and updates Cloud Run lifetimeBreakdown", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mitok-lifetime-split-"));
+    tempDirs.push(tmp);
+    const peersDir = path.join(tmp, "peers");
+    const key = hashAccountEmail("split@example.com")!;
+    writePeerLedgersToDir(peersDir, {
+      "office-mac": {
+        schemaVersion: 1, peerId: "office-mac", label: "公司 Mac", revision: "lt-1", syncedAt: "2026-12-05T10:00:00.000Z",
+        accounts: [{
+          sourceId: "native", label: "原生", accountKey: key,
+          lifetimeTotalTokens: 15_000_000_000,
+          conversations: [{
+            conversationId: "p-win-1", title: "公司 Mac 会话 (p-win-)", firstPromptPreview: "", workspaceUri: "", workspaceName: "公司 Mac", workspacePath: "",
+            parentConversationId: "", nestingDepth: 0, agentName: "", archived: false, status: "completed",
+            createdAt: "2026-12-01T00:00:00Z", lastModifiedAt: "2026-12-05T08:00:00Z", models: ["Neon"], primaryModel: "Neon",
+            callCount: 1, stepCount: 1, inputTokens: 9_000_000_000, cacheReadTokens: 0, outputTokens: 0, thinkingTokens: 0, responseTokens: 0,
+            totalTokens: 9_000_000_000, cacheHitRate: 0, peakContextUsed: 0, contextLimit: 0, totalLatencyMs: 0, estimatedCostUsd: 0, cacheSavedUsd: 0,
+            subagentCount: 0, toolUsageCounts: {}, steps: [],
+          }],
+        }],
+      },
+    });
+    const extra = readPeerLifetimeExtraTokens(peersDir, { accountKey: key });
+    expect(extra).toBe(6_000_000_000);
+
+    const makeConv = (id: string, totalTokens: number, peerId?: string) => ({
+      conversationId: id, title: id, firstPromptPreview: "", workspaceUri: "", workspaceName: "w", workspacePath: "",
+      parentConversationId: "", nestingDepth: 0, agentName: "", archived: false, status: "completed",
+      createdAt: "2026-12-05T00:00:00Z", lastModifiedAt: "2026-12-05T00:00:00Z", models: ["Neon"], primaryModel: "Neon",
+      callCount: 1, stepCount: 1, inputTokens: totalTokens, cacheReadTokens: 0, outputTokens: 0, thinkingTokens: 0, responseTokens: 0,
+      totalTokens, cacheHitRate: 0, peakContextUsed: 0, contextLimit: 0, totalLatencyMs: 0, estimatedCostUsd: 0, cacheSavedUsd: 0,
+      subagentCount: 0, toolUsageCounts: {}, steps: [], ...(peerId ? { peerId } : {}),
+    });
+    const patch = buildLifetimeSummaryPatch(
+      [makeConv("local-1", 3_000_000_000), makeConv("p-win-1", 9_000_000_000, "office-mac")],
+      [makeConv("old-1", 2_000_000_000), makeConv("local-1", 3_000_000_000)],
+      extra
+    );
+    expect(patch.lifetimeBreakdown).toEqual({
+      localTokens: 3_000_000_000,
+      peerTokens: 15_000_000_000,
+      archivedTokens: 2_000_000_000,
+    });
+    expect(patch.lifetimeTotalTokens).toBe(20_000_000_000);
+
+    // 校验已禁用 T3 目录仅进入 discoverDisabledLocalDataDirs 而保持对 discoverLocalDataSources 隐藏
+    const t3Root = path.join(tmp, "t3");
+    const disHash = crypto.createHash("sha256").update("retired").digest("hex");
+    const disAcp = path.join(t3Root, "providers", "antigravity", disHash, "antigravity-acp");
+    fs.mkdirSync(disAcp, { recursive: true });
+    fs.writeFileSync(path.join(disAcp, "conversation_summaries.db"), "");
+    fs.mkdirSync(t3Root, { recursive: true });
+    fs.writeFileSync(path.join(t3Root, "settings.json"), JSON.stringify({
+      providerInstances: { retired: { driver: "antigravity", displayName: "Retired", enabled: false } },
+    }));
+    const disabledDirs = discoverDisabledLocalDataDirs({ homeDir: tmp, t3UserdataDir: t3Root });
+    expect(disabledDirs).toEqual([disAcp]);
+
+    // 校验 Cloud Run peerMerge 同步更新 totals.localTotalTokens/peerTotalTokens 与 lifetimeBreakdown
+    const pm = (await import(pathToFileURL(path.resolve(process.cwd(), "deploy", "remote-board", "peerMerge.mjs")).href)) as {
+      mergePeerLedgersIntoSummary: (b: Record<string, unknown>, p: Record<string, unknown>, o?: Record<string, unknown>) => Record<string, unknown>;
+    };
+    const baseView = {
+      sources: [{ id: "t3:self", label: "自用", accountKey: key, totalTokens: 12_000_000_000, estimatedCostUsd: 1 }],
+      totals: {
+        conversationCount: 2, subagentCount: 0, callCount: 2, inputTokens: 12_000_000_000, cacheReadTokens: 0, outputTokens: 0,
+        thinkingTokens: 0, responseTokens: 0, totalTokens: 12_000_000_000, localTotalTokens: 3_000_000_000, peerTotalTokens: 9_000_000_000,
+        cacheHitRate: 0, estimatedCostUsd: 1, cacheSavedUsd: 0, todayTotalTokens: 0, todayEstimatedCostUsd: 0,
+      },
+      lifetimeTotalTokens: 14_000_000_000,
+      lifetimeBreakdown: { localTokens: 3_000_000_000, peerTokens: 9_000_000_000, archivedTokens: 2_000_000_000 },
+      conversations: [], byModel: [], byWorkspace: [], dailyTrend: [], callTimeline: [], availableWorkspaces: [], availableModels: [],
+    };
+    const merged = pm.mergePeerLedgersIntoSummary(baseView, {
+      peers: {
+        "office-mac": {
+          peerId: "office-mac", label: "公司 Mac", syncedAt: "2026-12-05T11:00:00Z",
+          accounts: [{
+            sourceId: "native", label: "原生", accountKey: key, lifetimeTotalTokens: 15_500_000_000,
+            conversations: [{
+              conversationId: "peer-new-1", title: "公司 Mac 会话 (peer-n)", workspaceName: "公司 Mac", primaryModel: "Neon",
+              models: ["Neon"], lastModifiedAt: "2026-12-05T10:30:00Z", totalTokens: 500_000_000, callCount: 1,
+              steps: [{ callIndex: 0, timestamp: "2026-12-05T10:30:00Z", modelName: "Neon", modelId: "neon", inputTokens: 500_000_000, cacheReadTokens: 0, outputTokens: 0, totalTokens: 500_000_000, estimatedCostUsd: 0.1 }],
+            }],
+          }],
+        },
+      },
+    }, { sourceParam: "all", nowMs: Date.parse("2026-12-05T12:00:00Z") }) as {
+      totals: { totalTokens: number; localTotalTokens: number; peerTotalTokens: number };
+      lifetimeTotalTokens: number;
+      lifetimeBreakdown: { localTokens: number; peerTokens: number; archivedTokens?: number };
+    };
+    expect(merged.totals.totalTokens).toBe(12_500_000_000);
+    expect(merged.totals.localTotalTokens).toBe(3_000_000_000);
+    expect(merged.totals.peerTotalTokens).toBe(9_500_000_000);
+    expect(merged.lifetimeBreakdown).toEqual({ localTokens: 3_000_000_000, peerTokens: 15_500_000_000, archivedTokens: 2_000_000_000 });
+    expect(merged.lifetimeTotalTokens).toBe(20_500_000_000);
   });
 });

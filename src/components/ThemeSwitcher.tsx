@@ -5,13 +5,13 @@
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { type CSSProperties, useEffect, useId, useRef, useState } from "react";
-import { Check, Lock, Monitor, Moon, Palette, Sun } from "lucide-react";
+import { Archive, Check, CloudDownload, Laptop, Lock, Monitor, Moon, Palette, Sun } from "lucide-react";
 import {
   AVATAR_MILESTONES,
   isAvatarMilestoneUnlocked,
   type AvatarMilestoneController,
 } from "@/lib/avatarMilestones";
-import { formatTokens } from "@/lib/format";
+import { formatExactNumber, formatTokens } from "@/lib/format";
 import {
   THEME_PRESETS,
   type ThemeController,
@@ -206,6 +206,48 @@ export function ThemeSwitcher({ theme, avatar }: ThemeSwitcherProps) {
                   </span>
                 </div>
               </div>
+              {avatar.lifetimeBreakdown &&
+                (avatar.lifetimeBreakdown.peerTokens > 0 || (avatar.lifetimeBreakdown.archivedTokens ?? 0) > 0) && (
+                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-mono text-[10px] tabular-nums text-[var(--theme-text-muted)]">
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <span className="inline-flex items-center gap-1">
+                          <Laptop className="size-2.5 shrink-0 opacity-75" strokeWidth={2} />
+                          <span>{formatTokens(avatar.lifetimeBreakdown.localTokens)}</span>
+                        </span>
+                      </TooltipTrigger>
+                      <TooltipContent>
+                        本机在用：{formatExactNumber(avatar.lifetimeBreakdown.localTokens)} tokens
+                      </TooltipContent>
+                    </Tooltip>
+                    {avatar.lifetimeBreakdown.peerTokens > 0 && (
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <span className="inline-flex items-center gap-1 text-[var(--theme-accent-ink)]">
+                            <CloudDownload className="size-2.5 shrink-0 opacity-85" strokeWidth={2} />
+                            <span>{formatTokens(avatar.lifetimeBreakdown.peerTokens)}</span>
+                          </span>
+                        </TooltipTrigger>
+                        <TooltipContent>
+                          远端同步：{formatExactNumber(avatar.lifetimeBreakdown.peerTokens)} tokens
+                        </TooltipContent>
+                      </Tooltip>
+                    )}
+                    {(avatar.lifetimeBreakdown.archivedTokens ?? 0) > 0 && (
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <span className="inline-flex items-center gap-1 opacity-80">
+                            <Archive className="size-2.5 shrink-0 opacity-75" strokeWidth={2} />
+                            <span>{formatTokens(avatar.lifetimeBreakdown.archivedTokens ?? 0)}</span>
+                          </span>
+                        </TooltipTrigger>
+                        <TooltipContent>
+                          停用历史：{formatExactNumber(avatar.lifetimeBreakdown.archivedTokens ?? 0)} tokens（已计入成就）
+                        </TooltipContent>
+                      </Tooltip>
+                    )}
+                  </div>
+                )}
               <div
                 role="radiogroup"
                 aria-label="全机累计头像装扮"

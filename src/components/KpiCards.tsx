@@ -5,7 +5,7 @@
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { memo, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import { Info, RefreshCw } from "lucide-react";
+import { CloudDownload, Info, Laptop, RefreshCw } from "lucide-react";
 import type {
   CallNodePoint,
   GlobalKpiTotals,
@@ -424,6 +424,33 @@ export const KpiCards = memo(function KpiCards({
                 <i className="size-1.5 rounded-full" style={{ backgroundColor: "var(--theme-chart-4)" }} />出 {formatTokens(totals.outputTokens)}
               </span>
             </div>
+            {totals.peerTotalTokens !== undefined && (
+              <div className="flex items-center gap-2 border-t border-[var(--theme-border)]/50 pt-1 font-mono text-[10px] text-[var(--theme-text-muted)] tabular-nums sm:text-[10.5px]">
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <span className="inline-flex items-center gap-1">
+                      <Laptop className="size-2.5 shrink-0 opacity-75" strokeWidth={2} />
+                      <span>{formatTokens(totals.localTotalTokens ?? 0)}</span>
+                    </span>
+                  </TooltipTrigger>
+                  <TooltipContent>
+                    本机消耗：{formatExactNumber(totals.localTotalTokens ?? 0)} tokens
+                  </TooltipContent>
+                </Tooltip>
+                <span className="opacity-35">/</span>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <span className="inline-flex items-center gap-1 text-[var(--theme-accent-ink)]">
+                      <CloudDownload className="size-2.5 shrink-0 opacity-85" strokeWidth={2} />
+                      <span>{formatTokens(totals.peerTotalTokens)}</span>
+                    </span>
+                  </TooltipTrigger>
+                  <TooltipContent>
+                    远端同步：{formatExactNumber(totals.peerTotalTokens)} tokens
+                  </TooltipContent>
+                </Tooltip>
+              </div>
+            )}
           </div>
         </div>
 

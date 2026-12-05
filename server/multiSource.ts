@@ -27,23 +27,15 @@ import {
 } from "./aggregator";
 import { DEFAULT_MODEL_PRICING } from "./pricing";
 import {
-  createPeerLedgerScanner,
-  getPeerFilesSignature,
-  hashAccountEmail,
-  readPeerLiveQuotaSnapshots,
-  resolvePeersDir,
-  type PeerAccountMatch,
+  buildLifetimeSummaryPatch, createPeerLedgerScanner, getPeerFilesSignature,
+  hashAccountEmail, readPeerLifetimeExtraTokens, readPeerLiveQuotaSnapshots, resolvePeersDir, type PeerAccountMatch,
 } from "./peerLedger";
 import { computePerPoolQuotaRanges } from "./quotaCycle";
 import { mergeLiveQuotaSnapshots, readLiveQuotaSnapshots, resolveSharedResetsPath } from "./resetStore";
 import { resolveScanCachePath } from "./scanCache";
 import { createTelemetryScanner, openSqliteSafe } from "./scanner";
 import { createT3ThreadIndex, type T3ThreadIndex } from "./t3Threads";
-import {
-  discoverLocalDataSources,
-  type DiscoveredDataSource,
-  type DiscoverSourcesOptions,
-} from "./sources";
+import { discoverDisabledLocalDataDirs, discoverLocalDataSources, type DiscoveredDataSource, type DiscoverSourcesOptions } from "./sources";
 
 /** 多数据源服务可选配置 */
 export interface MultiSourceServiceOptions
@@ -415,6 +407,14 @@ export function createMultiSourceTelemetryService(
     peersDir && match
       ? { sig: () => getPeerFilesSignature(peersDir), read: (ms: number) => readPeerLiveQuotaSnapshots(peersDir, match, ms) }
       : undefined;
+  const disabledDirs = !isolatedState && !options.sources
+    ? discoverDisabledLocalDataDirs({ customDataDir, homeDir: options.homeDir, t3UserdataDir: options.t3UserdataDir || undefined, stateRootDir: options.stateRootDir })
+    : [];
+  const archivedScanner = disabledDirs.length > 0
+    ? createAccountDirScanner(disabledDirs, pricing, t3DirForScanner, sharedT3ThreadIndex, scanCacheRootDir)
+    : null;
+  const readLifetimePatch = (activeConvs: ConversationDetail[], match: PeerAccountMatch) =>
+    buildLifetimeSummaryPatch(activeConvs, archivedScanner ? archivedScanner.scan(false).conversations : [], readPeerLifetimeExtraTokens(peersDir, match));
 
   // 0. 单账号退化路径：与历史单源行为完全一致；单 T3 账号绑定 stateDir（不覆盖显式配置/环境变量，并无损继承旧状态）
   if (discovered.length <= 1) {
@@ -451,21 +451,13 @@ export function createMultiSourceTelemetryService(
       singleLiveQuotaPath = path.join(only.stateDir, "live-quota.json");
       inheritStateFileIfMissing(singleLiveQuotaPath, singleLegacyDirs, "live-quota.json");
     }
+    const singleScanner = targetDirs.length > 0 && (targetDirs.length > 1 || scanCacheRootDir || singlePeerScanner || archivedScanner)
+      ? createAccountDirScanner(targetDirs, pricing, t3DirForScanner, sharedT3ThreadIndex, scanCacheRootDir, singlePeerScanner)
+      : null;
     const singleOpts: TelemetryServiceOptions = {
       ...options,
       t3UserdataDir: t3DirForScanner,
-      ...(targetDirs.length > 0 && (targetDirs.length > 1 || scanCacheRootDir || singlePeerScanner)
-        ? {
-            scanner: createAccountDirScanner(
-              targetDirs,
-              pricing,
-              t3DirForScanner,
-              sharedT3ThreadIndex,
-              scanCacheRootDir,
-              singlePeerScanner
-            ),
-          }
-        : {}),
+      ...(singleScanner ? { scanner: singleScanner } : {}),
       ...(bindT3State && sharedResetsPath ? { sharedResetsPath } : {}),
       ...(singleResetsPath !== undefined ? { resetsPath: singleResetsPath } : {}),
       ...(singleCalibrationsPath !== undefined ? { calibrationsPath: singleCalibrationsPath } : {}),
@@ -481,7 +473,8 @@ export function createMultiSourceTelemetryService(
       getSources: () => [buildSourceInfo(onlyEntry, base.getSummary({ cycle: "all", nodeLimit: 0 }), resolveSourceWeeklyQuota(onlyEntry))],
       getSummary: (filterOpts = {}) => {
         const s = base.getSummary(filterOpts);
-        return { ...s, activeSource: only.id, sources: [buildSourceInfo(onlyEntry, s, resolveSourceWeeklyQuota(onlyEntry, filterOpts.nowMs))] };
+        const lt = singleScanner ? readLifetimePatch(singleScanner.scan(false).conversations, singlePeerMatch ?? { matchAll: true }) : undefined;
+        return { ...s, ...(lt ?? {}), activeSource: only.id, sources: [buildSourceInfo(onlyEntry, s, resolveSourceWeeklyQuota(onlyEntry, filterOpts.nowMs))] };
       },
     };
   }
@@ -688,15 +681,8 @@ export function createMultiSourceTelemetryService(
         }
         sources = buildSourcesList(perSourceFilter);
       }
-      const lifetimeTotalTokens = mergedScanner
-        .scan(false)
-        .conversations.reduce((sum, c) => sum + c.totalTokens, 0);
-      const assembled: DashboardSummaryPayload = {
-        ...payload,
-        lifetimeTotalTokens,
-        activeSource,
-        sources,
-      };
+      const lt = readLifetimePatch(mergedScanner.scan(false).conversations, { matchAll: true });
+      const assembled: DashboardSummaryPayload = { ...payload, ...lt, activeSource, sources };
       if (multiSummaryCache.size >= MULTI_CACHE_MAX) {
         const oldest = multiSummaryCache.keys().next().value;
         if (oldest !== undefined) multiSummaryCache.delete(oldest);

@@ -376,7 +376,7 @@ export function createTelemetryService(
 
       let subagentCount = 0, callCount = 0, inputTokens = 0, cacheReadTokens = 0, outputTokens = 0;
       let thinkingTokens = 0, responseTokens = 0, latencySum = 0, estimatedCostUsd = 0, cacheSavedUsd = 0;
-      let todayTotalTokens = 0, todayEstimatedCostUsd = 0;
+      let todayTotalTokens = 0, todayEstimatedCostUsd = 0, peerTotalTokens = 0;
       let timedCalls = 0, ttftSum = 0, timedOut = 0, timedLatMs = 0, streamOut = 0, streamMs = 0;
 
       for (const conv of filtered) {
@@ -387,6 +387,7 @@ export function createTelemetryService(
         outputTokens += conv.outputTokens;
         thinkingTokens += conv.thinkingTokens;
         responseTokens += conv.responseTokens;
+        if (conv.peerId) peerTotalTokens += conv.totalTokens;
         latencySum += conv.totalLatencyMs;
         estimatedCostUsd += conv.estimatedCostUsd;
         cacheSavedUsd += conv.cacheSavedUsd;
@@ -529,9 +530,11 @@ export function createTelemetryService(
       const avgOutputTps = timedLatMs > 0 ? Number((timedOut / (timedLatMs / 1000)).toFixed(1)) : 0;
       const avgStreamingTps =
         streamMs > 0 ? Number((streamOut / (streamMs / 1000)).toFixed(1)) : avgOutputTps;
+      const hasAnyPeer = peerTotalTokens > 0 || allDetails.some((c) => Boolean(c.peerId));
       const totals: GlobalKpiTotals = {
         conversationCount: filtered.length, subagentCount, callCount,
         inputTokens, cacheReadTokens, outputTokens, thinkingTokens, responseTokens, totalTokens,
+        ...(hasAnyPeer ? { localTotalTokens: Math.max(0, totalTokens - peerTotalTokens), peerTotalTokens } : {}),
         cacheHitRate: promptTotal > 0 ? cacheReadTokens / promptTotal : 0,
         avgLatencyMs:
           timedCalls > 0
@@ -686,10 +689,13 @@ export function createTelemetryService(
         }
         liveQuota[poolKey] = { ...snap, windowStart: poolWin.windowStart, poolCostUsdAtSample, poolTokensAtSample };
       }
+      const allTotalTok = allDetails.reduce((acc, c) => acc + c.totalTokens, 0);
+      const allPeerTok = allDetails.reduce((acc, c) => acc + (c.peerId ? c.totalTokens : 0), 0);
       const payload: DashboardSummaryPayload = {
         health,
         totals,
-        lifetimeTotalTokens: allDetails.reduce((acc, c) => acc + c.totalTokens, 0),
+        lifetimeTotalTokens: allTotalTok,
+        ...(allPeerTok > 0 ? { lifetimeBreakdown: { localTokens: Math.max(0, allTotalTok - allPeerTok), peerTokens: allPeerTok } } : {}),
         quotaWindow,
         callTimeline,
         dailyTrend: [...dayMap.values()]

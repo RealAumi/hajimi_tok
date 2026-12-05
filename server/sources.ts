@@ -1,6 +1,6 @@
 /**
  * Input: node:crypto、node:fs、node:os、node:path 与 ../src/types/telemetry 的 DataSourceKind 类型。
- * Output: 导出 discoverLocalDataSources() 自动发现本机原生 Antigravity（含 antigravity-cli）与 T3 Code 多账号数据目录，按同 Google 账号无侵入自动归并并绑定官方 live-quota.json。
+ * Output: 导出 discoverLocalDataSources() 与 discoverDisabledLocalDataDirs()，自动发现本机原生 Antigravity（含 antigravity-cli）与 T3 Code 多账号数据目录，按同 Google 账号无侵入自动归并并绑定官方 live-quota.json，同时支持扫描已停用 T3 历史目录以保留成就累计。
  * Pos: 本地多数据源发现与同账号归并层（零硬编码个人路径、零凭证读取，自动兼容原生 ~/.gemini 与 T3 Code 多实例）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -408,4 +408,40 @@ export function discoverLocalDataSources(
   }
 
   return results;
+}
+
+/**
+ * 职责：发现本机 T3 Code 中已禁用（enabled: false）且含历史遥测产物的数据目录，仅用于全机成就头像累计，不进入活跃数据源列表。
+ * 参数：options — 可选自定义目录与测试覆盖路径。
+ * 返回值：已停用 T3 实例的 antigravity-acp 目录绝对路径列表。
+ */
+export function discoverDisabledLocalDataDirs(options: DiscoverSourcesOptions = {}): string[] {
+  const explicitRaw = (options.customDataDir ?? process.env.AGY_DATA_DIR ?? "").trim();
+  if (explicitRaw) return [];
+  const homeDir = options.homeDir ?? os.homedir();
+  const t3Root =
+    options.t3UserdataDir ||
+    process.env.T3_USERDATA_DIR?.trim() ||
+    path.join(homeDir, ".t3", "userdata");
+  const t3ProvidersDir = path.join(t3Root, "providers", "antigravity");
+  if (!fs.existsSync(t3ProvidersDir)) return [];
+  const labelMap = readT3ProviderLabels(t3Root);
+  const dirs: string[] = [];
+  try {
+    const entries = fs
+      .readdirSync(t3ProvidersDir, { withFileTypes: true })
+      .filter((e) => e.isDirectory())
+      .sort((a, b) => a.name.localeCompare(b.name));
+    for (const ent of entries) {
+      const meta = labelMap.get(ent.name);
+      if (!meta || meta.enabled) continue;
+      const acpDir = path.join(t3ProvidersDir, ent.name, "antigravity-acp");
+      if (fs.existsSync(acpDir) && fs.statSync(acpDir).isDirectory() && hasTelemetryArtifacts(acpDir)) {
+        dirs.push(acpDir);
+      }
+    }
+  } catch {
+    /* 无权限或目录不可读时静默跳过 */
+  }
+  return dirs;
 }

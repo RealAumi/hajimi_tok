@@ -639,6 +639,7 @@ export function createPeerLedgerStore({
             label: patch.label ?? prevAcc?.label ?? patch.sourceId,
             ...(patch.accountKey !== undefined ? { accountKey: patch.accountKey } : {}),
             ...(patch.targetSourceId !== undefined ? { targetSourceId: patch.targetSourceId } : {}),
+            ...(Number.isFinite(patch.lifetimeTotalTokens) ? { lifetimeTotalTokens: patch.lifetimeTotalTokens } : {}),
             ...(patch.weeklyQuota !== undefined && patch.weeklyQuota !== null ? { weeklyQuota: patch.weeklyQuota } : {}),
             ...(patch.liveQuota !== undefined && patch.liveQuota !== null ? { liveQuota: patch.liveQuota } : {}),
             conversations: [...convMap.values()],
