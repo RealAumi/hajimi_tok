@@ -64,6 +64,8 @@ export function resolvePeersDir(stateRootDir?: string): string {
   return path.join(root, "peers");
 }
 
+const roundUsd6 = (n: number) => (Number.isFinite(n) ? Math.round(n * 1e6) / 1e6 : 0);
+
 /** 剥离会话中的提示词正文与本机绝对路径；默认开启完全匿名（稳定短 ID 命名，零标题/项目名/工具名出网，且不破坏增量指纹） */
 export function sanitizeConversationForPeer(
   conv: ConversationDetail,
@@ -81,8 +83,12 @@ export function sanitizeConversationForPeer(
     workspaceUri: "",
     workspacePath: "",
     workspaceName: anon ? tag : conv.workspaceName || tag,
+    estimatedCostUsd: roundUsd6(conv.estimatedCostUsd),
+    cacheSavedUsd: roundUsd6(conv.cacheSavedUsd),
     steps: (conv.steps || []).map((s) => ({
       ...s,
+      estimatedCostUsd: roundUsd6(s.estimatedCostUsd),
+      cacheSavedUsd: roundUsd6(s.cacheSavedUsd),
       toolNames: anon ? [] : s.toolNames || [],
     })),
     toolUsageCounts: anon ? {} : conv.toolUsageCounts || {},
@@ -184,40 +190,64 @@ export function getPeerFilesSignature(peersDir: string): string {
   return listPeerFilesSignature(peersDir).sig;
 }
 
-/** 只读提取 peersDir 中匹配指定账号的副机 liveQuota 实时配额快照（按 updatedAt 择新、过滤超 7 天过期项） */
+type CachedPeerQuotaAcc = Pick<PeerLedgerAccount, "accountKey" | "sourceId" | "targetSourceId" | "liveQuota">;
+const peerQuotaCache = new Map<string, { sig: string; accounts: CachedPeerQuotaAcc[] }>();
+
+/** 只读提取 peersDir 中匹配指定账号的副机 liveQuota 实时配额快照（按文件指纹缓存免重复解析大账本、按 updatedAt 择新、过滤超 7 天过期项） */
 export function readPeerLiveQuotaSnapshots(
   peersDir: string,
   match: PeerAccountMatch,
   nowMs = Date.now()
 ): Record<string, LivePoolQuotaSnapshot> {
-  const { files } = listPeerFilesSignature(peersDir);
-  if (files.length === 0) return {};
+  const { sig, files } = listPeerFilesSignature(peersDir);
+  if (files.length === 0) {
+    peerQuotaCache.delete(peersDir);
+    return {};
+  }
+  let cached = peerQuotaCache.get(peersDir);
+  if (!cached || cached.sig !== sig) {
+    const accounts: CachedPeerQuotaAcc[] = [];
+    for (const file of files) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as PeerLedgerPayload;
+        if (!parsed || !Array.isArray(parsed.accounts)) continue;
+        for (const acc of parsed.accounts) {
+          if (!acc || !acc.liveQuota || typeof acc.liveQuota !== "object") continue;
+          accounts.push({
+            accountKey: acc.accountKey,
+            sourceId: acc.sourceId,
+            targetSourceId: acc.targetSourceId,
+            liveQuota: acc.liveQuota,
+          });
+        }
+      } catch {
+        /* 单个损坏副机文件静默跳过 */
+      }
+    }
+    if (peerQuotaCache.size >= 16 && !peerQuotaCache.has(peersDir)) {
+      const oldest = peerQuotaCache.keys().next().value;
+      if (oldest !== undefined) peerQuotaCache.delete(oldest);
+    }
+    cached = { sig, accounts };
+    peerQuotaCache.set(peersDir, cached);
+  }
   const out: Record<string, LivePoolQuotaSnapshot> = {};
   const cutoffMs = nowMs - 7 * 86_400_000;
-  for (const file of files) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as PeerLedgerPayload;
-      if (!parsed || !Array.isArray(parsed.accounts)) continue;
-      for (const acc of parsed.accounts) {
-        if (!acc || !acc.liveQuota || typeof acc.liveQuota !== "object") continue;
-        if (!matchesPeerAccount(acc, match)) continue;
-        for (const [poolKey, item] of Object.entries(acc.liveQuota)) {
-          if (!item || typeof item !== "object") continue;
-          const pct = Number(item.remainingPct);
-          const updMs = Date.parse(typeof item.updatedAt === "string" ? item.updatedAt : "");
-          if (!Number.isFinite(pct) || pct < 0 || pct > 100 || !Number.isFinite(updMs) || updMs < cutoffMs) continue;
-          const prevMs = out[poolKey] ? Date.parse(out[poolKey].updatedAt) : -1;
-          if (!out[poolKey] || updMs > prevMs) {
-            out[poolKey] = {
-              remainingPct: pct,
-              resetTime: typeof item.resetTime === "string" ? item.resetTime : "",
-              updatedAt: new Date(updMs).toISOString(),
-            };
-          }
-        }
+  for (const acc of cached.accounts) {
+    if (!acc.liveQuota || !matchesPeerAccount(acc as PeerLedgerAccount, match)) continue;
+    for (const [poolKey, item] of Object.entries(acc.liveQuota)) {
+      if (!item || typeof item !== "object") continue;
+      const pct = Number(item.remainingPct);
+      const updMs = Date.parse(typeof item.updatedAt === "string" ? item.updatedAt : "");
+      if (!Number.isFinite(pct) || pct < 0 || pct > 100 || !Number.isFinite(updMs) || updMs < cutoffMs) continue;
+      const prevMs = out[poolKey] ? Date.parse(out[poolKey].updatedAt) : -1;
+      if (!out[poolKey] || updMs > prevMs) {
+        out[poolKey] = {
+          remainingPct: pct,
+          resetTime: typeof item.resetTime === "string" ? item.resetTime : "",
+          updatedAt: new Date(updMs).toISOString(),
+        };
       }
-    } catch {
-      /* 单个损坏副机文件静默跳过 */
     }
   }
   return out;

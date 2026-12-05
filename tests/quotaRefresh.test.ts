@@ -16,7 +16,7 @@ import type { TelemetryProvider } from "../src/types/telemetry";
 import { createTelemetryHttpServer } from "../server/app";
 import { createManualQuotaRefresher } from "../server/index";
 import { createMultiSourceTelemetryService } from "../server/multiSource";
-import { hashAccountEmail, writePeerLedgersToDir } from "../server/peerLedger";
+import { hashAccountEmail, readPeerLiveQuotaSnapshots, sanitizeConversationForPeer, writePeerLedgersToDir } from "../server/peerLedger";
 import { createResetStore } from "../server/resetStore";
 import { detectAccountEmailFromLogs, discoverLocalDataSources } from "../server/sources";
 
@@ -445,5 +445,67 @@ describe("manual live quota refresh", () => {
     const sum = svc.getSummary({ source: "t3:antigravity", cycle: "7d" });
     expect(sum.activeSource).toBe("t3:minyi_anti");
     expect(sum.sources).toHaveLength(1);
+  });
+
+  it("caches peer liveQuota reads by file signature, ignores resetsInMs-only delta churn, and rounds peer USD", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mitok-perf-p0-"));
+    tempDirs.push(tmpDir);
+    const peersDir = path.join(tmpDir, "peers");
+    const nowMs = Date.parse("2026-12-05T00:30:00.000Z");
+    const key = hashAccountEmail("perf@example.com")!;
+    writePeerLedgersToDir(peersDir, {
+      "office-mac": {
+        schemaVersion: 1, peerId: "office-mac", label: "公司 Mac", revision: "rev-1", syncedAt: "2026-12-05T00:25:00.000Z",
+        accounts: [{
+          sourceId: "native", label: "原生", accountKey: key,
+          liveQuota: { "pool:gemini": { remainingPct: 64.5, resetTime: "2026-12-10T07:41:50Z", updatedAt: "2026-12-05T00:24:00.000Z" } },
+          conversations: [],
+        }],
+      },
+    });
+    const first = readPeerLiveQuotaSnapshots(peersDir, { accountKey: key }, nowMs);
+    expect(first["pool:gemini"]?.remainingPct).toBe(64.5);
+    const second = readPeerLiveQuotaSnapshots(peersDir, { accountKey: key }, nowMs);
+    expect(second["pool:gemini"]?.remainingPct).toBe(64.5);
+
+    writePeerLedgersToDir(peersDir, {
+      "office-mac": {
+        schemaVersion: 1, peerId: "office-mac", label: "公司 Mac", revision: "rev-2", syncedAt: "2026-12-05T00:29:00.000Z",
+        accounts: [{
+          sourceId: "native", label: "原生", accountKey: key,
+          liveQuota: { "pool:gemini": { remainingPct: 61.2, resetTime: "2026-12-10T07:41:50Z", updatedAt: "2026-12-05T00:28:00.000Z" } },
+          conversations: [],
+        }],
+      },
+    });
+    const updated = readPeerLiveQuotaSnapshots(peersDir, { accountKey: key }, nowMs);
+    expect(updated["pool:gemini"]?.remainingPct).toBe(61.2);
+
+    const rp = (await import(pathToFileURL(path.resolve(process.cwd(), "scripts", "remote-push.mjs")).href)) as {
+      buildViewDelta: (a: Record<string, unknown>, b: Record<string, unknown>) => Record<string, unknown> | null;
+    };
+    const baseView = {
+      quotaWindow: { mode: "7d", windowStart: "2026-12-03T07:41:50Z", windowEnd: "2026-12-10T07:41:50Z", resetsInMs: 500_000 },
+      callTimeline: [], conversations: [],
+    };
+    expect(rp.buildViewDelta(baseView, { ...baseView, quotaWindow: { ...baseView.quotaWindow, resetsInMs: 440_000 } })).toBeNull();
+    expect(rp.buildViewDelta(baseView, { ...baseView, quotaWindow: { ...baseView.quotaWindow, windowEnd: "2026-12-11T07:41:50Z", resetsInMs: 900_000 } })).not.toBeNull();
+
+    const slim = sanitizeConversationForPeer({
+      conversationId: "c-round", title: "T", firstPromptPreview: "p", workspaceUri: "u", workspaceName: "w", workspacePath: "/p",
+      parentConversationId: "", nestingDepth: 0, agentName: "", archived: false, status: "completed",
+      createdAt: "2026-12-05T00:00:00Z", lastModifiedAt: "2026-12-05T00:00:00Z", models: ["Neon"], primaryModel: "Neon",
+      callCount: 1, stepCount: 1, inputTokens: 100, cacheReadTokens: 0, outputTokens: 10, thinkingTokens: 0, responseTokens: 10,
+      totalTokens: 110, cacheHitRate: 0, peakContextUsed: 100, latestContextUsed: 100, contextLimit: 1000, totalLatencyMs: 100,
+      estimatedCostUsd: 0.123456789, cacheSavedUsd: 0.0000004, subagentCount: 0, toolUsageCounts: {},
+      steps: [{
+        callIndex: 0, stepIndex: 1, timestamp: "2026-12-05T00:00:00Z", modelId: "neon", modelName: "Neon",
+        inputTokens: 100, cacheReadTokens: 0, outputTokens: 10, thinkingTokens: 0, responseTokens: 10, totalTokens: 110,
+        contextUsed: 100, contextLimit: 1000, latencyMs: 100, ttftMs: 50, toolNames: [],
+        estimatedCostUsd: 0.123456789, cacheSavedUsd: 0.0000004, dataSource: "hybrid",
+      }],
+    }, { peerLabel: "公司 Mac" });
+    expect(slim.estimatedCostUsd).toBe(0.123457);
+    expect(slim.steps[0].estimatedCostUsd).toBe(0.123457);
   });
 });

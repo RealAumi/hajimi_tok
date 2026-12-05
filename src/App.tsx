@@ -159,7 +159,7 @@ export function App() {
   const abortRef = useRef<AbortController | null>(null); // 取消过期在途请求，防止慢响应反覆盖新切池
   const requestSeqRef = useRef(0); // 单调请求序号，保证竞态下仅采纳最新响应
   const buildIdRef = useRef<string>(""); // 记录当前前端构建指纹，后台静默更新重启后自动无感重载页面
-  const nodeLimitParam = chartWindow === "all" ? "" : "300"; // 非「全部」节点模式按需拉取尾部与今日节点，减负 90%+ 载荷
+  const nodeLimitParam = chartWindow === "all" ? "" : chartWindow; // 按当前图窗精准拉取尾部节点（60/150/300），大幅瘦身首屏载荷
 
   // 0.1. 同步周期偏好至 localStorage
 
@@ -303,10 +303,11 @@ export function App() {
     return () => { window.clearInterval(timer); unbind(); };
   }, [fetchSummary, isCalendarRoute]);
 
-  // 1.2.1. 首屏加载完成后空闲静默预热其余核心配额池缓存，实现 1/2/3 快捷键 0ms 瞬切
+  // 1.2.1. 桌面宽屏首屏加载完成后空闲静默预热其余核心配额池缓存；移动端窄屏/省流模式跳过以减少流量与云端往返
   const hasSummary = summary !== null;
   useEffect(() => {
-    if (isCalendarRoute || !hasSummary) return;
+    const saveData = Boolean((navigator as { connection?: { saveData?: boolean } }).connection?.saveData);
+    if (isCalendarRoute || !hasSummary || window.innerWidth < 640 || saveData) return;
     const targets = ["", "pool:claude", "pool:gemini"].filter(
       (m) => m !== selectedModel && !summaryCacheRef.current.has(`${selectedSource}|${cycle}|${selectedWorkspace}|${m}|${nodeLimitParam}`)
     );
@@ -527,37 +528,41 @@ export function App() {
                 );
               })()}
 
-              {summary?.quotaWindow &&
-                !(summary.sources && summary.sources.length > 1 && appliedSource === "all") &&
-                summary.quotaWindow.mode !== "all" &&
-                (summary.quotaWindow.isIdleReset || summary.quotaWindow.resetsInMs > 0) && (
+              {(() => {
+                const qw = summary?.quotaWindow;
+                if (!qw || (summary?.sources && summary.sources.length > 1 && appliedSource === "all") || qw.mode === "all") return null;
+                const endMs = qw.windowEnd ? Date.parse(qw.windowEnd) : Number.NaN;
+                const liveResetsInMs = Number.isFinite(endMs) ? Math.max(0, endMs - Date.now()) : qw.resetsInMs;
+                if (!qw.isIdleReset && liveResetsInMs <= 0) return null;
+                return (
                   <Tooltip>
                     <TooltipTrigger asChild>
                       <Badge
                         variant="secondary"
                         className={
-                          summary.quotaWindow.isIdleReset
+                          qw.isIdleReset
                             ? "h-7 shrink-0 cursor-default gap-1 rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-2 text-[11px] font-medium text-emerald-700 tabular-nums sm:px-2.5 dark:text-emerald-300"
                             : "theme-accent-pill h-7 shrink-0 cursor-default gap-1 rounded-lg border px-2 text-[11px] font-medium tabular-nums sm:px-2.5"
                         }
                       >
-                        <span className={`size-1.5 rounded-full ${summary.quotaWindow.isIdleReset ? "bg-emerald-500" : "bg-[var(--theme-accent)]"}`} />
-                        {summary.quotaWindow.isIdleReset ? (
+                        <span className={`size-1.5 rounded-full ${qw.isIdleReset ? "bg-emerald-500" : "bg-[var(--theme-accent)]"}`} />
+                        {qw.isIdleReset ? (
                           <><span className="sm:hidden">已重置</span><span className="hidden sm:inline">已重置·待触发</span></>
                         ) : (
-                          <><span>{formatCycleCountdown(summary.quotaWindow.resetsInMs)}</span><span className="hidden sm:inline">后重置</span></>
+                          <><span>{formatCycleCountdown(liveResetsInMs)}</span><span className="hidden sm:inline">后重置</span></>
                         )}
                       </Badge>
                     </TooltipTrigger>
                     <TooltipContent>
-                      {summary.quotaWindow.isIdleReset
+                      {qw.isIdleReset
                         ? "上一周期已完成重置，下次发起模型调用时自动开启新周期窗口"
-                        : summary.quotaWindow.windowStart && summary.quotaWindow.windowEnd
-                          ? `本周期区间：${formatDateTime(summary.quotaWindow.windowStart).slice(0, 11)} ~ ${formatDateTime(summary.quotaWindow.windowEnd).slice(0, 11)}`
+                        : qw.windowStart && qw.windowEnd
+                          ? `本周期区间：${formatDateTime(qw.windowStart).slice(0, 11)} ~ ${formatDateTime(qw.windowEnd).slice(0, 11)}`
                           : "当前配额周期窗口"}
                     </TooltipContent>
                   </Tooltip>
-                )}
+                );
+              })()}
 
               <span className="hidden h-4 w-px bg-[var(--theme-border)] sm:inline-block" />
 

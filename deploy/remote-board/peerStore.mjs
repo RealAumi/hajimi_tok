@@ -215,16 +215,28 @@ function convFingerprint(conv) {
   return crypto.createHash("sha1").update(JSON.stringify(stripInternalConvMeta(conv))).digest("hex").slice(0, 12);
 }
 
-/** 服务端安全护栏：按配置强制匿名化并裁剪超期历史会话 */
-function sanitizePeerConvOnServer(conv, peerLabel, forceAnonymize) {
+const roundUsd6 = (n) => (Number.isFinite(Number(n)) ? Math.round(Number(n) * 1e6) / 1e6 : 0);
+
+/** 服务端安全护栏：按配置强制匿名化、精简冗余步字段并裁剪超期历史步 */
+function sanitizePeerConvOnServer(conv, peerLabel, forceAnonymize, cutoffMs = -Infinity) {
   if (!conv || typeof conv !== "object") return conv;
   const tag = peerLabel || "副机";
   const shortId = String(conv.conversationId || "").slice(0, 6) || "000000";
+  const rawSteps = Array.isArray(conv.steps) ? conv.steps : [];
+  const slimSteps = rawSteps
+    .filter((s) => { if (!Number.isFinite(cutoffMs)) return true; const t = Date.parse(s?.timestamp || ""); return !Number.isFinite(t) || t >= cutoffMs; })
+    .map((s) => {
+      const { dataSource: _ds, stepIndex: _si, ...rest } = s || {};
+      return { ...rest, estimatedCostUsd: roundUsd6(rest.estimatedCostUsd), cacheSavedUsd: roundUsd6(rest.cacheSavedUsd), ...(forceAnonymize ? { toolNames: [] } : {}) };
+    });
   return {
     ...stripInternalConvMeta(conv),
     firstPromptPreview: "",
     workspaceUri: "",
     workspacePath: "",
+    estimatedCostUsd: roundUsd6(conv.estimatedCostUsd),
+    cacheSavedUsd: roundUsd6(conv.cacheSavedUsd),
+    steps: slimSteps,
     ...(forceAnonymize
       ? {
           title: `${tag} ${conv.parentConversationId ? "子代理" : "会话"} (${shortId})`,
@@ -232,7 +244,6 @@ function sanitizePeerConvOnServer(conv, peerLabel, forceAnonymize) {
           agentName: "",
           workspaceName: tag,
           toolUsageCounts: {},
-          steps: Array.isArray(conv.steps) ? conv.steps.map((s) => ({ ...s, toolNames: [] })) : [],
         }
       : {}),
   };
@@ -256,7 +267,7 @@ function stampNormalizedAccounts(accounts, peerLabel, { forceAnonymize = false, 
         return !Number.isFinite(ts) || ts >= cutoffMs;
       })
       .map((c) => {
-        const clean = sanitizePeerConvOnServer(c, peerLabel, forceAnonymize);
+        const clean = sanitizePeerConvOnServer(c, peerLabel, forceAnonymize, cutoffMs);
         const sig = convFingerprint(clean);
         const prev = prevConvMap?.get(clean.conversationId);
         const prevSig = prev ? prev._sig || convFingerprint(prev) : "";

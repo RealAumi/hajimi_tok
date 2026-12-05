@@ -113,7 +113,14 @@ function buildPeerLedgerPayload(cfg) {
       }
     }
 
-    const rawConvs = [...byConvId.values()].sort((a, b) => (b.lastModifiedAt || "").localeCompare(a.lastModifiedAt || ""));
+    const rawConvs = [...byConvId.values()]
+      .map((c) => {
+        if (!Array.isArray(c.steps) || c.steps.length === 0) return c;
+        const kept = c.steps.filter((s) => { const t = Date.parse(s.timestamp || ""); return !Number.isFinite(t) || t >= cutoffMs; });
+        return kept.length === c.steps.length ? c : { ...c, steps: kept };
+      })
+      .filter((c) => !Array.isArray(c.steps) || c.steps.length > 0)
+      .sort((a, b) => (b.lastModifiedAt || "").localeCompare(a.lastModifiedAt || ""));
     const sanitizedConvs = rawConvs.map((c, idx) => sanitizeConversationForPeer(c, { peerLabel: label, anonymize, index: idx }));
     const livePath = src.liveQuotaPath ?? (src.stateDir ? path.join(src.stateDir, "live-quota.json") : undefined);
     const liveQuota = livePath ? readLiveQuotaSnapshots(livePath, Date.now(), src.accountEmail) : {};

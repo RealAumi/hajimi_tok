@@ -98,7 +98,22 @@ function sanitizeSummary(raw) {
   return clone;
 }
 
-/** 计算单视图最小增量补丁（时间线尾部 splice + 变更会话 upsert + 删除字段显式置 null） */
+function stripClockNoise(fieldKey, val) {
+  if (fieldKey === "quotaWindow" && val && typeof val === "object" && "resetsInMs" in val) {
+    const { resetsInMs: _r, ...rest } = val;
+    return rest;
+  }
+  return val;
+}
+
+function hashViewStable(view) {
+  if (view?.quotaWindow && typeof view.quotaWindow === "object" && "resetsInMs" in view.quotaWindow) {
+    return sha1({ ...view, quotaWindow: stripClockNoise("quotaWindow", view.quotaWindow) });
+  }
+  return sha1(view);
+}
+
+/** 计算单视图最小增量补丁（时间线尾部 splice + 变更会话 upsert + 删除字段显式置 null；忽略纯时钟递减的 resetsInMs 抖动） */
 export function buildViewDelta(prevView, nextView) {
   if (!prevView) return { mode: "full", data: nextView };
   const { callTimeline: prevTl = [], conversations: prevConvs = [], ...prevRest } = prevView;
@@ -107,7 +122,7 @@ export function buildViewDelta(prevView, nextView) {
   const fields = {};
   let hasFieldChange = false;
   for (const key of new Set([...Object.keys(prevRest), ...Object.keys(nextRest)])) {
-    if (sha1(prevRest[key]) !== sha1(nextRest[key])) {
+    if (sha1(stripClockNoise(key, prevRest[key])) !== sha1(stripClockNoise(key, nextRest[key]))) {
       fields[key] = nextRest[key] === undefined ? null : nextRest[key];
       hasFieldChange = true;
     }
@@ -336,7 +351,7 @@ async function fetchCurrentLocalState(includeHistorical) {
   const srcResp = await fetchLocalJson("/api/sources");
   const rawSources = Array.isArray(srcResp.sources) ? srcResp.sources : [];
   const sources = rawSources.map((s) => ({ ...s, dataDir: "" }));
-  const sourceIds = ["all", ...rawSources.map((s) => s.id)];
+  const sourceIds = rawSources.length > 1 ? ["all", ...rawSources.map((s) => s.id)] : ["all"];
 
   const resets = {};
   const calibrations = {};
@@ -428,7 +443,7 @@ async function postPush(payload) {
 }
 
 function commitSyncedState(revision, localState) {
-  const viewHashes = Object.fromEntries(Object.entries(localState.summaries).map(([k, v]) => [k, sha1(v)]));
+  const viewHashes = Object.fromEntries(Object.entries(localState.summaries).map(([k, v]) => [k, hashViewStable(v)]));
   const sourcesByFilterHashes = Object.fromEntries(
     Object.entries(localState.sourcesByFilter || {}).map(([k, v]) => [k, sha1(v)])
   );
@@ -492,7 +507,7 @@ async function tick(forceFull = false) {
     const viewPatches = {};
     let changedViews = 0;
     for (const [k, nextView] of Object.entries(localState.summaries)) {
-      if (syncedState.viewHashes[k] === sha1(nextView)) continue;
+      if (syncedState.viewHashes[k] === hashViewStable(nextView)) continue;
       const delta = buildViewDelta(syncedState.summaries[k], nextView);
       if (delta) {
         viewPatches[k] = delta;

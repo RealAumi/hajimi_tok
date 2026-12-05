@@ -288,36 +288,37 @@ function applySyncLabel(snap) {
   }
 }
 
+const summaryRespCache = new Map();
 function sendJson(res, status, obj, req = null, extraHeaders = {}) {
   const body = JSON.stringify(obj);
-  const headers = {
-    "Content-Type": "application/json; charset=utf-8",
-    "Cache-Control": "no-store",
-    "X-Robots-Tag": "noindex, nofollow",
-    ...extraHeaders,
-  };
-  const acceptEnc = String(req?.headers?.["accept-encoding"] || "");
-  if (body.length >= 4096 && /\bgzip\b/i.test(acceptEnc)) {
-    const gz = zlib.gzipSync(body, { level: 3 });
-    headers["Content-Encoding"] = "gzip";
-    headers.Vary = "Accept-Encoding";
-    res.writeHead(status, headers);
-    res.end(gz);
+  const headers = { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow", ...extraHeaders };
+  if (body.length >= 4096 && /\bgzip\b/i.test(String(req?.headers?.["accept-encoding"] || ""))) {
+    res.writeHead(status, { ...headers, "Content-Encoding": "gzip", Vary: "Accept-Encoding" });
+    res.end(zlib.gzipSync(body, { level: 3 }));
     return;
   }
   res.writeHead(status, headers);
   res.end(body);
 }
 
+function sendCachedSummary(res, key, bypass, computeFn, req, extraHeaders) {
+  let entry = bypass ? null : summaryRespCache.get(key);
+  if (!entry) {
+    const val = computeFn();
+    if (!val) return false;
+    const body = JSON.stringify(val);
+    entry = { body, gz: body.length >= 4096 ? zlib.gzipSync(body, { level: 3 }) : null };
+    if (summaryRespCache.size >= 32) summaryRespCache.delete(summaryRespCache.keys().next().value);
+    summaryRespCache.set(key, entry);
+  }
+  const useGz = Boolean(entry.gz && /\bgzip\b/i.test(String(req?.headers?.["accept-encoding"] || "")));
+  res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow", ...extraHeaders, ...(useGz ? { "Content-Encoding": "gzip", Vary: "Accept-Encoding" } : {}) });
+  res.end(useGz ? entry.gz : entry.body);
+  return true;
+}
+
 function sendHtml(res, status, html, extraHeaders = {}) {
-  res.writeHead(status, {
-    "Content-Type": "text/html; charset=utf-8",
-    "Cache-Control": "no-store",
-    "X-Robots-Tag": "noindex, nofollow",
-    "X-Content-Type-Options": "nosniff",
-    "Referrer-Policy": "no-referrer",
-    ...extraHeaders,
-  });
+  res.writeHead(status, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", ...extraHeaders });
   res.end(html);
 }
 
@@ -723,7 +724,7 @@ const server = http.createServer(async (req, res) => {
       const rawLimit = url.searchParams.get("nodeLimit");
       const nodeLimit = rawLimit !== null && rawLimit !== "" ? Number(rawLimit) : NaN;
 
-      const etagKey = `${snap.revision || snap.syncedAt || ""}|${peerState?.revision || ""}|${sourceParam}|${cycle}|${model}|${workspace}|${search}|${includeArchived}|${rawLimit || ""}`;
+      const etagKey = `${snap.revision || snap.syncedAt || ""}|${peerState?.revision || ""}|${Math.floor((Date.now() + 28_800_000) / 86_400_000)}|${sourceParam}|${cycle}|${model}|${workspace}|${search}|${includeArchived}|${rawLimit || ""}`;
       const etag = `W/"${crypto.createHash("sha1").update(etagKey).digest("hex").slice(0, 16)}"`;
       if (!forceRefresh && req.headers["if-none-match"] === etag) {
         res.writeHead(304, { ETag: etag, "Cache-Control": "no-store", "X-Hamiji-Build": BUILD_ID });
@@ -731,28 +732,31 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
-      const templateBase =
-        snap.summaries[`${sourceParam}|${cycle}|${model}`] || snap.summaries[`${sourceParam}|${cycle}|`] ||
-        snap.summaries[`${sourceParam}|7d|${model}`] || snap.summaries[`${sourceParam}|7d|`] ||
-        snap.summaries[`all|${cycle}|${model}`] || snap.summaries[`all|${cycle}|`] || snap.summaries["all|7d|"];
-      if (!templateBase) { sendJson(res, 404, { error: "Summary view not found" }, req); return; }
-      const effSource = sourceParam === "all" || sourceParam.startsWith("peer:") || snap.summaries[`${sourceParam}|${cycle}|${model}`] || snap.summaries[`${sourceParam}|7d|`] ? sourceParam : "all";
-      const syncLabel = `远程只读镜像 · 同步于 ${formatBeijingTime(snap.syncedAt || snap.receivedAt)}`;
-      const filterSources =
-        (effSource !== "all" ? snap.sourcesByFilter?.[`single|${cycle}|${model}`] || snap.sourcesByFilter?.[`single|${cycle}|`] : null) ||
-        snap.sourcesByFilter?.[`${cycle}|${model}`] || snap.sourcesByFilter?.[`${cycle}|`] || snap.sources || templateBase.sources || [];
-      const hydrated = effSource.startsWith("peer:")
-        ? buildEmptyPeerViewShell(templateBase, filterSources, syncLabel, cycle)
-        : { ...templateBase, sources: filterSources, health: { ...(snap.health?.[effSource] || templateBase.health || {}), dataDir: syncLabel } };
-      const sourceWindows = {};
-      if (effSource === "all" && (cycle === "7d" || cycle === "prev-7d")) {
-        for (const s of filterSources) {
-          const qw = (snap.summaries[`${s.id}|${cycle}|${model}`] || snap.summaries[`${s.id}|${cycle}|`])?.quotaWindow;
-          if (qw?.windowStart && qw?.windowEnd) sourceWindows[s.id] = { startMs: Date.parse(qw.windowStart), endMs: Date.parse(qw.windowEnd) };
+      const served = sendCachedSummary(res, etagKey, forceRefresh, () => {
+        const templateBase =
+          snap.summaries[`${sourceParam}|${cycle}|${model}`] || snap.summaries[`${sourceParam}|${cycle}|`] ||
+          snap.summaries[`${sourceParam}|7d|${model}`] || snap.summaries[`${sourceParam}|7d|`] ||
+          snap.summaries[`all|${cycle}|${model}`] || snap.summaries[`all|${cycle}|`] || snap.summaries["all|7d|"];
+        if (!templateBase) return null;
+        const effSource = sourceParam === "all" || sourceParam.startsWith("peer:") || snap.summaries[`${sourceParam}|${cycle}|${model}`] || snap.summaries[`${sourceParam}|7d|`] ? sourceParam : "all";
+        const syncLabel = `远程只读镜像 · 同步于 ${formatBeijingTime(snap.syncedAt || snap.receivedAt)}`;
+        const filterSources =
+          (effSource !== "all" ? snap.sourcesByFilter?.[`single|${cycle}|${model}`] || snap.sourcesByFilter?.[`single|${cycle}|`] : null) ||
+          snap.sourcesByFilter?.[`${cycle}|${model}`] || snap.sourcesByFilter?.[`${cycle}|`] || snap.sources || templateBase.sources || [];
+        const hydrated = effSource.startsWith("peer:")
+          ? buildEmptyPeerViewShell(templateBase, filterSources, syncLabel, cycle)
+          : { ...templateBase, sources: filterSources, health: { ...(snap.health?.[effSource] || templateBase.health || {}), dataDir: syncLabel } };
+        const sourceWindows = {};
+        if (effSource === "all" && (cycle === "7d" || cycle === "prev-7d")) {
+          for (const s of filterSources) {
+            const qw = (snap.summaries[`${s.id}|${cycle}|${model}`] || snap.summaries[`${s.id}|${cycle}|`])?.quotaWindow;
+            if (qw?.windowStart && qw?.windowEnd) sourceWindows[s.id] = { startMs: Date.parse(qw.windowStart), endMs: Date.parse(qw.windowEnd) };
+          }
         }
-      }
-      const merged = mergePeerLedgersIntoSummary(hydrated, peerState, { sourceParam: effSource, model, sourceWindows });
-      sendJson(res, 200, filterSummaryInMemory(merged, workspace, search, includeArchived, nodeLimit), req, { ETag: etag, "X-Hamiji-Build": BUILD_ID });
+        const merged = mergePeerLedgersIntoSummary(hydrated, peerState, { sourceParam: effSource, model, sourceWindows });
+        return filterSummaryInMemory(merged, workspace, search, includeArchived, nodeLimit);
+      }, req, { ETag: etag, "X-Hamiji-Build": BUILD_ID });
+      if (!served) sendJson(res, 404, { error: "Summary view not found" }, req);
       return;
     }
 
