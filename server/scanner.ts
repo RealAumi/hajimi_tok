@@ -288,9 +288,13 @@ export function createTelemetryScanner(
         conversations.push(detail);
       }
 
-      // 4. 清理过期缓存、归并 Swarm/子代理工作区、过滤无调用空壳并回填子代理数与标题（浅拷贝工作副本，避免原地修改缓存对象）
+      // 4. 清理过期缓存；若本轮零文件变更且零淘汰，直接复用既有快照跳过重排与二次标注解析
       let evicted = false;
       for (const k of cache.keys()) if (!allIds.has(k)) { cache.delete(k); changed = true; evicted = true; }
+      if (!changed && !evicted && !hadAnyReadError && lastSnapshot) {
+        lastScanAt = Date.now();
+        return lastSnapshot;
+      }
       const working = conversations.map((c) => ({ ...c }));
       const byId = new Map(working.map((c) => [c.conversationId, c]));
       normalizeConversationWorkspaces(working, byId);

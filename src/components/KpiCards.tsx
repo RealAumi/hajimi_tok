@@ -1,13 +1,14 @@
 /**
- * Input: GlobalKpiTotals、ModelUsageBreakdown、UsageTimeBucket 与 CallNodePoint 类型、@/lib/format 格式化工具、@/lib/chartPath 曲线生成器、@/lib/modelStyle 配色解析器、@/lib/useWeeklyCalibration 周校准钩子与 @/components/ui 基础组件。
- * Output: 导出 KpiCards 顶部一体化四列建筑级核心指标条组件（含真实内联迷你趋势 Sparkline、3px 发丝占比条、前三格点击平滑跳转至下方对应图表、按模型拆解等效成本与官方周剩余%手动刷新/反算周满额）。
+ * Input: GlobalKpiTotals、CycleComparisonSummary、ModelUsageBreakdown、UsageTimeBucket 与 CallNodePoint 类型、@/lib/format 格式化工具、@/lib/chartPath 曲线生成器、@/lib/modelStyle 配色解析器、@/lib/useWeeklyCalibration 周校准钩子与 KpiWeeklyQuotaBar。
+ * Output: 导出 KpiCards 顶部一体化四列建筑级核心指标条组件（含周期环比徽标、真实内联迷你趋势 Sparkline、3px 发丝占比条、前三格点击平滑跳转、按模型拆解等效成本与 7d 周剩余/燃尽预测底栏）。
  * Pos: 看板首屏统一 KPI 指标条层，对标 Vercel / OpenRouter / Stripe 单容器发丝分隔四列概览（src/components/KpiCards.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { memo, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import { CloudDownload, Info, Laptop, RefreshCw } from "lucide-react";
+import { CloudDownload, Info, Laptop } from "lucide-react";
 import type {
   CallNodePoint,
+  CycleComparisonSummary,
   GlobalKpiTotals,
   LivePoolQuotaSnapshot,
   ModelUsageBreakdown,
@@ -25,7 +26,7 @@ import {
 import { buildSmoothAreaPath, buildSmoothLinePath } from "@/lib/chartPath";
 import { ensureDistinctColors, resolveModelStyle } from "@/lib/modelStyle";
 import { useWeeklyCalibration } from "@/lib/useWeeklyCalibration";
-import { Input } from "@/components/ui/input";
+import { KpiWeeklyQuotaBar, WowDeltaPill } from "@/components/KpiWeeklyQuotaBar";
 import {
   Tooltip,
   TooltipContent,
@@ -35,6 +36,7 @@ import {
 /** KpiCards 组件入参属性 */
 export interface KpiCardsProps {
   totals: GlobalKpiTotals; // 全局聚合核心指标
+  prevCycleComparison?: CycleComparisonSummary; // 可选：当前 7d 相对上一 7d 的环比摘要
   byModel?: ModelUsageBreakdown[]; // 按模型拆解的 Token 与等效 API 成本列表
   dailyTrend?: UsageTimeBucket[]; // 可选：按日趋势桶（用于渲染真实内联迷你 Sparkline）
   callTimeline?: CallNodePoint[]; // 可选：单次调用节点（用于渲染速率迷你 Sparkline）
@@ -148,6 +150,7 @@ const JUMP_CELL_CLASS =
  */
 export const KpiCards = memo(function KpiCards({
   totals,
+  prevCycleComparison,
   byModel = [],
   dailyTrend = [],
   callTimeline = [],
@@ -349,6 +352,9 @@ export const KpiCards = memo(function KpiCards({
     return { displayCostItems: display, rawModelSlicesWithColor: rawDecorated };
   }, [byModel]);
   const safeCostTotal = Math.max(0.000001, totals.estimatedCostUsd);
+  const prevRangeHint = prevCycleComparison
+    ? `${formatDateTime(prevCycleComparison.prevWindowStart).slice(0, 5)}~${formatDateTime(prevCycleComparison.prevWindowEnd).slice(0, 5)}`
+    : "";
 
   return (
     <section
@@ -396,14 +402,23 @@ export const KpiCards = memo(function KpiCards({
           </div>
 
           <div className="flex min-h-[26px] items-end justify-between gap-2 sm:min-h-[30px] sm:gap-3">
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <span className="text-[22px] leading-none font-semibold tracking-[-0.035em] text-[var(--theme-text)] tabular-nums sm:text-[28px] lg:text-[30px]">
-                  {formatTokens(totals.totalTokens)}
-                </span>
-              </TooltipTrigger>
-              <TooltipContent>精确总计: {formatExactNumber(totals.totalTokens)} tokens</TooltipContent>
-            </Tooltip>
+            <div className="flex min-w-0 items-baseline gap-1.5">
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <span className="text-[22px] leading-none font-semibold tracking-[-0.035em] text-[var(--theme-text)] tabular-nums sm:text-[28px] lg:text-[30px]">
+                    {formatTokens(totals.totalTokens)}
+                  </span>
+                </TooltipTrigger>
+                <TooltipContent>精确总计: {formatExactNumber(totals.totalTokens)} tokens</TooltipContent>
+              </Tooltip>
+              {prevCycleComparison && (
+                <WowDeltaPill
+                  delta={prevCycleComparison.tokensDeltaPct}
+                  suffix="%"
+                  baselineLabel={`上周期（${prevRangeHint}）：${formatTokens(prevCycleComparison.prevTotalTokens)}`}
+                />
+              )}
+            </div>
             <MiniSparkline values={tokenSpark} color="var(--theme-chart-1)" label="每日总 Token 走势" />
           </div>
 
@@ -467,9 +482,19 @@ export const KpiCards = memo(function KpiCards({
           </div>
 
           <div className="flex min-h-[26px] items-end justify-between gap-2 sm:min-h-[30px] sm:gap-3">
-            <span className="text-[22px] leading-none font-semibold tracking-[-0.035em] text-[var(--theme-text)] tabular-nums sm:text-[28px] lg:text-[30px]">
-              {formatPercent(totals.cacheHitRate)}
-            </span>
+            <div className="flex min-w-0 items-baseline gap-1.5">
+              <span className="text-[22px] leading-none font-semibold tracking-[-0.035em] text-[var(--theme-text)] tabular-nums sm:text-[28px] lg:text-[30px]">
+                {formatPercent(totals.cacheHitRate)}
+              </span>
+              {prevCycleComparison && (
+                <WowDeltaPill
+                  delta={prevCycleComparison.cacheHitRateDeltaPp}
+                  suffix="pp"
+                  positiveGood
+                  baselineLabel={`上周期（${prevRangeHint}）：${formatPercent(prevCycleComparison.prevCacheHitRate)}`}
+                />
+              )}
+            </div>
             <MiniSparkline values={cacheSpark} color="var(--theme-chart-2)" label="每日缓存命中率走势" />
           </div>
 
@@ -595,9 +620,18 @@ export const KpiCards = memo(function KpiCards({
           </div>
 
           <div className="flex min-h-[26px] items-end justify-between gap-2 sm:min-h-[30px] sm:gap-3">
-            <span className="text-[22px] leading-none font-semibold tracking-[-0.035em] text-[var(--theme-text)] tabular-nums sm:text-[28px] lg:text-[30px]">
-              {formatUsd(totals.estimatedCostUsd)}
-            </span>
+            <div className="flex min-w-0 items-baseline gap-1.5">
+              <span className="text-[22px] leading-none font-semibold tracking-[-0.035em] text-[var(--theme-text)] tabular-nums sm:text-[28px] lg:text-[30px]">
+                {formatUsd(totals.estimatedCostUsd)}
+              </span>
+              {prevCycleComparison && (
+                <WowDeltaPill
+                  delta={prevCycleComparison.costDeltaPct}
+                  suffix="%"
+                  baselineLabel={`上周期（${prevRangeHint}）：${formatUsd(prevCycleComparison.prevEstimatedCostUsd)}`}
+                />
+              )}
+            </div>
             <MiniSparkline values={costSpark} color="var(--theme-chart-4)" label="每日等效成本走势" />
           </div>
 
@@ -654,82 +688,23 @@ export const KpiCards = memo(function KpiCards({
         </div>
       </div>
 
-      {/* 单池 7d 周配额校准底栏（跨全宽独立成条，避免撑高第 4 格破坏双列/四列进度条齐平） */}
+      {/* 单池 7d 周配额校准与燃尽预测底栏（跨全宽独立成条，避免撑高第 4 格破坏四列进度条齐平） */}
       {isWeeklyPoolView && (
-        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-t border-[var(--theme-border)] bg-[var(--theme-surface)] px-3 py-2 text-[11px] tabular-nums sm:px-5">
-          <div className="inline-flex min-w-0 items-center gap-1.5 text-[var(--theme-text-muted)]">
-            <label className="inline-flex shrink-0 items-center gap-1.5">
-              <span>周剩</span>
-              <Input
-                type="text"
-                inputMode="decimal"
-                disabled={!canWriteWeeklyCalibration}
-                title={
-                  calibrationSyncError
-                    ? calibrationSyncError
-                    : canWriteWeeklyCalibration
-                      ? undefined
-                      : isCalibrationReadOnly
-                        ? "云端只读镜像，周剩自动跟随官方实时快照（手工修改请前往本机看板）"
-                        : "历史周视图或同步中仅支持只读查看，切回当前 7d 整池可修改校准"
-                }
-                aria-label="输入官方周剩余百分比以反算周满额"
-                placeholder="--"
-                value={draftPct}
-                onChange={(e) => handleRemainingPctChange(e.target.value)}
-                onBlur={onDraftBlur}
-                className="h-5.5 w-14 rounded px-1.5 text-center font-mono text-[11px] tabular-nums"
-              />
-              <span>%</span>
-            </label>
-            {canRefreshQuota && (
-              <button
-                type="button"
-                onClick={() => void handleRefreshQuota()}
-                disabled={refreshingQuota}
-                aria-label="手动刷新官方周剩余配额"
-                aria-busy={refreshingQuota}
-                title={refreshingQuota ? "正在同步官方周剩..." : "立即刷新官方周剩"}
-                className="inline-flex size-5.5 shrink-0 cursor-pointer items-center justify-center rounded text-[var(--theme-text-muted)] transition-colors hover:bg-[var(--theme-surface-elevated)] hover:text-[var(--theme-text)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--theme-accent)] disabled:cursor-wait disabled:opacity-60"
-              >
-                <RefreshCw className={`size-3 ${refreshingQuota ? "animate-spin" : ""}`} />
-              </button>
-            )}
-            {quotaRefreshNotice && (
-              <span className="truncate text-[10.5px] text-amber-600 dark:text-amber-400">
-                {quotaRefreshNotice}
-              </span>
-            )}
-          </div>
-          {weeklyProjection && activeCalibration ? (
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <span className="truncate font-mono text-[11px] font-medium text-amber-700 dark:text-amber-300">
-                  满额 ≈ {formatUsd(weeklyProjection.fullCostUsd)} ·{" "}
-                  {formatTokens(weeklyProjection.fullTokens)}
-                </span>
-              </TooltipTrigger>
-              <TooltipContent className="max-w-xs space-y-1 p-2.5 text-[11px] tabular-nums">
-                <div className="font-medium">
-                  按官方周剩 {activeCalibration.remainingPct}% 反算（已用{" "}
-                  {Number((100 - activeCalibration.remainingPct).toFixed(1))}%）
-                </div>
-                <div>
-                  100% 周满额：{formatUsd(weeklyProjection.fullCostUsd)} ·{" "}
-                  {formatTokens(weeklyProjection.fullTokens)} tokens
-                </div>
-              </TooltipContent>
-            </Tooltip>
-          ) : calibrationSyncError ? (
-            <span title={calibrationSyncError} className="truncate text-[10.5px] text-amber-600 dark:text-amber-400">
-              校准同步异常（已保留本地）
-            </span>
-          ) : (
-            <span className="truncate text-[10.5px] text-[var(--theme-text-muted)]">
-              填剩余%反算满额
-            </span>
-          )}
-        </div>
+        <KpiWeeklyQuotaBar
+          quotaWindow={quotaWindow}
+          canWriteWeeklyCalibration={canWriteWeeklyCalibration}
+          isCalibrationReadOnly={isCalibrationReadOnly}
+          calibrationSyncError={calibrationSyncError}
+          activeCalibration={activeCalibration}
+          draftPct={draftPct}
+          weeklyProjection={weeklyProjection}
+          canRefreshQuota={canRefreshQuota}
+          refreshingQuota={refreshingQuota}
+          quotaRefreshNotice={quotaRefreshNotice}
+          onRemainingPctChange={handleRemainingPctChange}
+          onDraftBlur={onDraftBlur}
+          onRefreshQuota={() => void handleRefreshQuota()}
+        />
       )}
     </section>
   );

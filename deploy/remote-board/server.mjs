@@ -12,7 +12,7 @@ import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { buildEmptyPeerViewShell, createPeerLedgerStore, findPeerConversationDetail, handlePeerLedgerRoute, mergePeerLedgersIntoSources, mergePeerLedgersIntoSummary } from "./peerMerge.mjs";
 import { createAuthLimiter, createWriteQueue, decodeJsonBody, encodeStorageJson, fetchGcsGeneration, gunzipSafe, parseCookies, readBody, readGcsObject, safeDecodeSegment, writeDiskAtomic, writeGcsObject } from "./peerStore.mjs";
-import { applyDeltaSnapshot, applySyncLabel, buildSyntheticConversationDetail, filterSummaryInMemory, formatBeijingTime } from "./snapshotOps.mjs";
+import { applyDeltaSnapshot, applySyncLabel, buildRemotePeerSyncStatuses, buildSyntheticConversationDetail, filterSummaryInMemory, formatBeijingTime } from "./snapshotOps.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 8080);
@@ -127,8 +127,15 @@ async function getGcpAccessToken() {
   return cachedGcpToken;
 }
 
-async function readSnapshotFromStorage() {
-  if (GCS_BUCKET) return readGcsObject({ bucket: GCS_BUCKET, object: GCS_OBJECT, getGcpToken: getGcpAccessToken });
+async function readSnapshotFromStorage(useIfNotMatch = false) {
+  if (GCS_BUCKET) {
+    return readGcsObject({
+      bucket: GCS_BUCKET,
+      object: GCS_OBJECT,
+      getGcpToken: getGcpAccessToken,
+      ifGenerationNotMatch: useIfNotMatch && snapshotCache ? snapshotGeneration : null,
+    });
+  }
   try {
     const buf = fs.readFileSync(SNAPSHOT_FILE);
     return { ok: true, empty: false, data: JSON.parse(gunzipSafe(buf).toString("utf8")), generation: null };
@@ -160,13 +167,15 @@ const peerStore = createPeerLedgerStore({
   maxDays: Math.max(0, Number(process.env.PEER_MAX_DAYS || 0) || 0),
 });
 
-function refreshSnapshotFromStorage(bypassInFlight = false) {
+function refreshSnapshotFromStorage(bypassInFlight = false, useIfNotMatch = false) {
   if (!bypassInFlight && storageLoadingPromise) return storageLoadingPromise;
   const startVer = snapshotWriteVersion;
-  const p = readSnapshotFromStorage()
+  const p = readSnapshotFromStorage(useIfNotMatch)
     .then((res) => {
       if (res.ok && startVer === snapshotWriteVersion) {
-        if (res.data) {
+        if (res.notModified) {
+          snapshotLoadedAt = Date.now();
+        } else if (res.data) {
           snapshotCache = res.data;
           snapshotGeneration = res.generation;
           snapshotLoadedAt = Date.now();
@@ -185,7 +194,7 @@ function refreshSnapshotFromStorage(bypassInFlight = false) {
 
 async function getSnapshot(forceRefresh = false) {
   if (!snapshotCache || forceRefresh || (GCS_BUCKET && Date.now() - snapshotLoadedAt > REMOTE_REFRESH_TTL_MS)) {
-    return refreshSnapshotFromStorage(false);
+    return refreshSnapshotFromStorage(false, !forceRefresh && Boolean(snapshotCache));
   }
   return snapshotCache;
 }
@@ -224,7 +233,10 @@ function sendHtml(res, status, html, extraHeaders = {}) {
   res.end(html);
 }
 
-function serveDistFile(rel, cacheControl, res) {
+const COMPRESSIBLE_EXTS = new Set([".js", ".mjs", ".css", ".svg", ".json"]);
+const distAssetCache = new Map();
+
+function serveDistFile(rel, cacheControl, req, res) {
   if (rel.includes("..") || rel.includes("\0")) {
     sendJson(res, 404, { error: "Not found" });
     return;
@@ -239,12 +251,40 @@ function serveDistFile(rel, cacheControl, res) {
     return;
   }
   const ext = path.extname(abs).toLowerCase();
-  res.writeHead(200, {
+  const sig = `${stat.mtimeMs}:${stat.size}`;
+  let cached = distAssetCache.get(abs);
+  if (!cached || cached.sig !== sig) {
+    const raw = fs.readFileSync(abs);
+    const compressible = COMPRESSIBLE_EXTS.has(ext) && raw.length >= 1024;
+    cached = {
+      sig,
+      raw,
+      gz: compressible ? zlib.gzipSync(raw, { level: 6 }) : null,
+      br: compressible ? zlib.brotliCompressSync(raw, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } }) : null,
+    };
+    if (distAssetCache.size >= 64) distAssetCache.delete(distAssetCache.keys().next().value);
+    distAssetCache.set(abs, cached);
+  }
+  const ae = String(req?.headers?.["accept-encoding"] || "");
+  let body = cached.raw;
+  let encoding = "";
+  if (cached.br && /\bbr\b/i.test(ae)) {
+    body = cached.br;
+    encoding = "br";
+  } else if (cached.gz && /\bgzip\b/i.test(ae)) {
+    body = cached.gz;
+    encoding = "gzip";
+  }
+  const headers = {
     "Content-Type": MIME_BY_EXT[ext] || "application/octet-stream",
     "Cache-Control": cacheControl,
     "X-Content-Type-Options": "nosniff",
-  });
-  res.end(fs.readFileSync(abs));
+    "Content-Length": String(body.length),
+    ...(cached.gz ? { Vary: "Accept-Encoding" } : {}),
+    ...(encoding ? { "Content-Encoding": encoding } : {}),
+  };
+  res.writeHead(200, headers);
+  res.end(req?.method === "HEAD" ? undefined : body);
 }
 
 const server = http.createServer(async (req, res) => {
@@ -263,30 +303,33 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    if (pathname === "/manifest.json") {
-      res.writeHead(200, { "Content-Type": "application/manifest+json; charset=utf-8", "Cache-Control": "public, max-age=3600" });
-      res.end(MANIFEST_JSON);
+    const isGetOrHead = req.method === "GET" || req.method === "HEAD";
+
+    if (pathname === "/manifest.json" && isGetOrHead) {
+      res.writeHead(200, { "Content-Type": "application/manifest+json; charset=utf-8", "Cache-Control": "public, max-age=3600", "Content-Length": String(Buffer.byteLength(MANIFEST_JSON)) });
+      res.end(req.method === "HEAD" ? undefined : MANIFEST_JSON);
       return;
     }
 
-    if (pathname === "/sw.js" && req.method === "GET" && SW_JS) {
+    if (pathname === "/sw.js" && isGetOrHead && SW_JS) {
       res.writeHead(200, {
         "Content-Type": "application/javascript; charset=utf-8",
         "Cache-Control": "no-cache",
         "Service-Worker-Allowed": "/",
         "X-Content-Type-Options": "nosniff",
+        "Content-Length": String(Buffer.byteLength(SW_JS)),
       });
-      res.end(SW_JS);
+      res.end(req.method === "HEAD" ? undefined : SW_JS);
       return;
     }
 
-    if (PUBLIC_ROOT_PNG_RE.test(pathname) && req.method === "GET") {
-      serveDistFile(pathname.slice(1), "public, max-age=86400", res);
+    if (PUBLIC_ROOT_PNG_RE.test(pathname) && isGetOrHead) {
+      serveDistFile(pathname.slice(1), "public, max-age=86400", req, res);
       return;
     }
 
-    if (pathname.startsWith("/assets/") && req.method === "GET") {
-      serveDistFile(pathname.replace(/^\/+/, ""), "public, max-age=31536000, immutable", res);
+    if (pathname.startsWith("/assets/") && isGetOrHead) {
+      serveDistFile(pathname.replace(/^\/+/, ""), "public, max-age=31536000, immutable", req, res);
       return;
     }
 
@@ -554,7 +597,9 @@ const server = http.createServer(async (req, res) => {
           }
         }
         const merged = mergePeerLedgersIntoSummary(hydrated, peerState, { sourceParam: effSource, model, sourceWindows });
-        return filterSummaryInMemory(merged, workspace, search, includeArchived, nodeLimit);
+        const peerStatuses = buildRemotePeerSyncStatuses(peerState);
+        const withPeers = peerStatuses.length > 0 ? { ...merged, peerStatuses } : merged;
+        return filterSummaryInMemory(withPeers, workspace, search, includeArchived, nodeLimit);
       }, req, { ETag: etag, "X-Hamiji-Build": BUILD_ID });
       if (!served) sendJson(res, 404, { error: "Summary view not found" }, req);
       return;

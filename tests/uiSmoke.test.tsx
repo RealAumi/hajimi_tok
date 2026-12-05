@@ -462,6 +462,39 @@ describe("core UI components SSR smoke render", () => {
         agentName: "",
         parentConversationId: "",
       },
+      {
+        conversationId: "conv-low-fat",
+        title: "低缓存且超 400K 压测会话",
+        workspaceName: "hajimi_tok",
+        workspacePath: "/tmp/hajimi_tok",
+        workspaceUri: "",
+        status: "done",
+        archived: false,
+        primaryModel: "Claude Opus 5.5 (High)",
+        models: ["Claude Opus 5.5 (High)"],
+        callCount: 6,
+        stepCount: 12,
+        inputTokens: 80_000,
+        cacheReadTokens: 40_000,
+        outputTokens: 10_000,
+        thinkingTokens: 4_000,
+        responseTokens: 6_000,
+        totalTokens: 130_000,
+        cacheHitRate: 0.333,
+        peakContextUsed: 460_000,
+        latestContextUsed: 420_000,
+        contextLimit: 1_000_000,
+        totalLatencyMs: 12_000,
+        estimatedCostUsd: 2.4,
+        cacheSavedUsd: 0.2,
+        firstPromptPreview: "",
+        createdAt: "2026-12-05T08:00:00.000Z",
+        lastModifiedAt: "2026-12-05T09:30:00.000Z",
+        subagentCount: 0,
+        nestingDepth: 0,
+        agentName: "",
+        parentConversationId: "",
+      },
     ];
 
     const baseTs = Date.parse("2026-12-05T08:00:00.000Z");
@@ -469,10 +502,51 @@ describe("core UI components SSR smoke render", () => {
       sampleStep(i, i % 3 === 0 ? "Gemini 4 Hydrogen" : "Gemini 4 Neon", baseTs + i * 20_000)
     );
     const ttl = analyzeStepCacheTtl(longSteps);
+    const peerStatuses = [
+      {
+        peerId: "office-mac",
+        label: "公司 Mac",
+        syncedAt: "2026-12-05T10:00:00.000Z",
+        ageMs: 180_000,
+        status: "online" as const,
+        conversationCount: 25,
+        hasLifetimeBaseline: true,
+      },
+    ];
 
     const html = renderToStaticMarkup(
       <TooltipProvider>
-        <SourceSwitcherBar sources={sources} activeSource="all" onSelectSource={() => {}} />
+        <SourceSwitcherBar
+          sources={sources}
+          activeSource="all"
+          onSelectSource={() => {}}
+          peerStatuses={peerStatuses}
+        />
+        <SourceSwitcherBar
+          sources={[sources[0]]}
+          activeSource="native"
+          onSelectSource={() => {}}
+          peerStatuses={peerStatuses}
+        />
+        <KpiCards
+          totals={sampleTotals()}
+          prevCycleComparison={{
+            prevWindowStart: "2026-11-22T00:00:00.000Z",
+            prevWindowEnd: "2026-11-29T00:00:00.000Z",
+            prevTotalTokens: 300_000_000,
+            prevEstimatedCostUsd: 100,
+            prevCacheHitRate: 0.92,
+            prevCallCount: 40,
+            tokensDeltaPct: 26.7,
+            costDeltaPct: 25.5,
+            cacheHitRateDeltaPp: 2.3,
+            callsDeltaPct: 30,
+          }}
+          byModel={sampleByModel()}
+          dailyTrend={sampleDaily()}
+          callTimeline={sampleNodes()}
+          mainConversationCount={2}
+        />
         <DailyUsageCard
           dailyTrend={sampleDaily()}
           callTimeline={sampleNodes()}
@@ -530,6 +604,12 @@ describe("core UI components SSR smoke render", () => {
     );
 
     expect(html).toContain("58.5%");
+    expect(html).toContain("公司 Mac");
+    expect(html).toContain("+27%");
+    expect(html).toContain("+2.3pp");
+    expect(html).toContain("仅看低缓存异常会话");
+    expect(html).toContain("仅看超 400K 上下文会话");
+    expect(html).toContain("导出当前筛选会话为 CSV 或 JSON");
     expect(html).toContain("架构重构与冒烟测试");
     expect(html).toContain("<svg");
     expect(html).toContain('aria-label="单步缓存率区间滑块"');

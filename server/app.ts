@@ -46,6 +46,9 @@ export interface TelemetryHttpServerOptions {
   refreshLiveQuota?: (source?: string) => Promise<LiveQuotaRefreshOutcome>; // 手动触发 agy 官方周剩刷新回调
   getCompactHookHealth?: (force?: boolean) => Promise<CompactHookHealth> | CompactHookHealth; // 读取本机 400K Hook 体检状态
   repairCompactHook?: () => Promise<CompactHookRepairOutcome> | CompactHookRepairOutcome; // 一键修复/重装 400K Hook
+  enableSwr?: boolean; // 启用 /api/summary 的 Stale-While-Revalidate 非阻塞热回源（常驻服默认开启，单测默认关闭）
+  swrFreshMs?: number; // SWR 新鲜直返窗口（默认 4000ms）
+  swrStaleMs?: number; // SWR 容忍陈旧窗口（默认 45000ms，期间先回旧快照并后台异步刷新）
 }
 
 /** 创建基于仓库 scripts/compact-reminder-hook.mjs 的 400K Hook 体检（10s 缓存）与一键修复控制器。 */
@@ -412,7 +415,55 @@ export function createTelemetryHttpServer(
     }
   })();
 
-  // 0.1. 构建无框架原生 HTTP 服务器并统一包裹安全来源边界与异常边界
+  // 0.1. 可选 /api/summary SWR 非阻塞缓存（先秒回既有快照并后台异步刷新，写操作或 ?refresh=1 立即失效）
+  const enableSwr = Boolean(options?.enableSwr);
+  const swrFreshMs = options?.swrFreshMs ?? 4_000;
+  const swrStaleMs = options?.swrStaleMs ?? 45_000;
+  const swrCache = new Map<string, { payload: unknown; fetchedAt: number }>();
+  const swrInFlight = new Set<string>();
+  const invalidateSwr = () => {
+    swrCache.clear();
+  };
+  const resolveSummaryPayload = (filters: TelemetryFilterOptions): unknown => {
+    if (!enableSwr || filters.forceRefresh) {
+      const fresh = provider.getSummary(filters);
+      if (enableSwr) swrCache.clear();
+      return fresh;
+    }
+    const key = JSON.stringify([
+      filters.source || "all", filters.cycle ?? "", filters.days ?? 0, filters.workspace ?? "",
+      filters.model ?? "", filters.search ?? "", filters.includeArchived !== false, filters.nodeLimit ?? -1,
+    ]);
+    const now = Date.now();
+    const hit = swrCache.get(key);
+    if (hit && now - hit.fetchedAt < swrFreshMs) return hit.payload;
+    if (hit && now - hit.fetchedAt < swrStaleMs) {
+      if (!swrInFlight.has(key)) {
+        swrInFlight.add(key);
+        setImmediate(() => {
+          try {
+            const refreshed = provider.getSummary({ ...filters, forceRefresh: false });
+            if (swrCache.size >= 12 && !swrCache.has(key)) {
+              const oldest = swrCache.keys().next().value;
+              if (oldest !== undefined) swrCache.delete(oldest);
+            }
+            swrCache.set(key, { payload: refreshed, fetchedAt: Date.now() });
+          } catch { /* 后台静默刷新异常不中断服务 */ }
+          finally { swrInFlight.delete(key); }
+        });
+      }
+      return hit.payload;
+    }
+    const fresh = provider.getSummary(filters);
+    if (swrCache.size >= 12 && !swrCache.has(key)) {
+      const oldest = swrCache.keys().next().value;
+      if (oldest !== undefined) swrCache.delete(oldest);
+    }
+    swrCache.set(key, { payload: fresh, fetchedAt: Date.now() });
+    return fresh;
+  };
+
+  // 0.2. 构建无框架原生 HTTP 服务器并统一包裹安全来源边界与异常边界
   const server = http.createServer(async (req, res) => {
     let trustedOrigin: string | null = null;
     try {
@@ -469,6 +520,7 @@ export function createTelemetryHttpServer(
           }
           const note = typeof body.note === "string" ? body.note : "";
           const resets = provider.addReset({ timestamp, pool: rawPool, note }, sourceParam);
+          invalidateSwr();
           replyJson(201, { resets });
         } catch (err) {
           replyJson(400, { error: err instanceof Error ? err.message : "参数不合法" });
@@ -487,6 +539,7 @@ export function createTelemetryHttpServer(
         }
         try {
           const resets = provider.deleteReset(decodeURIComponent(rawId), sourceParam);
+          invalidateSwr();
           replyJson(200, { resets });
         } catch (err) {
           replyJson(400, { error: err instanceof Error ? err.message : "删除重置记录失败" });
@@ -538,6 +591,7 @@ export function createTelemetryHttpServer(
               replyJson(409, { calibrations: res.calibrations, initialized: true, alreadyInitialized: true });
               return;
             }
+            invalidateSwr();
             replyJson(200, { calibrations: res.calibrations, initialized: true });
             return;
           }
@@ -567,6 +621,7 @@ export function createTelemetryHttpServer(
             { source },
             sourceParam
           );
+          invalidateSwr();
           replyJson(200, { calibrations, initialized: true });
         } catch (err) {
           replyJson(400, { error: err instanceof Error ? err.message : "参数不合法" });
@@ -582,6 +637,7 @@ export function createTelemetryHttpServer(
           const key = url.searchParams.get("key")?.trim() ?? "";
           const atParam = url.searchParams.get("at")?.trim();
           const calibrations = provider.deleteCalibration(key, atParam || undefined, sourceParam);
+          invalidateSwr();
           replyJson(200, { calibrations });
         } catch (err) {
           replyJson(400, { error: err instanceof Error ? err.message : "删除周校准失败" });
@@ -596,6 +652,7 @@ export function createTelemetryHttpServer(
           return;
         }
         const outcome = await options.refreshLiveQuota(sourceParam);
+        if (outcome.ok) invalidateSwr();
         if (outcome.throttled) {
           replyJson(
             429,
@@ -649,7 +706,7 @@ export function createTelemetryHttpServer(
         sendJson(
           res,
           200,
-          provider.getSummary(filters),
+          resolveSummaryPayload(filters),
           buildId ? { "X-Hamiji-Build": buildId } : undefined,
           trustedOrigin,
           req,

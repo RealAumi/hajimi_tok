@@ -34,7 +34,7 @@ import {
 import { DEFAULT_MODEL_PRICING } from "./pricing";
 import {
   buildLifetimeSummaryPatch, createPeerLedgerScanner, getPeerFilesSignature,
-  hashAccountEmail, readPeerLifetimeExtraTokens, readPeerLiveQuotaSnapshots, resolvePeersDir, type PeerAccountMatch,
+  hashAccountEmail, readPeerLifetimeExtraTokens, readPeerLiveQuotaSnapshots, readPeerSyncStatuses, resolvePeersDir, type PeerAccountMatch,
 } from "./peerLedger";
 import { computePerPoolQuotaRanges } from "./quotaCycle";
 import { resolveSharedResetsPath } from "./resetStore";
@@ -160,7 +160,14 @@ export function createMultiSourceTelemetryService(
       getSummary: (filterOpts = {}) => {
         const s = base.getSummary(filterOpts);
         const lt = singleScanner ? readLifetimePatch(singleScanner.scan(false).conversations, singlePeerMatch ?? { matchAll: true }) : undefined;
-        return { ...s, ...(lt ?? {}), activeSource: only.id, sources: [buildSourceInfo(onlyEntry, s, resolveSourceWeeklyQuota(onlyEntry, filterOpts.nowMs))] };
+        const peerStatuses = readPeerSyncStatuses(peersDir, filterOpts.nowMs);
+        return {
+          ...s,
+          ...(lt ?? {}),
+          ...(peerStatuses.length > 0 ? { peerStatuses } : {}),
+          activeSource: only.id,
+          sources: [buildSourceInfo(onlyEntry, s, resolveSourceWeeklyQuota(onlyEntry, filterOpts.nowMs))],
+        };
       },
     };
   }
@@ -239,7 +246,7 @@ export function createMultiSourceTelemetryService(
 
   // 多源组合响应缓存：数据版本、重置/校准代际与 live-quota 文件指纹均未变时直接复用同一对象引用（让 HTTP 层 ETag/gzip 零序列化命中）
   const MULTI_CACHE_TTL_MS = 15_000;
-  const MULTI_CACHE_MAX = 24;
+  const MULTI_CACHE_MAX = 12;
   let stateMutationGen = 0;
   const multiSummaryCache = new Map<string, { payload: DashboardSummaryPayload; expiresAt: number }>();
   const weeklyQuotaMemo = new Map<string, DataSourceInfo["weeklyQuota"]>();
@@ -368,7 +375,14 @@ export function createMultiSourceTelemetryService(
         sources = buildSourcesList(perSourceFilter);
       }
       const lt = readLifetimePatch(mergedScanner.scan(false).conversations, { matchAll: true });
-      const assembled: DashboardSummaryPayload = { ...payload, ...lt, activeSource, sources };
+      const peerStatuses = readPeerSyncStatuses(peersDir, nowMs);
+      const assembled: DashboardSummaryPayload = {
+        ...payload,
+        ...lt,
+        ...(peerStatuses.length > 0 ? { peerStatuses } : {}),
+        activeSource,
+        sources,
+      };
       if (multiSummaryCache.size >= MULTI_CACHE_MAX) {
         const oldest = multiSummaryCache.keys().next().value;
         if (oldest !== undefined) multiSummaryCache.delete(oldest);

@@ -1,6 +1,6 @@
 /**
- * Input: node:crypto、node:fs、node:os、node:path 与 ../src/types/telemetry 领域类型契约。
- * Output: 导出 hashAccountEmail、sanitizePeerId、sanitizeConversationForPeer、resolvePeersDir、writePeerLedgersToDir、getPeerFilesSignature、readPeerLiveQuotaSnapshots、readPeerLifetimeExtraTokens、buildLifetimeSummaryPatch 与 createPeerLedgerScanner，支撑多机脱敏账本读写、同账号副机实时配额合并与本机/同步/停用历史拆解。
+ * Input: node:crypto、node:fs、node:os、node:path、node:zlib 与 ../src/types/telemetry 领域类型契约。
+ * Output: 导出 hashAccountEmail、sanitizePeerId、sanitizeConversationForPeer、resolvePeersDir、writePeerLedgersToDir、getPeerFilesSignature、readPeerLiveQuotaSnapshots、readPeerLifetimeExtraTokens、readPeerSyncStatuses、buildLifetimeSummaryPatch 与 createPeerLedgerScanner，支撑多机脱敏账本 gzip 读写、单次解析共享缓存、同步健康状态与本机/同步/停用历史拆解。
  * Pos: 服务端跨机同步脱敏账本层（server/peerLedger.ts），按匿名邮箱单向哈希归并副机（如公司 Mac）的纯统计会话明细，零正文、零本地路径、零明文邮箱泄露。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -8,12 +8,14 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
 import type {
   ConversationDetail,
   DataSourceHealth,
   DataSourceInfo,
   LifetimeTokenBreakdown,
   LivePoolQuotaSnapshot,
+  PeerSyncStatus,
 } from "../src/types/telemetry";
 
 /** 单台副机下单个逻辑账号的脱敏账本载荷 */
@@ -97,7 +99,46 @@ export function sanitizeConversationForPeer(
   };
 }
 
-/** 将云端拉回的全部副机账本原子落盘到本机 peersDir，仅在 revision 变化时写入，并清理已下线副机 */
+function isPeerFileName(name: string): boolean {
+  return name.endsWith(".json.gz") || name.endsWith(".json");
+}
+
+function peerFileStem(name: string): string {
+  return name.endsWith(".json.gz") ? name.slice(0, -8) : name.endsWith(".json") ? name.slice(0, -5) : name;
+}
+
+function parsePeerFileBuffer(buf: Buffer): PeerLedgerPayload | null {
+  const raw = buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b ? zlib.gunzipSync(buf) : buf;
+  const parsed = JSON.parse(raw.toString("utf8")) as PeerLedgerPayload;
+  return parsed && Array.isArray(parsed.accounts) ? parsed : null;
+}
+
+const parsedPeerFileCache = new Map<string, { sig: string; payload: PeerLedgerPayload }>();
+
+function readPeerFileCached(filePath: string, fileSig?: string): PeerLedgerPayload | null {
+  try {
+    let sig = fileSig;
+    if (!sig) {
+      const st = fs.statSync(filePath);
+      if (!st.isFile()) return null;
+      sig = `${st.mtimeMs}:${st.size}`;
+    }
+    const hit = parsedPeerFileCache.get(filePath);
+    if (hit && hit.sig === sig) return hit.payload;
+    const payload = parsePeerFileBuffer(fs.readFileSync(filePath));
+    if (!payload) return null;
+    if (parsedPeerFileCache.size >= 16 && !parsedPeerFileCache.has(filePath)) {
+      const oldest = parsedPeerFileCache.keys().next().value;
+      if (oldest !== undefined) parsedPeerFileCache.delete(oldest);
+    }
+    parsedPeerFileCache.set(filePath, { sig, payload });
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+/** 将云端拉回的全部副机账本以 gzip 原子落盘到本机 peersDir，仅在 revision 变化时写入，并清理旧明文副本与已下线副机 */
 export function writePeerLedgersToDir(
   peersDir: string,
   peers: Record<string, PeerLedgerPayload>
@@ -110,31 +151,41 @@ export function writePeerLedgersToDir(
   for (const [rawId, ledger] of Object.entries(peers || {})) {
     if (!ledger || !Array.isArray(ledger.accounts)) continue;
     const peerId = sanitizePeerId(ledger.peerId || rawId);
-    const fileName = `${peerId}.json`;
-    validFiles.add(fileName);
-    const abs = path.join(peersDir, fileName);
+    const gzName = `${peerId}.json.gz`;
+    const legacyName = `${peerId}.json`;
+    validFiles.add(gzName);
+    const gzAbs = path.join(peersDir, gzName);
+    const legacyAbs = path.join(peersDir, legacyName);
 
     let prevRev = "";
-    if (fs.existsSync(abs)) {
-      try {
-        const prev = JSON.parse(fs.readFileSync(abs, "utf8")) as { revision?: string };
-        prevRev = typeof prev?.revision === "string" ? prev.revision : "";
-      } catch {
-        /* 损坏文件覆盖重写 */
-      }
+    const existingPath = fs.existsSync(gzAbs) ? gzAbs : fs.existsSync(legacyAbs) ? legacyAbs : "";
+    if (existingPath) {
+      prevRev = readPeerFileCached(existingPath)?.revision ?? "";
     }
-    if (prevRev && ledger.revision && prevRev === ledger.revision) continue;
+    if (prevRev && ledger.revision && prevRev === ledger.revision && existingPath === gzAbs) {
+      if (fs.existsSync(legacyAbs)) {
+        try { fs.rmSync(legacyAbs, { force: true }); } catch { /* ignore */ }
+      }
+      continue;
+    }
 
-    const tmp = `${abs}.tmp.${process.pid}.${Date.now()}`;
-    fs.writeFileSync(tmp, JSON.stringify({ ...ledger, peerId }), { encoding: "utf8", mode: 0o600 });
-    fs.renameSync(tmp, abs);
+    const tmp = `${gzAbs}.tmp.${process.pid}.${Date.now()}`;
+    const gzBuf = zlib.gzipSync(JSON.stringify({ ...ledger, peerId }), { level: 1 });
+    fs.writeFileSync(tmp, gzBuf, { mode: 0o600 });
+    fs.renameSync(tmp, gzAbs);
+    parsedPeerFileCache.delete(gzAbs);
+    if (fs.existsSync(legacyAbs)) {
+      try { fs.rmSync(legacyAbs, { force: true }); parsedPeerFileCache.delete(legacyAbs); } catch { /* ignore */ }
+    }
     updated += 1;
   }
 
   try {
     for (const name of fs.readdirSync(peersDir)) {
-      if (!name.endsWith(".json") || validFiles.has(name)) continue;
-      fs.rmSync(path.join(peersDir, name), { force: true });
+      if (!isPeerFileName(name) || validFiles.has(name)) continue;
+      const full = path.join(peersDir, name);
+      fs.rmSync(full, { force: true });
+      parsedPeerFileCache.delete(full);
       removed += 1;
     }
   } catch {
@@ -143,22 +194,28 @@ export function writePeerLedgersToDir(
   return { updated, removed };
 }
 
-function listPeerFilesSignature(peersDir: string): { sig: string; files: string[] } {
+function listPeerFilesSignature(peersDir: string): { sig: string; files: Array<{ path: string; sig: string }> } {
   if (!peersDir || !fs.existsSync(peersDir)) return { sig: "", files: [] };
   try {
-    const names = fs
-      .readdirSync(peersDir)
-      .filter((n) => n.endsWith(".json"))
-      .sort();
+    const rawNames = fs.readdirSync(peersDir).filter(isPeerFileName).sort();
+    const chosenByStem = new Map<string, string>();
+    for (const name of rawNames) {
+      const stem = peerFileStem(name);
+      const prev = chosenByStem.get(stem);
+      if (!prev || (name.endsWith(".json.gz") && !prev.endsWith(".json.gz"))) {
+        chosenByStem.set(stem, name);
+      }
+    }
     const parts: string[] = [];
-    const files: string[] = [];
-    for (const name of names) {
+    const files: Array<{ path: string; sig: string }> = [];
+    for (const name of [...chosenByStem.values()].sort()) {
       const full = path.join(peersDir, name);
       try {
         const st = fs.statSync(full);
         if (!st.isFile()) continue;
-        files.push(full);
-        parts.push(`${name}:${st.mtimeMs}:${st.size}`);
+        const fileSig = `${st.mtimeMs}:${st.size}`;
+        files.push({ path: full, sig: fileSig });
+        parts.push(`${name}:${fileSig}`);
       } catch {
         /* 忽略瞬态文件 */
       }
@@ -210,27 +267,23 @@ function loadCachedPeerAccounts(peersDir: string): CachedPeerAccMeta[] {
   if (cached && cached.sig === sig) return cached.accounts;
   const accounts: CachedPeerAccMeta[] = [];
   for (const file of files) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as PeerLedgerPayload;
-      if (!parsed || !Array.isArray(parsed.accounts)) continue;
-      for (const acc of parsed.accounts) {
-        if (!acc || typeof acc !== "object") continue;
-        const winSum = Array.isArray(acc.conversations)
-          ? acc.conversations.reduce((s, c) => s + (Number(c?.totalTokens) || 0), 0)
-          : 0;
-        const lt = Number(acc.lifetimeTotalTokens);
-        const extraLifetimeTokens = Number.isFinite(lt) && lt > winSum ? Math.round(lt - winSum) : 0;
-        if (!acc.liveQuota && extraLifetimeTokens <= 0) continue;
-        accounts.push({
-          accountKey: acc.accountKey,
-          sourceId: acc.sourceId,
-          targetSourceId: acc.targetSourceId,
-          liveQuota: acc.liveQuota && typeof acc.liveQuota === "object" ? acc.liveQuota : undefined,
-          extraLifetimeTokens,
-        });
-      }
-    } catch {
-      /* 单个损坏副机文件静默跳过 */
+    const parsed = readPeerFileCached(file.path, file.sig);
+    if (!parsed) continue;
+    for (const acc of parsed.accounts) {
+      if (!acc || typeof acc !== "object") continue;
+      const winSum = Array.isArray(acc.conversations)
+        ? acc.conversations.reduce((s, c) => s + (Number(c?.totalTokens) || 0), 0)
+        : 0;
+      const lt = Number(acc.lifetimeTotalTokens);
+      const extraLifetimeTokens = Number.isFinite(lt) && lt > winSum ? Math.round(lt - winSum) : 0;
+      if (!acc.liveQuota && extraLifetimeTokens <= 0) continue;
+      accounts.push({
+        accountKey: acc.accountKey,
+        sourceId: acc.sourceId,
+        targetSourceId: acc.targetSourceId,
+        liveQuota: acc.liveQuota && typeof acc.liveQuota === "object" ? acc.liveQuota : undefined,
+        extraLifetimeTokens,
+      });
     }
   }
   if (peerMetaCache.size >= 16 && !peerMetaCache.has(peersDir)) {
@@ -280,6 +333,45 @@ export function readPeerLifetimeExtraTokens(peersDir: string | null, match: Peer
     }
   }
   return extra;
+}
+
+const PEER_ONLINE_MAX_AGE_MS = 30 * 60_000; // <=30 分钟视为在线
+const PEER_STALE_MAX_AGE_MS = 6 * 3_600_000; // <=6 小时视为同步滞后，超过视为离线
+
+/** 读取 peersDir 中全部副机的同步状态摘要（复用共享文件解析缓存，零额外 IO） */
+export function readPeerSyncStatuses(peersDir: string | null, nowMs = Date.now()): PeerSyncStatus[] {
+  if (!peersDir) return [];
+  const { files } = listPeerFilesSignature(peersDir);
+  if (files.length === 0) return [];
+  const out: PeerSyncStatus[] = [];
+  for (const file of files) {
+    const parsed = readPeerFileCached(file.path, file.sig);
+    if (!parsed) continue;
+    const peerId = sanitizePeerId(parsed.peerId || peerFileStem(path.basename(file.path)));
+    const syncedAt = typeof parsed.syncedAt === "string" ? parsed.syncedAt : "";
+    const syncedMs = Date.parse(syncedAt);
+    const ageMs = Number.isFinite(syncedMs) ? Math.max(0, nowMs - syncedMs) : Number.MAX_SAFE_INTEGER;
+    const status: PeerSyncStatus["status"] =
+      ageMs <= PEER_ONLINE_MAX_AGE_MS ? "online" : ageMs <= PEER_STALE_MAX_AGE_MS ? "stale" : "offline";
+    let conversationCount = 0;
+    let hasLifetimeBaseline = false;
+    for (const acc of parsed.accounts) {
+      if (Array.isArray(acc?.conversations)) conversationCount += acc.conversations.length;
+      if (Number.isFinite(Number(acc?.lifetimeTotalTokens)) && Number(acc?.lifetimeTotalTokens) > 0) {
+        hasLifetimeBaseline = true;
+      }
+    }
+    out.push({
+      peerId,
+      label: (typeof parsed.label === "string" && parsed.label.trim()) || peerId,
+      syncedAt,
+      ageMs: Number.isFinite(syncedMs) ? ageMs : -1,
+      status,
+      conversationCount,
+      hasLifetimeBaseline,
+    });
+  }
+  return out.sort((a, b) => a.peerId.localeCompare(b.peerId));
 }
 
 /** 汇总活跃会话、副机窗外全历史差额与本机已停用历史目录，输出权威全机成就累计与来源拆解 */
@@ -338,20 +430,16 @@ export function createPeerLedgerScanner(
 
       const conversations: ConversationDetail[] = [];
       for (const file of files) {
-        try {
-          const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as PeerLedgerPayload;
-          if (!parsed || !Array.isArray(parsed.accounts)) continue;
-          const resolvedPeerId = sanitizePeerId(parsed.peerId || path.basename(file, ".json"));
-          for (const acc of parsed.accounts) {
-            if (!acc || !Array.isArray(acc.conversations)) continue;
-            if (!matchesPeerAccount(acc, match)) continue;
-            for (const c of acc.conversations) {
-              if (!c || typeof c.conversationId !== "string" || !Array.isArray(c.steps)) continue;
-              conversations.push(c.peerId ? c : { ...c, peerId: resolvedPeerId });
-            }
+        const parsed = readPeerFileCached(file.path, file.sig);
+        if (!parsed) continue;
+        const resolvedPeerId = sanitizePeerId(parsed.peerId || peerFileStem(path.basename(file.path)));
+        for (const acc of parsed.accounts) {
+          if (!acc || !Array.isArray(acc.conversations)) continue;
+          if (!matchesPeerAccount(acc, match)) continue;
+          for (const c of acc.conversations) {
+            if (!c || typeof c.conversationId !== "string" || !Array.isArray(c.steps)) continue;
+            conversations.push(c.peerId ? c : { ...c, peerId: resolvedPeerId });
           }
-        } catch {
-          /* 单个损坏副机文件静默跳过，绝不中断主遥测扫描 */
         }
       }
 

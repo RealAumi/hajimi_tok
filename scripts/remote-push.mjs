@@ -71,7 +71,16 @@ function initRuntime() {
   peerPullState = loadPullState();
 }
 
+const OBJ_SHA1_CACHE = new WeakMap();
+
 function sha1(obj) {
+  if (obj && typeof obj === "object") {
+    const cached = OBJ_SHA1_CACHE.get(obj);
+    if (cached !== undefined) return cached;
+    const h = crypto.createHash("sha1").update(JSON.stringify(obj) ?? "__undefined__").digest("hex");
+    OBJ_SHA1_CACHE.set(obj, h);
+    return h;
+  }
   return crypto.createHash("sha1").update(JSON.stringify(obj) ?? "__undefined__").digest("hex");
 }
 
@@ -253,10 +262,17 @@ async function ackRemoteQuotaRefresh(id, ok, error = "") {
   } catch { /* 忽略确认回执网络波动 */ }
 }
 
-/** 从共享远程看板按会话 Delta Pull 增量拉取其他副机（如公司 Mac）的脱敏账本落盘至 ~/.hamiji-sta/peers */
+function readPeerDiskLedger(filePath) {
+  if (!fs.existsSync(filePath)) return null;
+  const buf = fs.readFileSync(filePath);
+  const raw = buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b ? zlib.gunzipSync(buf) : buf;
+  return JSON.parse(raw.toString("utf8"));
+}
+
+/** 从共享远程看板按会话 Delta Pull 增量拉取其他副机（如公司 Mac）的脱敏账本以 gzip 落盘至 ~/.hamiji-sta/peers */
 async function pullPeerLedgersToLocal(forceFull = false) {
   try {
-    const allFilesPresent = peerPullState.files.every((f) => fs.existsSync(path.join(PEERS_DIR, f)));
+    const allFilesPresent = peerPullState.files.length > 0 && peerPullState.files.every((f) => f.endsWith(".json.gz") && fs.existsSync(path.join(PEERS_DIR, f)));
     const canUseEtag = !forceFull && Boolean(peerPullState.etag) && allFilesPresent;
     const canUseDelta = !forceFull && Boolean(peerPullState.epoch) && peerPullState.seq > 0 && allFilesPresent;
     const qs = canUseDelta ? `?sinceSeq=${peerPullState.seq}&sinceEpoch=${encodeURIComponent(peerPullState.epoch)}` : "";
@@ -292,14 +308,20 @@ async function pullPeerLedgersToLocal(forceFull = false) {
     for (const [rawId, ledger] of Object.entries(peers)) {
       if (!ledger || !Array.isArray(ledger.accounts)) continue;
       const safeId = String(ledger.peerId || rawId).trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48) || "peer";
-      const file = `${safeId}.json`;
+      const file = `${safeId}.json.gz`;
+      const legacyFile = `${safeId}.json`;
       keep.add(file);
       const abs = path.join(PEERS_DIR, file);
+      const legacyAbs = path.join(PEERS_DIR, legacyFile);
       let prevObj = null;
-      if (fs.existsSync(abs)) {
-        try { prevObj = JSON.parse(fs.readFileSync(abs, "utf8")); } catch {}
+      const prevPath = fs.existsSync(abs) ? abs : fs.existsSync(legacyAbs) ? legacyAbs : "";
+      if (prevPath) {
+        try { prevObj = readPeerDiskLedger(prevPath); } catch {}
       }
-      if (prevObj?.revision && ledger.revision && prevObj.revision === ledger.revision) continue;
+      if (prevObj?.revision && ledger.revision && prevObj.revision === ledger.revision && prevPath === abs) {
+        if (fs.existsSync(legacyAbs)) fs.rmSync(legacyAbs, { force: true });
+        continue;
+      }
       let nextLedger;
       if (isDelta) {
         const merged = mergePeerDeltaAccounts(prevObj?.accounts, ledger.accounts);
@@ -313,18 +335,19 @@ async function pullPeerLedgersToLocal(forceFull = false) {
       } else {
         nextLedger = { ...ledger, peerId: safeId };
       }
-      writes.push({ abs, nextLedger });
+      writes.push({ abs, legacyAbs, nextLedger });
     }
 
     let changed = false;
-    for (const { abs, nextLedger } of writes) {
+    for (const { abs, legacyAbs, nextLedger } of writes) {
       const tmp = `${abs}.tmp.${process.pid}.${Date.now()}`;
-      fs.writeFileSync(tmp, JSON.stringify(nextLedger), { mode: 0o600 });
+      fs.writeFileSync(tmp, zlib.gzipSync(JSON.stringify(nextLedger), { level: 1 }), { mode: 0o600 });
       fs.renameSync(tmp, abs);
+      if (fs.existsSync(legacyAbs)) fs.rmSync(legacyAbs, { force: true });
       changed = true;
     }
     for (const name of fs.readdirSync(PEERS_DIR)) {
-      if (name.endsWith(".json") && !keep.has(name)) {
+      if ((name.endsWith(".json") || name.endsWith(".json.gz")) && !keep.has(name)) {
         fs.rmSync(path.join(PEERS_DIR, name), { force: true });
         changed = true;
       }

@@ -1,7 +1,7 @@
 /**
  * Input: node:fs、node:os、node:path、./quotaCycle、../src/lib/cacheTtl 与 ../src/types/telemetry 类型契约。
- * Output: 导出 CachedRawTtl、RAW_TTL_CACHE、getLiveQuotaFileSig、toLocalBucketKeys、stripSteps 与 projectConversationSteps。
- * Pos: 服务端聚合计算辅助层，提供 TTL 缓存引用表、15 分钟日桶键缓存、轻量列表剥离与跨周期单步精确投影（server/aggregatorHelpers.ts）。
+ * Output: 导出 CachedRawTtl、RAW_TTL_CACHE、getLiveQuotaFileSig、toLocalBucketKeys、stripSteps、projectConversationSteps 与 computePrevCycleComparison。
+ * Pos: 服务端聚合计算辅助层，提供 TTL 缓存引用表、15 分钟日桶键缓存、轻量列表剥离、跨周期单步精确投影与紧邻上周期环比汇总（server/aggregatorHelpers.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import fs from "node:fs";
@@ -10,6 +10,7 @@ import path from "node:path";
 import type {
   ConversationDetail,
   ConversationUsageSummary,
+  CycleComparisonSummary,
   StepUsageRecord,
 } from "../src/types/telemetry";
 import {
@@ -146,5 +147,64 @@ export function projectConversationSteps(
     cacheSavedUsd,
     steps: matchedSteps,
     toolUsageCounts,
+  };
+}
+
+const round1 = (v: number): number => Math.round(v * 10) / 10;
+
+function calcDeltaPct(cur: number, prev: number): number | null {
+  if (!Number.isFinite(prev) || prev <= 0) return null;
+  return round1(((cur - prev) / prev) * 100);
+}
+
+/** 计算当前 7d 窗口对比紧邻上一等长窗口的环比汇总（若上一窗口无有效调用返回 undefined） */
+export function computePrevCycleComparison(
+  baseFiltered: ConversationDetail[],
+  modelQuery: string,
+  current: { totalTokens: number; estimatedCostUsd: number; cacheHitRate: number; callCount: number },
+  windowStartIso: string,
+  windowEndIso: string
+): CycleComparisonSummary | undefined {
+  const startMs = Date.parse(windowStartIso);
+  const endMs = Date.parse(windowEndIso);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) return undefined;
+  const spanMs = endMs - startMs;
+  const prevEndMs = startMs;
+  const prevStartMs = startMs - spanMs;
+
+  let prevInput = 0;
+  let prevCache = 0;
+  let prevOutput = 0;
+  let prevCost = 0;
+  let prevCalls = 0;
+  for (const conv of baseFiltered) {
+    const tsList = getStepsTimestampMs(conv.steps);
+    for (let i = 0; i < conv.steps.length; i++) {
+      const ts = tsList[i];
+      if (ts < prevStartMs || ts >= prevEndMs) continue;
+      const st = conv.steps[i];
+      if (modelQuery && !matchesModelQuery(st.modelName, st.modelId, modelQuery)) continue;
+      prevCalls += 1;
+      prevInput += st.inputTokens;
+      prevCache += st.cacheReadTokens;
+      prevOutput += st.outputTokens;
+      prevCost += st.estimatedCostUsd;
+    }
+  }
+  const prevTotalTokens = prevInput + prevCache + prevOutput;
+  if (prevCalls === 0 && prevTotalTokens === 0) return undefined;
+  const prevPrompt = prevInput + prevCache;
+  const prevCacheHitRate = prevPrompt > 0 ? prevCache / prevPrompt : 0;
+  return {
+    prevWindowStart: new Date(prevStartMs).toISOString(),
+    prevWindowEnd: new Date(prevEndMs).toISOString(),
+    prevTotalTokens,
+    prevEstimatedCostUsd: prevCost,
+    prevCacheHitRate,
+    prevCallCount: prevCalls,
+    tokensDeltaPct: calcDeltaPct(current.totalTokens, prevTotalTokens),
+    costDeltaPct: calcDeltaPct(current.estimatedCostUsd, prevCost),
+    cacheHitRateDeltaPp: prevPrompt > 0 ? round1((current.cacheHitRate - prevCacheHitRate) * 100) : null,
+    callsDeltaPct: calcDeltaPct(current.callCount, prevCalls),
   };
 }

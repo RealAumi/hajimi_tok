@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import type { DataSourceInfo, TelemetryProvider } from "../src/types/telemetry";
 import { createCompactHookController, createTelemetryHttpServer, type LiveQuotaRefreshOutcome } from "./app";
 import { createMultiSourceTelemetryService } from "./multiSource";
+import { startQuotaAlertLoop } from "./quotaAlert";
 import { fetchAndCacheRemoteSharedResets, readLiveQuotaSnapshots } from "./resetStore";
 import { discoverLocalDataSources, sanitizeSourceSlug } from "./sources";
 
@@ -732,7 +733,7 @@ function bootstrapServer(): void {
   const refreshLiveQuota = createManualQuotaRefresher();
   const compactHook = createCompactHookController(REPO_ROOT);
   const makeServer = () =>
-    createTelemetryHttpServer(provider, { staticDir: STATIC_DIR, refreshLiveQuota, ...compactHook });
+    createTelemetryHttpServer(provider, { staticDir: STATIC_DIR, refreshLiveQuota, ...compactHook, enableSwr: true });
   const servers: Server[] = [];
 
   const primary = makeServer();
@@ -754,6 +755,7 @@ function bootstrapServer(): void {
   const shutdown = () => {
     stopCompactSelfHeal();
     stopQuotaSync();
+    stopQuotaAlert();
     stopRemoteResets();
     stopAutoUpdate();
     stopBootHook();
@@ -763,6 +765,7 @@ function bootstrapServer(): void {
 
   const stopCompactSelfHeal = startCompactHookSelfHealLoop();
   const stopQuotaSync = startAgyQuotaSyncLoop(provider);
+  const stopQuotaAlert = startQuotaAlertLoop(provider);
   const stopRemoteResets = startRemoteSharedResetsSyncLoop();
   const stopAutoUpdate = startSilentAutoUpdateLoop(shutdown);
   const stopBootHook = scheduleBootPostUpdateHook();

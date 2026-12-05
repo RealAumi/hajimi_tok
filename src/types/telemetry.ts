@@ -353,10 +353,37 @@ export interface LifetimeTokenBreakdown {
   archivedTokens?: number; // 本机已停用/隐藏账号保留计入成就的历史 Token
 }
 
+/** 周期环比摘要（当前 7d 窗口对比紧邻上一 7d 窗口） */
+export interface CycleComparisonSummary {
+  prevWindowStart: string; // 上一对比周期起点 ISO-8601
+  prevWindowEnd: string; // 上一对比周期终点 ISO-8601
+  prevTotalTokens: number; // 上周期总 Token
+  prevEstimatedCostUsd: number; // 上周期等效成本（USD）
+  prevCacheHitRate: number; // 上周期缓存命中率（0 ~ 1）
+  prevCallCount: number; // 上周期 LLM 调用总次数
+  tokensDeltaPct: number | null; // 总 Token 环比增减百分比（上周期为 0 时为 null）
+  costDeltaPct: number | null; // 等效成本环比增减百分比（上周期为 0 时为 null）
+  cacheHitRateDeltaPp: number | null; // 缓存命中率环比百分点变化（如 +2.4 表示 +2.4pp）
+  callsDeltaPct: number | null; // 调用次数环比增减百分比
+}
+
+/** 单台远端副机的同步健康状态摘要 */
+export interface PeerSyncStatus {
+  peerId: string; // 副机唯一标识（如 office-mac）
+  label: string; // 副机展示名称（如 公司 Mac）
+  syncedAt: string; // 最近一次上报时间 ISO-8601
+  ageMs: number; // 距离当前时刻的同步滞后毫秒数
+  status: "online" | "stale" | "offline"; // <=30m 在线 / <=6h 滞后 / >6h 离线
+  conversationCount: number; // 当前同步在窗会话数
+  hasLifetimeBaseline: boolean; // 是否已上报超出明细窗的全历史累计基线
+}
+
 /** /api/summary 返回的完整看板载荷 */
 export interface DashboardSummaryPayload {
   health: DataSourceHealth; // 数据源健康状态
   totals: GlobalKpiTotals; // 顶部核心指标
+  prevCycleComparison?: CycleComparisonSummary; // 当前 7d 周期相对上一 7d 周期的环比指标
+  peerStatuses?: PeerSyncStatus[]; // 远端副机实时同步健康状态清单
   lifetimeTotalTokens?: number; // 全机全账号全历史累计总 Token（含本机、副机与本机停用历史，专供全局成就头像解锁）
   lifetimeBreakdown?: LifetimeTokenBreakdown; // 全机成就累计按本机/同步/停用历史拆解
   quotaWindow?: QuotaCycleInfo; // 当前选中配额池的 5h/7d 周期窗口与预计重置信息

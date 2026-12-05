@@ -1,7 +1,7 @@
 /**
- * Input: 主快照视图对象、增量补丁 payload、筛选参数与目标会话 ID。
- * Output: 导出 formatBeijingTime、applyViewPatch、applyDeltaSnapshot、applySyncLabel、filterSummaryInMemory 与 buildSyntheticConversationDetail。
- * Pos: 远程只读镜像的纯函数快照增量合并、内存筛选与合成详情模块（deploy/remote-board/snapshotOps.mjs）。
+ * Input: 主快照视图对象、增量补丁 payload、副机账本状态、筛选参数与目标会话 ID。
+ * Output: 导出 formatBeijingTime、applyViewPatch、applyDeltaSnapshot、applySyncLabel、filterSummaryInMemory、buildRemotePeerSyncStatuses 与 buildSyntheticConversationDetail。
+ * Pos: 远程只读镜像的纯函数快照增量合并、内存筛选、副机健康状态汇总与合成详情模块（deploy/remote-board/snapshotOps.mjs）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 
@@ -210,4 +210,45 @@ export function buildSyntheticConversationDetail(snap, convId, source) {
     return { ...found, steps, toolUsageCounts: {} };
   }
   return null;
+}
+
+const PEER_ONLINE_MAX_AGE_MS = 30 * 60_000;
+const PEER_STALE_MAX_AGE_MS = 6 * 3_600_000;
+
+/** 从云端 peerStore 状态提取各台副机的同步健康摘要（与本机 peerLedger.ts 保持一致阈值） */
+export function buildRemotePeerSyncStatuses(peerState, nowMs = Date.now()) {
+  const peers = peerState?.peers && typeof peerState.peers === "object" ? Object.values(peerState.peers) : [];
+  if (peers.length === 0) return [];
+  return peers
+    .filter((p) => p && typeof p === "object" && Array.isArray(p.accounts))
+    .map((p) => {
+      const peerId = String(p.peerId || "").trim() || "peer";
+      const syncedAt = typeof p.syncedAt === "string" ? p.syncedAt : "";
+      const syncedMs = Date.parse(syncedAt);
+      const ageMs = Number.isFinite(syncedMs) ? Math.max(0, nowMs - syncedMs) : -1;
+      const status =
+        ageMs >= 0 && ageMs <= PEER_ONLINE_MAX_AGE_MS
+          ? "online"
+          : ageMs >= 0 && ageMs <= PEER_STALE_MAX_AGE_MS
+            ? "stale"
+            : "offline";
+      let conversationCount = 0;
+      let hasLifetimeBaseline = false;
+      for (const acc of p.accounts) {
+        if (Array.isArray(acc?.conversations)) conversationCount += acc.conversations.length;
+        if (Number.isFinite(Number(acc?.lifetimeTotalTokens)) && Number(acc?.lifetimeTotalTokens) > 0) {
+          hasLifetimeBaseline = true;
+        }
+      }
+      return {
+        peerId,
+        label: (typeof p.label === "string" && p.label.trim()) || peerId,
+        syncedAt,
+        ageMs,
+        status,
+        conversationCount,
+        hasLifetimeBaseline,
+      };
+    })
+    .sort((a, b) => a.peerId.localeCompare(b.peerId));
 }

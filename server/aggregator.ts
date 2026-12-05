@@ -10,6 +10,7 @@ import type {
   StepUsageRecord, TelemetryFilterOptions, TelemetryProvider, UsageTimeBucket, WorkspaceUsageBreakdown,
 } from "../src/types/telemetry";
 import {
+  computePrevCycleComparison,
   getLiveQuotaFileSig,
   projectConversationSteps,
   RAW_TTL_CACHE,
@@ -92,7 +93,7 @@ export function createTelemetryService(
     !isolated || serviceOpts.calibrationsPath
       ? createCalibrationStore(serviceOpts.calibrationsPath)
       : null;
-  const SUMMARY_CACHE_TTL_MS = 15_000, SUMMARY_CACHE_MAX = 16;
+  const SUMMARY_CACHE_TTL_MS = 15_000, SUMMARY_CACHE_MAX = 10;
   let cachedScanVersion = -1, lastLiveSyncedSig = "";
   const summaryCache = new Map<string, { payload: DashboardSummaryPayload; expiresAt: number }>();
   const readMergedLiveQuota = (nowMs: number): Record<string, LivePoolQuotaSnapshot> => {
@@ -550,9 +551,18 @@ export function createTelemetryService(
       }
       const allTotalTok = allDetails.reduce((acc, c) => acc + c.totalTokens, 0);
       const allPeerTok = allDetails.reduce((acc, c) => acc + (c.peerId ? c.totalTokens : 0), 0);
+      const prevCycleComparison =
+        quotaWindow &&
+        !quotaWindow.isIdleReset &&
+        (cycleMode === "7d" || cycleMode.startsWith("window:")) &&
+        quotaWindow.windowStart &&
+        quotaWindow.windowEnd
+          ? computePrevCycleComparison(baseFiltered, modelQuery, totals, quotaWindow.windowStart, quotaWindow.windowEnd)
+          : undefined;
       const payload: DashboardSummaryPayload = {
         health,
         totals,
+        ...(prevCycleComparison ? { prevCycleComparison } : {}),
         lifetimeTotalTokens: allTotalTok,
         ...(allPeerTok > 0 ? { lifetimeBreakdown: { localTokens: Math.max(0, allTotalTok - allPeerTok), peerTokens: allPeerTok } } : {}),
         quotaWindow,

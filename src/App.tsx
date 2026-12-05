@@ -646,17 +646,20 @@ export function App() {
             </div>
           ) : summary ? (
             <>
-              {summary.sources && summary.sources.length > 1 && (
+              {((summary.sources && summary.sources.length > 1) ||
+                (summary.peerStatuses && summary.peerStatuses.length > 0)) && (
                 <SourceSwitcherBar
-                  sources={summary.sources}
+                  sources={summary.sources ?? []}
                   activeSource={selectedSource}
                   onSelectSource={handleSelectSource}
+                  peerStatuses={summary.peerStatuses}
                 />
               )}
               <KpiCards
                 key={appliedSource || "all"}
                 activeSource={appliedSource}
                 totals={summary.totals}
+                prevCycleComparison={summary.prevCycleComparison}
                 byModel={summary.byModel}
                 dailyTrend={summary.dailyTrend}
                 callTimeline={summary.callTimeline}

@@ -135,11 +135,13 @@ export function writeDiskAtomic(filePath, buf) {
   }
 }
 
-export async function readGcsObject({ bucket, object, getGcpToken, timeoutMs = 15_000 }) {
+export async function readGcsObject({ bucket, object, getGcpToken, ifGenerationNotMatch = null, timeoutMs = 15_000 }) {
   try {
     const token = await getGcpToken();
-    const url = `https://storage.googleapis.com/storage/v1/b/${encodeURIComponent(bucket)}/o/${encodeURIComponent(object)}?alt=media`;
+    const cond = ifGenerationNotMatch && ifGenerationNotMatch !== "0" ? `&ifGenerationNotMatch=${encodeURIComponent(ifGenerationNotMatch)}` : "";
+    const url = `https://storage.googleapis.com/storage/v1/b/${encodeURIComponent(bucket)}/o/${encodeURIComponent(object)}?alt=media${cond}`;
     const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(timeoutMs) });
+    if (res.status === 304) return { ok: true, notModified: true, empty: false, data: null, generation: ifGenerationNotMatch };
     if (res.status === 404) return { ok: true, empty: true, data: null, generation: "0" };
     if (!res.ok) throw new Error(`GCS read HTTP ${res.status}`);
     const gen = res.headers?.get?.("x-goog-generation") ?? null;
@@ -467,10 +469,10 @@ export function createPeerLedgerStore({
   let writeVersion = 0;
   const withWriteLock = createWriteQueue();
 
-  async function readFromStorage() {
+  async function readFromStorage(useIfNotMatch = false) {
     if (gcsBucket && getGcpToken) {
-      const res = await readGcsObject({ bucket: gcsBucket, object: gcsObject, getGcpToken });
-      if (!res.ok) return res;
+      const res = await readGcsObject({ bucket: gcsBucket, object: gcsObject, getGcpToken, ifGenerationNotMatch: useIfNotMatch && ready ? gcsGeneration : null });
+      if (!res.ok || res.notModified) return res;
       if (res.empty) return { ok: true, empty: true, data: null, generation: res.generation ?? "0" };
       if (!isValidPeerStoreData(res.data)) {
         console.error("[mitok-peer] Invalid peer store schema from GCS");
@@ -504,23 +506,15 @@ export function createPeerLedgerStore({
     return writeDiskAtomic(diskFile, encoded.gzBuf);
   }
 
-  function refreshFromStorage(bypassInFlight = false) {
+  function refreshFromStorage(bypassInFlight = false, useIfNotMatch = false) {
     if (!bypassInFlight && loadingPromise) return loadingPromise;
     const startVer = writeVersion;
-    const p = readFromStorage()
+    const p = readFromStorage(useIfNotMatch)
       .then((res) => {
         if (res.ok && startVer === writeVersion) {
-          if (res.empty) {
-            cache = ensureStateShape({}, cache.epoch);
-            if (res.generation != null) gcsGeneration = res.generation;
-            ready = true;
-            loadedAt = Date.now();
-          } else if (isValidPeerStoreData(res.data)) {
-            cache = ensureStateShape(res.data, cache.epoch);
-            if (res.generation != null) gcsGeneration = res.generation;
-            ready = true;
-            loadedAt = Date.now();
-          }
+          if (res.notModified) { loadedAt = Date.now(); }
+          else if (res.empty) { cache = ensureStateShape({}, cache.epoch); if (res.generation != null) gcsGeneration = res.generation; ready = true; loadedAt = Date.now(); }
+          else if (isValidPeerStoreData(res.data)) { cache = ensureStateShape(res.data, cache.epoch); if (res.generation != null) gcsGeneration = res.generation; ready = true; loadedAt = Date.now(); }
         }
         return { ok: res.ok, state: cache };
       })
@@ -532,7 +526,7 @@ export function createPeerLedgerStore({
   async function getUnlocked(forceRefresh = false) {
     // Cloud Run 按请求计费会在响应结束后冻结 CPU，必须在请求内 await GCS 读取，避免悬空后台 Promise 超时污染空缓存
     if (!ready || forceRefresh || (gcsBucket && Date.now() - loadedAt > PEER_TTL_MS)) {
-      return (await refreshFromStorage(false)).state;
+      return (await refreshFromStorage(false, !forceRefresh && ready)).state;
     }
     return cache;
   }

@@ -1,15 +1,22 @@
 /**
- * Input: React 状态与记忆化钩子、ConversationUsageSummary 类型、@/lib/format 与 @/lib/cacheTtl 工具、@/lib/conversationGroups 分组器、ConversationDesktopTable、ConversationMobileList 与 @/components/ui 基础组件。
- * Output: 导出 ConversationExplorer 响应式主会话聚合列表容器（含极简图标筛选、Swarm/Orchestrator 模式对比快筛条、搜索、移动端排序条与分页展开）及 groupByMainConversation。
+ * Input: React 状态与记忆化钩子、ConversationUsageSummary 类型、@/lib/format、@/lib/cacheTtl 与 @/lib/exportTelemetry 工具、@/lib/conversationGroups 分组器、ConversationDesktopTable、ConversationMobileList 与 @/components/ui 基础组件。
+ * Output: 导出 ConversationExplorer 响应式主会话聚合列表容器（含极简图标筛选、低缓存/超 400K 异常快筛、CSV/JSON 一键导出、Swarm/Orchestrator 模式对比快筛条、搜索、移动端排序条与分页展开）及 groupByMainConversation。
  * Pos: 主会话级 Token 汇总、同线程运行与子代理折叠展开及单步详情钻取核心调度容器（src/components/ConversationExplorer.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { Archive, ArrowDown, ArrowUp, Flame, Network, RotateCcw, Search, Workflow, X } from "lucide-react";
+import { Archive, ArrowDown, ArrowUp, Download, Flame, Gauge, Network, RotateCcw, Search, TrendingDown, Workflow, X } from "lucide-react";
 import type { ConversationUsageSummary } from "@/types/telemetry";
 import { formatPercent, formatTokens, formatUsd, readStoredJson, writeStoredJson } from "@/lib/format";
 import { groupByMainConversation, type MainConversationGroup } from "@/lib/conversationGroups";
 import { resolveLiveCacheWarmth } from "@/lib/cacheTtl";
+import {
+  buildExportFilename,
+  resolveGroupPeakContext,
+  serializeGroupsToCsv,
+  serializeGroupsToJson,
+  triggerTextDownload,
+} from "@/lib/exportTelemetry";
 import { ConversationDesktopTable } from "@/components/ConversationDesktopTable";
 import {
   ConversationMobileList,
@@ -24,6 +31,9 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 export { groupByMainConversation, type MainConversationGroup };
 
 const INITIAL_VISIBLE_ROWS = 30; // 首屏默认渲染主会话条数，降低移动端与长列表 DOM 压力
+const LOW_CACHE_HIT_THRESHOLD = 0.6; // 低缓存异常快筛阈值（<60%）
+const LOW_CACHE_MIN_PROMPT_TOKENS = 10_000; // 低缓存异常快筛最小提示词基线，避免极短寒暄误报
+const OVER_400K_CONTEXT_THRESHOLD = 400_000; // 超 400K 上下文快筛阈值（对齐压缩提醒线）
 
 const MOBILE_SORT_OPTIONS: ReadonlyArray<{ key: ConversationSortKey; label: string }> = [
   { key: "recent", label: "活跃" },
@@ -84,6 +94,10 @@ export const ConversationExplorer = memo(function ConversationExplorer({
   );
   const [includeArchived, setIncludeArchived] = useState(initPrefs.includeArchived ?? true);
   const [onlyWarm, setOnlyWarm] = useState(initPrefs.onlyWarm ?? false);
+  const [onlyLowCache, setOnlyLowCache] = useState(false);
+  const [onlyOver400k, setOnlyOver400k] = useState(false);
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const exportMenuRef = useRef<HTMLDivElement | null>(null);
   const [expandedRootIds, setExpandedRootIds] = useState<Set<string>>(() => new Set());
   const [expandedAllChildrenIds, setExpandedAllChildrenIds] = useState<Set<string>>(
     () => new Set()
@@ -116,6 +130,25 @@ export const ConversationExplorer = memo(function ConversationExplorer({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
+
+  // 0.2. 导出菜单点击外部或按 Esc 自动收起
+  useEffect(() => {
+    if (!exportMenuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (exportMenuRef.current && !exportMenuRef.current.contains(e.target as Node)) {
+        setExportMenuOpen(false);
+      }
+    };
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setExportMenuOpen(false);
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onEsc);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onEsc);
+    };
+  }, [exportMenuOpen]);
 
   // 1.1. 归并子代理与同线程运行，计算当前仍热集合、筛选排序与消耗占比上限
   const [nowTick, setNowTick] = useState(() => Date.now());
@@ -165,12 +198,33 @@ export const ConversationExplorer = memo(function ConversationExplorer({
     return ids;
   }, [allGroups, nowTick]);
 
+  const { lowCacheGroupIds, over400kGroupIds } = useMemo(() => {
+    const lowIds = new Set<string>();
+    const fatIds = new Set<string>();
+    for (const g of allGroups) {
+      const promptSum = g.rolledInputTokens + g.rolledCacheReadTokens;
+      if (
+        g.rolledCallCount >= 2 &&
+        promptSum >= LOW_CACHE_MIN_PROMPT_TOKENS &&
+        g.rolledCacheHitRate < LOW_CACHE_HIT_THRESHOLD
+      ) {
+        lowIds.add(g.root.conversationId);
+      }
+      if (resolveGroupPeakContext(g) >= OVER_400K_CONTEXT_THRESHOLD) {
+        fatIds.add(g.root.conversationId);
+      }
+    }
+    return { lowCacheGroupIds: lowIds, over400kGroupIds: fatIds };
+  }, [allGroups]);
+
   const baseGroups = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return allGroups.filter((g) => {
       const c = g.root;
       if (!includeArchived && c.archived) return false;
       if (onlyWarm && !warmGroupIds.has(c.conversationId)) return false;
+      if (onlyLowCache && !lowCacheGroupIds.has(c.conversationId)) return false;
+      if (onlyOver400k && !over400kGroupIds.has(c.conversationId)) return false;
       if (selectedWorkspace && c.workspaceName !== selectedWorkspace) return false;
       if (!q) return true;
       const inRoot =
@@ -189,7 +243,18 @@ export const ConversationExplorer = memo(function ConversationExplorer({
       );
       return inRoot || inChild;
     });
-  }, [allGroups, includeArchived, onlyWarm, warmGroupIds, selectedWorkspace, searchQuery]);
+  }, [
+    allGroups,
+    includeArchived,
+    onlyWarm,
+    onlyLowCache,
+    onlyOver400k,
+    warmGroupIds,
+    lowCacheGroupIds,
+    over400kGroupIds,
+    selectedWorkspace,
+    searchQuery,
+  ]);
 
   // 1.2. 汇总 Swarm / Orchestrator / 普通会话横向对比（基于模式筛选前集合，便于点击对比切换）
   const modeBreakdown = useMemo(() => {
@@ -254,7 +319,14 @@ export const ConversationExplorer = memo(function ConversationExplorer({
   const visibleGroups = showAllRows ? filteredGroups : filteredGroups.slice(0, INITIAL_VISIBLE_ROWS);
   const hiddenRowCount = Math.max(0, filteredGroups.length - visibleGroups.length);
   const hasActiveFilter = Boolean(
-    searchQuery.trim() || selectedWorkspace || selectedModel || !includeArchived || onlyWarm || modeFilter !== "all"
+    searchQuery.trim() ||
+      selectedWorkspace ||
+      selectedModel ||
+      !includeArchived ||
+      onlyWarm ||
+      onlyLowCache ||
+      onlyOver400k ||
+      modeFilter !== "all"
   );
 
   const toggleExpand = (rootId: string) => {
@@ -281,6 +353,34 @@ export const ConversationExplorer = memo(function ConversationExplorer({
     onModelChange("");
     setIncludeArchived(true);
     setOnlyWarm(false);
+    setOnlyLowCache(false);
+    setOnlyOver400k(false);
+  };
+
+  const handleExport = (format: "csv" | "json") => {
+    setExportMenuOpen(false);
+    if (filteredGroups.length === 0) return;
+    if (format === "csv") {
+      triggerTextDownload(
+        buildExportFilename("csv"),
+        serializeGroupsToCsv(filteredGroups),
+        "text/csv;charset=utf-8"
+      );
+      return;
+    }
+    triggerTextDownload(
+      buildExportFilename("json"),
+      serializeGroupsToJson(filteredGroups, {
+        workspace: selectedWorkspace || undefined,
+        model: selectedModel || undefined,
+        search: searchQuery.trim() || undefined,
+        onlyWarm,
+        onlyLowCache,
+        onlyOver400k,
+        modeFilter,
+      }),
+      "application/json;charset=utf-8"
+    );
   };
 
   return (
@@ -311,7 +411,7 @@ export const ConversationExplorer = memo(function ConversationExplorer({
             )}
           </div>
 
-          <div className="flex shrink-0 items-center gap-1.5">
+          <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
             <Tooltip>
               <TooltipTrigger asChild>
                 <button
@@ -319,7 +419,7 @@ export const ConversationExplorer = memo(function ConversationExplorer({
                   onClick={() => setOnlyWarm((v) => !v)}
                   aria-pressed={onlyWarm}
                   aria-label={`仅看缓存仍热会话（当前 ${warmGroupIds.size} 条）`}
-                  className={`inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border px-2 text-xs tabular-nums transition-colors ${
+                  className={`inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border px-1.5 text-xs tabular-nums transition-colors sm:px-2 ${
                     onlyWarm
                       ? "border-emerald-500/45 bg-emerald-500/12 font-semibold text-emerald-700 dark:text-emerald-300"
                       : "border-[var(--theme-border)] bg-[var(--theme-surface-solid)] text-[var(--theme-text-muted)] hover:border-[var(--theme-border-strong)] hover:text-[var(--theme-text)]"
@@ -343,6 +443,68 @@ export const ConversationExplorer = memo(function ConversationExplorer({
               </TooltipContent>
             </Tooltip>
 
+            {(lowCacheGroupIds.size > 0 || onlyLowCache) && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button
+                    type="button"
+                    onClick={() => setOnlyLowCache((v) => !v)}
+                    aria-pressed={onlyLowCache}
+                    aria-label={`仅看低缓存异常会话（命中率 <60%，当前 ${lowCacheGroupIds.size} 条）`}
+                    className={`inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border px-1.5 text-xs tabular-nums transition-colors sm:px-2 ${
+                      onlyLowCache
+                        ? "border-rose-500/45 bg-rose-500/12 font-semibold text-rose-700 dark:text-rose-300"
+                        : "border-[var(--theme-border)] bg-[var(--theme-surface-solid)] text-[var(--theme-text-muted)] hover:border-[var(--theme-border-strong)] hover:text-[var(--theme-text)]"
+                    }`}
+                  >
+                    <TrendingDown
+                      className={`size-3.5 ${
+                        onlyLowCache ? "text-rose-600 dark:text-rose-400" : "text-amber-600/85 dark:text-amber-400/85"
+                      }`}
+                      strokeWidth={onlyLowCache ? 2.4 : 1.75}
+                    />
+                    <span className="font-mono text-[11px]">{lowCacheGroupIds.size}</span>
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent>
+                  {onlyLowCache
+                    ? "正在仅显示低缓存会话（命中率 <60%）"
+                    : `低缓存元凶快筛（命中率 <60% · ${lowCacheGroupIds.size} 条）`}
+                </TooltipContent>
+              </Tooltip>
+            )}
+
+            {(over400kGroupIds.size > 0 || onlyOver400k) && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button
+                    type="button"
+                    onClick={() => setOnlyOver400k((v) => !v)}
+                    aria-pressed={onlyOver400k}
+                    aria-label={`仅看超 400K 上下文会话（当前 ${over400kGroupIds.size} 条）`}
+                    className={`inline-flex h-8 cursor-pointer items-center gap-1 rounded-lg border px-1.5 text-xs tabular-nums transition-colors sm:px-2 ${
+                      onlyOver400k
+                        ? "border-amber-500/50 bg-amber-500/12 font-semibold text-amber-700 dark:text-amber-300"
+                        : "border-[var(--theme-border)] bg-[var(--theme-surface-solid)] text-[var(--theme-text-muted)] hover:border-[var(--theme-border-strong)] hover:text-[var(--theme-text)]"
+                    }`}
+                  >
+                    <Gauge
+                      className={`size-3.5 ${
+                        onlyOver400k ? "text-amber-600 dark:text-amber-400" : ""
+                      }`}
+                      strokeWidth={onlyOver400k ? 2.4 : 1.75}
+                    />
+                    <span className="font-mono text-[11px]">{over400kGroupIds.size}</span>
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent>
+                  {onlyOver400k
+                    ? "正在仅显示峰值上下文 >=400K 会话"
+                    : `峰值上下文 >=400K 快筛（${over400kGroupIds.size} 条）`}
+                </TooltipContent>
+              </Tooltip>
+            )}
+
             <Tooltip>
               <TooltipTrigger asChild>
                 <button
@@ -363,6 +525,55 @@ export const ConversationExplorer = memo(function ConversationExplorer({
                 {includeArchived ? "已含归档（点击隐藏）" : "已隐藏归档（点击恢复显示）"}
               </TooltipContent>
             </Tooltip>
+
+            <div ref={exportMenuRef} className="relative">
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button
+                    type="button"
+                    disabled={filteredGroups.length === 0}
+                    onClick={() => setExportMenuOpen((v) => !v)}
+                    aria-expanded={exportMenuOpen}
+                    aria-haspopup="menu"
+                    aria-label="导出当前筛选会话为 CSV 或 JSON"
+                    className={`inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-lg border transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                      exportMenuOpen
+                        ? "theme-accent-pill"
+                        : "border-[var(--theme-border)] bg-[var(--theme-surface-solid)] text-[var(--theme-text-muted)] hover:border-[var(--theme-border-strong)] hover:text-[var(--theme-text)]"
+                    }`}
+                  >
+                    <Download className="size-3.5" strokeWidth={exportMenuOpen ? 2.3 : 1.75} />
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent>导出当前筛选结果（CSV / JSON）</TooltipContent>
+              </Tooltip>
+              {exportMenuOpen && (
+                <div
+                  role="menu"
+                  aria-label="导出格式选择"
+                  className="absolute right-0 z-30 mt-1.5 flex w-28 flex-col rounded-lg border border-[var(--theme-border)] bg-[var(--theme-surface-solid)] p-1 shadow-lg"
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => handleExport("csv")}
+                    className="flex cursor-pointer items-center justify-between rounded-md px-2.5 py-1.5 text-left font-mono text-[11px] text-[var(--theme-text)] transition-colors hover:bg-[var(--theme-surface-elevated)]"
+                  >
+                    <span>CSV</span>
+                    <span className="text-[10px] text-[var(--theme-text-muted)]">Excel</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => handleExport("json")}
+                    className="flex cursor-pointer items-center justify-between rounded-md px-2.5 py-1.5 text-left font-mono text-[11px] text-[var(--theme-text)] transition-colors hover:bg-[var(--theme-surface-elevated)]"
+                  >
+                    <span>JSON</span>
+                    <span className="text-[10px] text-[var(--theme-text-muted)]">原始</span>
+                  </button>
+                </div>
+              )}
+            </div>
 
             {hasActiveFilter && (
               <Tooltip>

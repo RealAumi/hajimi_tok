@@ -1,13 +1,14 @@
 /**
- * Input: DataSourceInfo 与 SourcePoolQuotaBadge 类型、@/lib/format 格式化工具、@/components/ui/tooltip 与 lucide-react 图标。
- * Output: 导出 SourceSwitcherBar 紧凑单行分段式多账号/多数据源切换指令条组件（以 Google / Claude 品牌图标直览 7d 周剩余配额，悬浮查看明细）。
- * Pos: 看板顶部紧凑账号切换层，仅在发现 >=2 个本地数据源（如 T3 Code 多账号 + 原生目录）时渲染，释放首屏核心图表空间（src/components/SourceSwitcherBar.tsx）。
+ * Input: DataSourceInfo、SourcePoolQuotaBadge 与 PeerSyncStatus 类型、@/lib/format 与 @/lib/quotaForecast 格式化工具、@/components/ui/tooltip 与 lucide-react 图标。
+ * Output: 导出 SourceSwitcherBar 紧凑单行分段式多账号/多数据源切换与远端副机同步健康指示条组件。
+ * Pos: 看板顶部紧凑账号与副机状态条层（src/components/SourceSwitcherBar.tsx），支持多账号切换与单账号下的远端副机健康度轻提示。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { memo } from "react";
-import { Layers, Monitor, Users } from "lucide-react";
-import type { DataSourceInfo, SourcePoolQuotaBadge } from "@/types/telemetry";
+import { CloudDownload, Layers, Monitor, Users } from "lucide-react";
+import type { DataSourceInfo, PeerSyncStatus, SourcePoolQuotaBadge } from "@/types/telemetry";
 import { formatDateTime, formatPercent, formatTokens, formatUsd } from "@/lib/format";
+import { formatPeerAgeShort } from "@/lib/quotaForecast";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
 /** SourceSwitcherBar 组件入参 */
@@ -15,6 +16,7 @@ export interface SourceSwitcherBarProps {
   sources: DataSourceInfo[]; // 本机发现的全部数据源及各自当前筛选下的消耗
   activeSource: string; // 当前选中源 ID（"all" 或具体 sourceId）
   onSelectSource: (sourceId: string) => void; // 切换数据源回调
+  peerStatuses?: PeerSyncStatus[]; // 可选：远端副机实时同步健康状态清单
 }
 
 /** 将周剩余百分比格式化为紧凑文本（整数去 .0，小数保留 1 位） */
@@ -97,18 +99,74 @@ function InlineQuotaBadge({
   );
 }
 
+/** 单个远端副机实时同步健康指示徽标（状态点 + 设备名 + 滞后时长，详情收进 Tooltip） */
+function PeerStatusChip({ peer }: { peer: PeerSyncStatus }) {
+  const dotCls =
+    peer.status === "online"
+      ? "bg-emerald-500"
+      : peer.status === "stale"
+        ? "bg-amber-500"
+        : "bg-slate-400 dark:bg-slate-500";
+  const statusText =
+    peer.status === "online" ? "在线" : peer.status === "stale" ? "同步滞后" : "离线";
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <span className="inline-flex h-7 max-w-full cursor-default items-center gap-1.5 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-surface-solid)] px-2 font-mono text-[10.5px] text-[var(--theme-text-secondary)] tabular-nums">
+          <span className={`size-1.5 shrink-0 rounded-full ${dotCls}`} />
+          <CloudDownload className="size-3 shrink-0 text-[var(--theme-text-muted)]" strokeWidth={1.8} />
+          <span className="max-w-[96px] truncate font-sans text-[11px] font-medium text-[var(--theme-text)]">
+            {peer.label}
+          </span>
+          <span className="shrink-0 text-[10px] text-[var(--theme-text-muted)]">
+            {formatPeerAgeShort(peer.ageMs)}
+          </span>
+        </span>
+      </TooltipTrigger>
+      <TooltipContent className="space-y-1 p-2.5 text-[11px] tabular-nums">
+        <div className="flex items-center justify-between gap-4 font-semibold">
+          <span>{peer.label}（{peer.peerId}）</span>
+          <span className="font-mono text-[10px] opacity-80">{statusText}</span>
+        </div>
+        <div className="font-mono text-[10.5px]">
+          最近同步：{peer.syncedAt ? formatDateTime(peer.syncedAt) : "未知"}（{formatPeerAgeShort(peer.ageMs)}）
+        </div>
+        <div className="text-[10.5px] opacity-85">
+          在窗会话 {peer.conversationCount} 条 ·{" "}
+          {peer.hasLifetimeBaseline ? "已同步全历史基线" : "待补充全历史基线（副机拉最新代码推一次即可）"}
+        </div>
+      </TooltipContent>
+    </Tooltip>
+  );
+}
+
 /**
- * 职责：渲染单行高密度的多账号分段切换指令条，替代笨重的大号账号卡片，避免与下方 KPI 指标条重复并释放首屏垂直空间。
- * 思路：1) 顶部单行圆角轨容器承载「全部账号」与各独立账号分段按钮；2) 每个账号段展示激活点、标签、类型标识、费用与迷你周剩百分比，完整明细收进 Tooltip 悬浮提示；3) 右侧收纳合并视图说明提示。
- * 参数：props — sources 数据源清单、activeSource 当前选中项、onSelectSource 切换回调。
- * 返回值：紧凑单行账号切换条节点（单源时返回 null）。
+ * 职责：渲染单行高密度的多账号分段切换指令条与副机健康指示器，释放首屏垂直空间。
+ * 参数：props — sources 数据源清单、activeSource 当前选中项、onSelectSource 切换回调与可选 peerStatuses 副机状态。
+ * 返回值：紧凑单行账号/副机状态条节点（单源且无副机时返回 null）。
  */
 export const SourceSwitcherBar = memo(function SourceSwitcherBar({
   sources,
   activeSource,
   onSelectSource,
+  peerStatuses = [],
 }: SourceSwitcherBarProps) {
-  if (!sources || sources.length <= 1) return null;
+  const hasMultiSources = Boolean(sources && sources.length > 1);
+  const hasPeers = peerStatuses.length > 0;
+  if (!hasMultiSources && !hasPeers) return null;
+
+  if (!hasMultiSources) {
+    return (
+      <section
+        aria-label="远端副机同步状态"
+        className="flex flex-wrap items-center justify-end gap-1.5"
+      >
+        {peerStatuses.map((p) => (
+          <PeerStatusChip key={p.peerId} peer={p} />
+        ))}
+      </section>
+    );
+  }
 
   const allCostUsd = sources.reduce((sum, s) => sum + s.estimatedCostUsd, 0);
   const allTokens = sources.reduce((sum, s) => sum + s.totalTokens, 0);
@@ -260,6 +318,13 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
           );
         })}
       </div>
+      {hasPeers && (
+        <div className="flex flex-wrap items-center gap-1.5 sm:justify-end">
+          {peerStatuses.map((p) => (
+            <PeerStatusChip key={p.peerId} peer={p} />
+          ))}
+        </div>
+      )}
     </section>
   );
 });
