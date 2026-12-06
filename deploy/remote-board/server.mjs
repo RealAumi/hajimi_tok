@@ -12,7 +12,7 @@ import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { buildEmptyPeerViewShell, createPeerLedgerStore, findPeerConversationDetail, handlePeerLedgerRoute, mergePeerLedgersIntoSources, mergePeerLedgersIntoSummary } from "./peerMerge.mjs";
 import { createAuthLimiter, createWriteQueue, decodeJsonBody, encodeStorageJson, fetchGcsGeneration, gunzipSafe, parseCookies, readBody, readGcsObject, safeDecodeSegment, writeDiskAtomic, writeGcsObject } from "./peerStore.mjs";
-import { applyDeltaSnapshot, applySyncLabel, buildRemotePeerSyncStatuses, buildSyntheticConversationDetail, filterSummaryInMemory, formatBeijingTime } from "./snapshotOps.mjs";
+import { applyDeltaSnapshot, applySyncLabel, buildRemotePeerSyncStatuses, buildSyntheticConversationDetail, filterSummaryInMemory, formatBeijingTime, parseSealedWindowBounds, resolveSummaryViewKey, stampFullViewRevs } from "./snapshotOps.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 8080);
@@ -30,7 +30,7 @@ const rawCookieName = String(process.env.COOKIE_NAME || "mitok_auth").trim();
 const COOKIE_NAME = /^[A-Za-z0-9_-]{1,64}$/.test(rawCookieName) ? rawCookieName : "mitok_auth";
 const COOKIE_MAX_AGE = 90 * 24 * 3600;
 const MAX_BODY_BYTES = 12 * 1024 * 1024;
-const REMOTE_REFRESH_TTL_MS = 90_000;
+const REMOTE_REFRESH_TTL_MS = 120_000;
 
 if (!VIEW_PASSWORD || !PUSH_TOKEN) {
   console.error("[mitok-remote] Missing required env vars: VIEW_PASSWORD and PUSH_TOKEN.");
@@ -49,7 +49,7 @@ const PWA_HEAD_INJECT = `    <meta name="robots" content="noindex, nofollow" />
     <meta name="apple-mobile-web-app-title" content="MiTok" />
     <link rel="manifest" href="/manifest.json" />`;
 
-const SW_BOOT_SCRIPT = `<script>(function(){if("serviceWorker"in navigator){navigator.serviceWorker.register("/sw.js",{updateViaCache:"none"}).catch(function(){});}var f=window.fetch;if(typeof f==="function"){window.fetch=function(){return f.apply(this,arguments).then(function(r){if(r&&r.status===401&&"caches"in window){caches.keys().then(function(ks){ks.forEach(function(k){if(k.indexOf("mitok-shell-")===0)caches.delete(k);});}).catch(function(){});}return r;});};}})();</script>`;
+const SW_BOOT_SCRIPT = `<script>(function(){if("serviceWorker"in navigator){navigator.serviceWorker.register("/sw.js",{updateViaCache:"none"}).catch(function(){});}var f=window.fetch;if(typeof f==="function"){window.fetch=function(){return f.apply(this,arguments).then(function(r){if(r&&r.status===401&&"caches"in window){caches.keys().then(function(ks){ks.forEach(function(k){if(k.indexOf("mitok-shell-")===0||k.indexOf("mitok-history-")===0)caches.delete(k);});}).catch(function(){});}return r;});};}})();</script>`;
 
 const APP_HTML_HEAD = RAW_DIST_HTML.includes("<title>MiTok</title>")
   ? RAW_DIST_HTML.replace("<title>MiTok</title>", `<title>MiTok</title>\n${PWA_HEAD_INJECT}`)
@@ -176,7 +176,7 @@ function refreshSnapshotFromStorage(bypassInFlight = false, useIfNotMatch = fals
         if (res.notModified) {
           snapshotLoadedAt = Date.now();
         } else if (res.data) {
-          snapshotCache = res.data;
+          snapshotCache = res.data.viewRevs ? res.data : stampFullViewRevs(res.data);
           snapshotGeneration = res.generation;
           snapshotLoadedAt = Date.now();
         } else if (res.empty) {
@@ -192,8 +192,8 @@ function refreshSnapshotFromStorage(bypassInFlight = false, useIfNotMatch = fals
   return p;
 }
 
-async function getSnapshot(forceRefresh = false) {
-  if (!snapshotCache || forceRefresh || (GCS_BUCKET && Date.now() - snapshotLoadedAt > REMOTE_REFRESH_TTL_MS)) {
+async function getSnapshot(forceRefresh = false, allowStale = false) {
+  if (!snapshotCache || forceRefresh || (!allowStale && GCS_BUCKET && Date.now() - snapshotLoadedAt > REMOTE_REFRESH_TTL_MS)) {
     return refreshSnapshotFromStorage(false, !forceRefresh && Boolean(snapshotCache));
   }
   return snapshotCache;
@@ -214,12 +214,15 @@ function sendJson(res, status, obj, req = null, extraHeaders = {}) {
 
 function sendCachedSummary(res, key, bypass, computeFn, req, extraHeaders) {
   let entry = bypass ? null : summaryRespCache.get(key);
-  if (!entry) {
+  if (entry) {
+    summaryRespCache.delete(key);
+    summaryRespCache.set(key, entry);
+  } else {
     const val = computeFn();
     if (!val) return false;
     const body = JSON.stringify(val);
     entry = { body, gz: body.length >= 4096 ? zlib.gzipSync(body, { level: 3 }) : null };
-    if (summaryRespCache.size >= 32) summaryRespCache.delete(summaryRespCache.keys().next().value);
+    if (summaryRespCache.size >= 128) summaryRespCache.delete(summaryRespCache.keys().next().value);
     summaryRespCache.set(key, entry);
   }
   const useGz = Boolean(entry.gz && /\bgzip\b/i.test(String(req?.headers?.["accept-encoding"] || "")));
@@ -429,6 +432,7 @@ const server = http.createServer(async (req, res) => {
             }
             nextSnap = { ...payload, revision: payload.revision || crypto.randomBytes(8).toString("hex"), receivedAt: new Date().toISOString() };
             applySyncLabel(nextSnap);
+            stampFullViewRevs(nextSnap);
           }
           const encoded = encodeStorageJson(nextSnap);
           if (!encoded.ok) return { status: 413, body: { ok: false, persisted: false, error: encoded.error } };
@@ -554,11 +558,6 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === "/api/summary" && req.method === "GET") {
-      const [snap, peerState] = await Promise.all([getSnapshot(forceRefresh), peerStore.get(forceRefresh)]);
-      if (!snap?.summaries) {
-        sendJson(res, 503, { error: "等待本机端首次同步数据，请几秒后刷新" }, req);
-        return;
-      }
       const cycle = (url.searchParams.get("cycle") || "7d").trim() || "7d";
       const model = (url.searchParams.get("model") || "").trim();
       const workspace = (url.searchParams.get("workspace") || "").trim();
@@ -566,8 +565,29 @@ const server = http.createServer(async (req, res) => {
       const includeArchived = url.searchParams.get("includeArchived") !== "false";
       const rawLimit = url.searchParams.get("nodeLimit");
       const nodeLimit = rawLimit !== null && rawLimit !== "" ? Number(rawLimit) : NaN;
+      const isSealedHistory = parseSealedWindowBounds(cycle).isSealed;
 
-      const etagKey = `${snap.revision || snap.syncedAt || ""}|${peerState?.revision || ""}|${Math.floor((Date.now() + 28_800_000) / 86_400_000)}|${sourceParam}|${cycle}|${model}|${workspace}|${search}|${includeArchived}|${rawLimit || ""}`;
+      let [snap, peerState] = await Promise.all([
+        getSnapshot(forceRefresh, !forceRefresh && isSealedHistory),
+        peerStore.get(forceRefresh, !forceRefresh && isSealedHistory),
+      ]);
+      if (!snap?.summaries) {
+        sendJson(res, 503, { error: "等待本机端首次同步数据，请几秒后刷新" }, req);
+        return;
+      }
+      let matchedKey = resolveSummaryViewKey(snap.summaries, sourceParam, cycle, model);
+      if (isSealedHistory && !forceRefresh && matchedKey && !matchedKey.includes(`|${cycle}|`) && GCS_BUCKET && Date.now() - snapshotLoadedAt > REMOTE_REFRESH_TTL_MS) {
+        snap = await getSnapshot(false, false);
+        matchedKey = snap?.summaries ? resolveSummaryViewKey(snap.summaries, sourceParam, cycle, model) : null;
+      }
+      if (!matchedKey) {
+        sendJson(res, 404, { error: "Summary view not found" }, req);
+        return;
+      }
+      const templateBase = snap.summaries[matchedKey];
+      const viewRev = snap.viewRevs?.[matchedKey] || snap.revision || snap.syncedAt || "";
+      const dayBucket = isSealedHistory ? "sealed" : String(Math.floor((Date.now() + 28_800_000) / 86_400_000));
+      const etagKey = `${matchedKey}|${viewRev}|${snap.sourcesRev || ""}|${peerState?.revision || ""}|${dayBucket}|${sourceParam}|${cycle}|${model}|${workspace}|${search}|${includeArchived}|${rawLimit || ""}`;
       const etag = `W/"${crypto.createHash("sha1").update(etagKey).digest("hex").slice(0, 16)}"`;
       if (!forceRefresh && req.headers["if-none-match"] === etag) {
         res.writeHead(304, { ETag: etag, "Cache-Control": "no-store", "X-Hamiji-Build": BUILD_ID });
@@ -576,11 +596,6 @@ const server = http.createServer(async (req, res) => {
       }
 
       const served = sendCachedSummary(res, etagKey, forceRefresh, () => {
-        const templateBase =
-          snap.summaries[`${sourceParam}|${cycle}|${model}`] || snap.summaries[`${sourceParam}|${cycle}|`] ||
-          snap.summaries[`${sourceParam}|7d|${model}`] || snap.summaries[`${sourceParam}|7d|`] ||
-          snap.summaries[`all|${cycle}|${model}`] || snap.summaries[`all|${cycle}|`] || snap.summaries["all|7d|"];
-        if (!templateBase) return null;
         const effSource = sourceParam === "all" || sourceParam.startsWith("peer:") || snap.summaries[`${sourceParam}|${cycle}|${model}`] || snap.summaries[`${sourceParam}|7d|`] ? sourceParam : "all";
         const syncLabel = `远程只读镜像 · 同步于 ${formatBeijingTime(snap.syncedAt || snap.receivedAt)}`;
         const filterSources =

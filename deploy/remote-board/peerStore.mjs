@@ -9,7 +9,7 @@ import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
 
-const PEER_TTL_MS = 60_000;
+const PEER_TTL_MS = 120_000;
 export const MAX_NETWORK_GUNZIP_BYTES = 64 * 1024 * 1024;
 export const MAX_STORAGE_JSON_BYTES = 128 * 1024 * 1024;
 
@@ -523,9 +523,9 @@ export function createPeerLedgerStore({
     return p;
   }
 
-  async function getUnlocked(forceRefresh = false) {
-    // Cloud Run 按请求计费会在响应结束后冻结 CPU，必须在请求内 await GCS 读取，避免悬空后台 Promise 超时污染空缓存
-    if (!ready || forceRefresh || (gcsBucket && Date.now() - loadedAt > PEER_TTL_MS)) {
+  async function getUnlocked(forceRefresh = false, allowStale = false) {
+    // Cloud Run 按请求计费会在响应结束后冻结 CPU，必须在请求内 await GCS 读取；已封板历史视图允许直接复用内存热缓存
+    if (!ready || forceRefresh || (!allowStale && gcsBucket && Date.now() - loadedAt > PEER_TTL_MS)) {
       return (await refreshFromStorage(false, !forceRefresh && ready)).state;
     }
     return cache;
@@ -570,8 +570,8 @@ export function createPeerLedgerStore({
     isReady() {
       return ready;
     },
-    async get(forceRefresh = false) {
-      return getUnlocked(forceRefresh);
+    async get(forceRefresh = false, allowStale = false) {
+      return getUnlocked(forceRefresh, allowStale);
     },
     upsert(payload) {
       const peerId = sanitizePeerId(payload.peerId);

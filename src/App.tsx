@@ -1,11 +1,11 @@
 /**
- * Input: React 状态/副作用/记忆化钩子、@/types/telemetry 类型、@/lib/resilientFetch 抗瞬断请求原语、@/components 业务组件、@/components/ui 基础组件与 lucide-react 图标。
+ * Input: React 状态/副作用/记忆化钩子、@/types/telemetry 类型、@/lib/resilientFetch 抗瞬断请求原语、@/lib/summaryCache 历史持久缓存与下拉预热工具、@/components 业务组件、@/components/ui 基础组件与 lucide-react 图标。
  * Output: 导出 App 紧凑高密度版统计主界面与 buildModelShortcuts 动态模型家族快捷项生成器。
  * Pos: 前端单页根组件，自动识别本机已用模型生成顶栏快捷切换并展示单行四卡与主会话折叠表。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { lazy, startTransition, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertCircle, ArrowUp, CalendarDays, List } from "lucide-react";
+import { AlertCircle, ArrowUp, CalendarDays, List, Loader2 } from "lucide-react";
 import type {
   ConversationUsageSummary,
   DashboardSummaryPayload,
@@ -21,6 +21,7 @@ import {
 import { buildModelShortcuts, type ModelShortcutItem } from "@/lib/models";
 export { buildModelShortcuts, type ModelShortcutItem };
 import { bindPageResumeLifecycle, fetchWithRetry, isSilentFetchAbort } from "@/lib/resilientFetch";
+import { buildSummaryQueryString, clearPersistentSummaryCache, createSummaryViewCache, isSealedHistoricalCycle, pickPrefetchHistoryCycles, writePersistentSummary } from "@/lib/summaryCache";
 import { useDashboardAvatarMilestone } from "@/lib/avatarMilestones";
 import { useThemeState } from "@/lib/theme";
 import { BrandLogo } from "@/components/BrandLogo";
@@ -140,7 +141,10 @@ export function App() {
     return snap.key === expectedKey && snap.data?.totals ? snap.data : null;
   }, [initViewPrefs]);
   const [summary, setSummary] = useState<DashboardSummaryPayload | null>(bootSnapshot);
+  const summaryRef = useRef<DashboardSummaryPayload | null>(bootSnapshot);
+  summaryRef.current = summary;
   const [loading, setLoading] = useState<boolean>(bootSnapshot === null);
+  const [isSwitching, setIsSwitching] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [activeConvId, setActiveConvId] = useState<string | null>(null);
   const activeConvIdRef = useRef<string | null>(null);
@@ -154,8 +158,8 @@ export function App() {
   chartWindowRef.current = chartWindow;
   const [hoveredNodeSeq, setHoveredNodeSeq] = useState<number | null>(null);
   const avatar = useDashboardAvatarMilestone(summary, theme.resolvedMode);
-  const summaryCacheRef = useRef<Map<string, DashboardSummaryPayload>>(new Map()); // 前端切池瞬显缓存（SWR）
-  const etagCacheRef = useRef<Map<string, string>>(new Map()); // 前端 ETag 缓存，数据未变时 304 零重绘
+  const viewCacheRef = useRef<ReturnType<typeof createSummaryViewCache> | null>(null);
+  if (!viewCacheRef.current) viewCacheRef.current = createSummaryViewCache(32);
   const abortRef = useRef<AbortController | null>(null); // 取消过期在途请求，防止慢响应反覆盖新切池
   const requestSeqRef = useRef(0); // 单调请求序号，保证竞态下仅采纳最新响应
   const buildIdRef = useRef<string>(""); // 记录当前前端构建指纹，后台静默更新重启后自动无感重载页面
@@ -180,22 +184,38 @@ export function App() {
     });
   }, [selectedSource, selectedModel, selectedWorkspace, chartWindow]);
 
+  const applyViewData = useCallback(
+    (data: DashboardSummaryPayload, syncSource = false) => {
+      const resolvedSource = data.activeSource ?? selectedSource;
+      startTransition(() => {
+        setSummary(data);
+        setAppliedSource(resolvedSource);
+        if (syncSource && data.activeSource && data.activeSource !== selectedSource) {
+          setSelectedSource(data.activeSource);
+        }
+        setAppliedModel(selectedModel);
+        setAppliedWorkspace(selectedWorkspace);
+      });
+      return resolvedSource;
+    },
+    [selectedSource, selectedModel, selectedWorkspace]
+  );
+
   /**
-   * 职责：向本地只读服务请求会话 Token 汇总数据。
-   * 参数：forceRefresh — 是否强制跳过服务端文件指纹缓存。
+   * 职责：向本地/云端只读服务请求会话 Token 汇总数据（内存 SWR -> 已封板历史 CacheStorage -> 复用预热在途请求 -> 网络拉取）。
+   * 参数：forceRefresh — 是否强制跳过服务端缓存。
    */
   const fetchSummary = useCallback(
     async (forceRefresh = false) => {
-      // 1.1. 命中前端缓存时先瞬显旧快照，同时取消过期请求并在后台静默拉新
+      const cache = viewCacheRef.current!;
       const cacheKey = `${selectedSource}|${cycle}|${selectedWorkspace}|${selectedModel}|${nodeLimitParam}`;
-      const cached = !forceRefresh ? summaryCacheRef.current.get(cacheKey) : undefined;
-      if (cached) {
-        startTransition(() => {
-          setSummary(cached);
-          setAppliedSource(cached.activeSource ?? selectedSource);
-          setAppliedModel(selectedModel);
-          setAppliedWorkspace(selectedWorkspace);
-        });
+      const sealed = isSealedHistoricalCycle(cycle);
+      let hit = !forceRefresh ? cache.get(cacheKey) : null;
+      if (hit) {
+        setIsSwitching(false);
+        applyViewData(hit.data);
+      } else if (summaryRef.current !== null && !forceRefresh) {
+        setIsSwitching(true);
       }
 
       abortRef.current?.abort();
@@ -204,20 +224,41 @@ export function App() {
       const reqSeq = ++requestSeqRef.current;
 
       try {
-        const params = new URLSearchParams();
-        if (selectedSource) params.set("source", selectedSource);
-        params.set("cycle", cycle);
-        if (selectedWorkspace) params.set("workspace", selectedWorkspace);
-        if (selectedModel) params.set("model", selectedModel);
-        if (nodeLimitParam) params.set("nodeLimit", nodeLimitParam);
-        if (forceRefresh) params.set("refresh", "1");
+        if (!hit && !forceRefresh && sealed) {
+          const diskHit = await cache.hydrateFromDisk(cacheKey, cycle);
+          if (reqSeq !== requestSeqRef.current) return;
+          if (diskHit) {
+            hit = diskHit;
+            setIsSwitching(false);
+            applyViewData(diskHit.data);
+          }
+        }
+        if (!hit && !forceRefresh) {
+          const pending = cache.awaitInFlight(cacheKey);
+          if (pending) {
+            const prefetched = await pending;
+            if (reqSeq !== requestSeqRef.current) return;
+            if (prefetched?.data) {
+              applyViewData(prefetched.data, true);
+              setError(null);
+              return;
+            }
+          }
+        }
 
-        const savedEtag = cached ? etagCacheRef.current.get(cacheKey) : undefined;
+        const qs = buildSummaryQueryString({
+          source: selectedSource,
+          cycle,
+          workspace: selectedWorkspace,
+          model: selectedModel,
+          nodeLimit: nodeLimitParam,
+          refresh: forceRefresh,
+        });
         const res = await fetchWithRetry(
-          `/api/summary?${params.toString()}`,
+          `/api/summary?${qs}`,
           {
             signal: controller.signal,
-            ...(savedEtag ? { headers: { "If-None-Match": savedEtag } } : {}),
+            ...(hit?.etag ? { headers: { "If-None-Match": hit.etag } } : {}),
           },
           { retryDelaysMs: forceRefresh ? [300, 900] : [350, 1000, 2000] }
         );
@@ -234,6 +275,7 @@ export function App() {
           }
         }
         if (res.status === 401) {
+          void clearPersistentSummaryCache();
           window.location.reload();
           return;
         }
@@ -241,35 +283,17 @@ export function App() {
           if (reqSeq === requestSeqRef.current) setError(null);
           return;
         }
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status}`);
-        }
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = (await res.json()) as DashboardSummaryPayload;
         if (reqSeq !== requestSeqRef.current) return;
-        const resolvedSource = data.activeSource ?? selectedSource;
         const nextEtag = res.headers.get("ETag");
-        if (nextEtag) etagCacheRef.current.set(cacheKey, nextEtag);
-        summaryCacheRef.current.set(cacheKey, data);
+        cache.put(cacheKey, data, nextEtag);
+        if (sealed) void writePersistentSummary(cacheKey, data, nextEtag);
+        const resolvedSource = applyViewData(data, true);
         const bootKeep = chartWindowRef.current === "60" ? 60 : chartWindowRef.current === "150" ? 150 : 300;
         writeStoredJson("agy_dashboard_boot_snap_v1", {
           key: `${resolvedSource}|${cycle}|${selectedWorkspace}|${selectedModel}`,
           data: { ...data, callTimeline: data.callTimeline.slice(-bootKeep), conversations: data.conversations.slice(0, 30) },
-        });
-        if (summaryCacheRef.current.size > 24) {
-          const oldest = summaryCacheRef.current.keys().next().value;
-          if (oldest !== undefined) {
-            summaryCacheRef.current.delete(oldest);
-            etagCacheRef.current.delete(oldest);
-          }
-        }
-        startTransition(() => {
-          setSummary(data);
-          setAppliedSource(resolvedSource);
-          if (data.activeSource && data.activeSource !== selectedSource) {
-            setSelectedSource(data.activeSource);
-          }
-          setAppliedModel(selectedModel);
-          setAppliedWorkspace(selectedWorkspace);
         });
         setError(null);
       } catch (err) {
@@ -279,7 +303,22 @@ export function App() {
       } finally {
         if (reqSeq === requestSeqRef.current) {
           setLoading(false);
+          setIsSwitching(false);
         }
+      }
+    },
+    [selectedSource, cycle, selectedWorkspace, selectedModel, nodeLimitParam, applyViewData]
+  );
+
+  // 打开周期下拉瞬间并发预热近期 2 个历史周期（移动端/桌面端均生效，利用选周停顿隐藏跨洋 RTT）
+  const handleCycleMenuOpenChange = useCallback(
+    (open: boolean) => {
+      if (!open) return;
+      const cache = viewCacheRef.current!;
+      const saveData = Boolean((navigator as { connection?: { saveData?: boolean } }).connection?.saveData);
+      for (const targetCycle of pickPrefetchHistoryCycles(summaryRef.current?.quotaWindow?.available7dCycles, cycle, 2)) {
+        const key = `${selectedSource}|${targetCycle}|${selectedWorkspace}|${selectedModel}|${nodeLimitParam}`;
+        cache.prefetch(key, { source: selectedSource, cycle: targetCycle, workspace: selectedWorkspace, model: selectedModel, nodeLimit: nodeLimitParam }, !saveData);
       }
     },
     [selectedSource, cycle, selectedWorkspace, selectedModel, nodeLimitParam]
@@ -306,39 +345,22 @@ export function App() {
   // 1.2.1. 桌面宽屏首屏加载完成后空闲静默预热其余核心配额池缓存；移动端窄屏/省流模式跳过以减少流量与云端往返
   const hasSummary = summary !== null;
   useEffect(() => {
+    const cache = viewCacheRef.current!;
     const saveData = Boolean((navigator as { connection?: { saveData?: boolean } }).connection?.saveData);
     if (isCalendarRoute || !hasSummary || window.innerWidth < 640 || saveData) return;
     const targets = ["", "pool:claude", "pool:gemini"].filter(
-      (m) => m !== selectedModel && !summaryCacheRef.current.has(`${selectedSource}|${cycle}|${selectedWorkspace}|${m}|${nodeLimitParam}`)
+      (m) => m !== selectedModel && !cache.has(`${selectedSource}|${cycle}|${selectedWorkspace}|${m}|${nodeLimitParam}`)
     );
     if (targets.length === 0) return;
-    let cancelled = false;
     const controller = new AbortController();
-    const timer = window.setTimeout(async () => {
+    const timer = window.setTimeout(() => {
+      if (document.visibilityState !== "visible") return;
       for (const m of targets) {
-        if (cancelled || document.visibilityState !== "visible") return;
         const key = `${selectedSource}|${cycle}|${selectedWorkspace}|${m}|${nodeLimitParam}`;
-        if (summaryCacheRef.current.has(key)) continue;
-        try {
-          const params = new URLSearchParams({ cycle });
-          if (selectedSource) params.set("source", selectedSource);
-          if (selectedWorkspace) params.set("workspace", selectedWorkspace);
-          if (m) params.set("model", m);
-          if (nodeLimitParam) params.set("nodeLimit", nodeLimitParam);
-          const res = await fetch(`/api/summary?${params.toString()}`, { signal: controller.signal });
-          if (!res.ok || cancelled) continue;
-          const etag = res.headers.get("ETag");
-          const data = (await res.json()) as DashboardSummaryPayload;
-          if (cancelled) return;
-          if (etag) etagCacheRef.current.set(key, etag);
-          summaryCacheRef.current.set(key, data);
-        } catch {
-          /* 预热失败静默忽略 */
-        }
+        cache.prefetch(key, { source: selectedSource, cycle, workspace: selectedWorkspace, model: m, nodeLimit: nodeLimitParam }, true, controller.signal);
       }
     }, 450);
     return () => {
-      cancelled = true;
       controller.abort();
       window.clearTimeout(timer);
     };
@@ -495,15 +517,18 @@ export function App() {
                   }
                 }
                 return (
-                  <Select value={cycle} onValueChange={(v) => setCycle(v as QuotaCycleMode)}>
+                  <Select value={cycle} onValueChange={(v) => setCycle(v as QuotaCycleMode)} onOpenChange={handleCycleMenuOpenChange}>
                     <SelectTrigger
                       size="sm"
                       className="h-7 min-w-0 flex-1 rounded-lg px-2 text-xs font-medium tabular-nums sm:h-8 sm:w-auto sm:flex-none sm:min-w-[172px] sm:max-w-[258px] sm:px-2.5"
                       aria-label="配额周期切换"
                     >
-                      <span className="truncate sm:hidden">{compactCycleLabel}</span>
-                      <span className="hidden min-w-0 truncate sm:inline">
-                        <SelectValue placeholder="当前 7d 周周期" />
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        {isSwitching && <Loader2 className="size-3 shrink-0 animate-spin text-[var(--theme-accent)]" aria-hidden="true" />}
+                        <span className="truncate sm:hidden">{compactCycleLabel}</span>
+                        <span className="hidden min-w-0 truncate sm:inline">
+                          <SelectValue placeholder="当前 7d 周周期" />
+                        </span>
                       </span>
                     </SelectTrigger>
                     <SelectContent>
@@ -645,7 +670,7 @@ export function App() {
               <div className="theme-card h-[268px] animate-pulse rounded-2xl border" />
             </div>
           ) : summary ? (
-            <>
+            <div className={`space-y-4 transition-opacity duration-150 ${isSwitching ? "opacity-65" : "opacity-100"}`} aria-busy={isSwitching}>
               {((summary.sources && summary.sources.length > 1) ||
                 (summary.peerStatuses && summary.peerStatuses.length > 0)) && (
                 <SourceSwitcherBar
@@ -734,7 +759,7 @@ export function App() {
                   onInspectConversation={handleInspectConversation}
                 />
               </div>
-            </>
+            </div>
           ) : null}
         </main>
         <button

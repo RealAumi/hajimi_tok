@@ -5,12 +5,17 @@
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 const CACHE_PREFIX = "mitok-shell-";
+const HISTORY_CACHE_PREFIX = "mitok-history-";
 const CACHE_NAME = `${CACHE_PREFIX}__MITOK_BUILD_ID__`;
 const PUBLIC_PNG_RE = /^\/(?:mitok-logo(?:-[a-z0-9_]+)*|favicon(?:-dark)?|apple-touch-icon)\.png$/;
 
 async function clearShellCaches() {
   const keys = await caches.keys();
-  await Promise.all(keys.filter((k) => k.startsWith(CACHE_PREFIX)).map((k) => caches.delete(k)));
+  await Promise.all(
+    keys
+      .filter((k) => k.startsWith(CACHE_PREFIX) || k.startsWith(HISTORY_CACHE_PREFIX))
+      .map((k) => caches.delete(k))
+  );
 }
 
 self.addEventListener("install", () => {

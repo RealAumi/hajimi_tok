@@ -54,6 +54,21 @@ let REMOTE_URL = "";
 let PUSH_TOKEN = "";
 let POLL_MS = 60_000;
 const HISTORY_REFRESH_MS = 30 * 60_000;
+const MAX_HISTORICAL_WINDOWS_PER_POOL = 16;
+
+/** 从单池 7d 视图提取全部历史 7d 窗口键（去重并封顶，供按池补齐远端历史视图） */
+export function collectPoolHistoricalWindows(summary7d, maxPerPool = MAX_HISTORICAL_WINDOWS_PER_POOL) {
+  const out = [];
+  const seen = new Set();
+  for (const c of summary7d?.quotaWindow?.available7dCycles || []) {
+    if (!c || c.isCurrent || typeof c.key !== "string" || !c.key.startsWith("window:")) continue;
+    if (seen.has(c.key)) continue;
+    seen.add(c.key);
+    out.push(c.key);
+    if (out.length >= maxPerPool) break;
+  }
+  return out;
+}
 
 function initRuntime() {
   ENV_PATH = path.resolve(parseArgValue("--env") || process.env.MITOK_REMOTE_ENV || DEFAULT_ENV_PATH);
@@ -405,17 +420,12 @@ async function fetchCurrentLocalState(includeHistorical) {
     recordFilterSources(sid, "7d", "", base7d);
     summaries[`${sid}|7d|`] = sanitizeSummary(base7d);
 
-    const extraWindows = (base7d?.quotaWindow?.available7dCycles || [])
-      .filter((c) => c && !c.isCurrent && typeof c.key === "string" && c.key.startsWith("window:"))
-      .slice(0, 2)
-      .map((c) => c.key);
-    const tasks = [];
-
+    const coreTasks = [];
     for (const cyc of ["7d", "all"]) {
       for (const mod of models) {
         if (cyc === "7d" && mod === "") continue;
         const mParam = mod ? `&model=${encodeURIComponent(mod)}` : "";
-        tasks.push(
+        coreTasks.push(
           fetchLocalJson(`/api/summary?cycle=${encodeURIComponent(cyc)}&nodeLimit=300${sParam}${mParam}`).then((data) => {
             recordFilterSources(sid, cyc, mod, data);
             summaries[`${sid}|${cyc}|${mod}`] = sanitizeSummary(data);
@@ -423,10 +433,13 @@ async function fetchCurrentLocalState(includeHistorical) {
         );
       }
     }
+    await Promise.all(coreTasks);
 
-    for (const cyc of ["prev-7d", ...extraWindows]) {
-      for (const mod of models) {
-        if (cyc.startsWith("window:") && mod !== "") continue;
+    const histJobs = [];
+    for (const mod of models) {
+      const poolWindows = collectPoolHistoricalWindows(summaries[`${sid}|7d|${mod}`]);
+      const histCycles = ["prev-7d", ...poolWindows];
+      for (const cyc of histCycles) {
         const key = `${sid}|${cyc}|${mod}`;
         if (!includeHistorical && syncedState?.summaries?.[key]) {
           summaries[key] = syncedState.summaries[key];
@@ -437,15 +450,23 @@ async function fetchCurrentLocalState(includeHistorical) {
           continue;
         }
         const mParam = mod ? `&model=${encodeURIComponent(mod)}` : "";
-        tasks.push(
-          fetchLocalJson(`/api/summary?cycle=${encodeURIComponent(cyc)}&nodeLimit=300${sParam}${mParam}`).then((data) => {
-            recordFilterSources(sid, cyc, mod, data);
-            summaries[key] = sanitizeSummary(data);
-          })
-        );
+        histJobs.push(async () => {
+          const data = await fetchLocalJson(`/api/summary?cycle=${encodeURIComponent(cyc)}&nodeLimit=300${sParam}${mParam}`);
+          recordFilterSources(sid, cyc, mod, data);
+          summaries[key] = sanitizeSummary(data);
+        });
       }
     }
-    await Promise.all(tasks);
+    const HIST_CONCURRENCY = 6;
+    let jobIdx = 0;
+    await Promise.all(
+      Array.from({ length: Math.min(HIST_CONCURRENCY, histJobs.length) }, async () => {
+        while (jobIdx < histJobs.length) {
+          const cur = jobIdx++;
+          await histJobs[cur]();
+        }
+      })
+    );
   }
   return { sources, sourcesByFilter, resets, calibrations, health, summaries };
 }

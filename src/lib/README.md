@@ -17,3 +17,4 @@
 - `themePresetTokens.ts`｜8 套整站主题（浅/深双态独立画布色、氛围纹理、卡片材质、圆角几何与 8 色图表色盘）纯 CSS 变量令牌清单
 - `themeCss.ts`｜零物理 CSS 约束下的虚拟 Tailwind v4 样式组装器，整合 `themePresetTokens.ts` 与基础层/组件层及 Tremor/Terminal 专属交互样式
 - `resilientFetch.ts`｜抗 Safari/iOS WebKit 唤醒瞬断（`Load failed`）的退避重试、单次超时与后台中止静默过滤原语
+- `summaryCache.ts`｜已封板历史周期浏览器 CacheStorage 持久缓存（LRU 上限与 401 清库）、`/api/summary` 查询串组装与周期下拉预热目标选取辅助模块

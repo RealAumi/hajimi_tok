@@ -5,6 +5,7 @@
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { findUniquePreSubset, computePeerAnchoredWindow, computePeerPerPool5h, resolveLiveQuotaResetMs } from "./peerStore.mjs";
+import { getPeerConvIndex } from "./snapshotOps.mjs";
 import { isClaudeModel, isGeminiModel, matchesModelQuery } from "./modelPools.mjs";
 export { sanitizePeerId, createPeerLedgerStore, handlePeerLedgerRoute, findPeerConversationDetail } from "./peerStore.mjs";
 
@@ -68,15 +69,16 @@ function resolveTargetSource(acc, peer, { keyToSource, sourceById }) {
 }
 
 function projectPeerConv(conv, startMs, endMs, modelQuery) {
-  const steps = Array.isArray(conv.steps) ? conv.steps : [];
+  const idx = getPeerConvIndex(conv);
+  if (idx.steps.length === 0) return null;
+  if (Number.isFinite(startMs) && idx.maxTs < startMs) return null;
+  if (Number.isFinite(endMs) && idx.minTs >= endMs) return null;
   const kept = [];
-  for (const s of steps) {
-    const ts = Date.parse(s.timestamp || "");
-    if (!Number.isFinite(ts)) continue;
-    if (Number.isFinite(startMs) && ts < startMs) continue;
-    if (Number.isFinite(endMs) && ts >= endMs) continue;
+  for (const s of idx.steps) {
+    if (Number.isFinite(startMs) && s._ts < startMs) continue;
+    if (Number.isFinite(endMs) && s._ts >= endMs) continue;
     if (!matchesModelFilter(s, modelQuery)) continue;
-    kept.push({ ...s, _ts: ts });
+    kept.push(s);
   }
   if (kept.length === 0) return null;
   kept.sort((a, b) => a._ts - b._ts || (Number(a.callIndex) || 0) - (Number(b.callIndex) || 0));
@@ -202,12 +204,11 @@ export function mergePeerLedgersIntoSummary(baseView, peerState, opts = {}) {
   if (isPeerOnlyShell || (Boolean(baseView.quotaWindow) && qwMode !== "all" && !Number.isFinite(winStartMs) && !Number.isFinite(winEndMs)) || !hasBase5h) {
     for (const { acc } of matchedAccounts) {
       for (const c of acc.conversations || []) {
-        for (const s of c?.steps || []) {
-          const mn = s?.modelName || c?.primaryModel || "", mi = s?.modelId || "";
-          if (!s || !matchesModelFilter({ modelName: mn, modelId: mi }, modelQuery)) continue;
-          const ts = Date.parse(s.timestamp || "");
-          if (Number.isFinite(ts) && ts > 0 && ts <= nowMs) {
-            peerStepsForModel.push({ ts, tok: stepTotalTokens(s), cost: Number(s?.estimatedCostUsd) || 0, pool: isClaudeModel(mn, mi) ? "claude" : isGeminiModel(mn, mi) ? "gemini" : "other" });
+        for (const s of getPeerConvIndex(c).steps) {
+          const mn = s.modelName || c?.primaryModel || "", mi = s.modelId || "";
+          if (!matchesModelFilter({ modelName: mn, modelId: mi }, modelQuery)) continue;
+          if (s._ts > 0 && s._ts <= nowMs) {
+            peerStepsForModel.push({ ts: s._ts, tok: stepTotalTokens(s), cost: Number(s.estimatedCostUsd) || 0, pool: isClaudeModel(mn, mi) ? "claude" : isGeminiModel(mn, mi) ? "gemini" : "other" });
           }
         }
       }

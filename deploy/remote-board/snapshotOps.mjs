@@ -1,9 +1,83 @@
 /**
- * Input: 主快照视图对象、增量补丁 payload、副机账本状态、筛选参数与目标会话 ID。
- * Output: 导出 formatBeijingTime、applyViewPatch、applyDeltaSnapshot、applySyncLabel、filterSummaryInMemory、buildRemotePeerSyncStatuses 与 buildSyntheticConversationDetail。
- * Pos: 远程只读镜像的纯函数快照增量合并、内存筛选、副机健康状态汇总与合成详情模块（deploy/remote-board/snapshotOps.mjs）。
+ * Input: Node 22 内置 crypto、主快照视图对象、增量补丁 payload、副机账本状态、筛选参数与目标会话 ID。
+ * Output: 导出 formatBeijingTime、applyViewPatch、applyDeltaSnapshot、applySyncLabel、stampFullViewRevs、parseSealedWindowBounds、resolveSummaryViewKey、getPeerConvIndex、filterSummaryInMemory、buildRemotePeerSyncStatuses 与 buildSyntheticConversationDetail。
+ * Pos: 远程只读镜像的纯函数快照增量合并、单视图指纹、副机步时间戳预索引、内存筛选、副机健康状态汇总与合成详情模块（deploy/remote-board/snapshotOps.mjs）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
+import crypto from "node:crypto";
+
+const SEALED_WINDOW_RE = /^window:(\d+):(\d+)$/;
+const SEALED_GRACE_MS = 5 * 60_000;
+const peerConvIndexCache = new WeakMap();
+
+/** 解析 window:<start>:<end> 并判定是否为已封板历史周期（结束时间早于当前 5 分钟以上） */
+export function parseSealedWindowBounds(cycle, nowMs = Date.now()) {
+  const m = SEALED_WINDOW_RE.exec(String(cycle || "").trim());
+  if (!m) return { startMs: NaN, endMs: NaN, isSealed: false };
+  const startMs = Number(m[1]);
+  const endMs = Number(m[2]);
+  const valid = Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs;
+  return { startMs: valid ? startMs : NaN, endMs: valid ? endMs : NaN, isSealed: valid && endMs < nowMs - SEALED_GRACE_MS };
+}
+
+/** 按既有回退优先级定位快照中的目标视图键（不存在则返回 null） */
+export function resolveSummaryViewKey(summaries, sourceParam, cycle, model) {
+  if (!summaries || typeof summaries !== "object") return null;
+  const candidates = [
+    `${sourceParam}|${cycle}|${model}`,
+    `${sourceParam}|${cycle}|`,
+    `${sourceParam}|7d|${model}`,
+    `${sourceParam}|7d|`,
+    `all|${cycle}|${model}`,
+    `all|${cycle}|`,
+    "all|7d|",
+  ];
+  for (const key of candidates) {
+    if (summaries[key]) return key;
+  }
+  return null;
+}
+
+/** 计算单视图稳定内容短指纹（剔除动态同步时间标签 health.dataDir，避免未变历史视图被误刷失效） */
+function hashSummaryView(view) {
+  if (!view || typeof view !== "object") return "empty";
+  const stable = view.health ? { ...view, health: { ...view.health, dataDir: "" } } : view;
+  return crypto.createHash("sha1").update(JSON.stringify(stable)).digest("hex").slice(0, 12);
+}
+
+/** 为全量快照补齐逐视图独立内容指纹 viewRevs，确保全量重推后未变历史视图的 ETag 仍保持稳定 */
+export function stampFullViewRevs(snap) {
+  if (!snap || typeof snap !== "object" || !snap.summaries) return snap;
+  const viewRevs = {};
+  for (const [k, v] of Object.entries(snap.summaries)) {
+    viewRevs[k] = hashSummaryView(v);
+  }
+  snap.viewRevs = viewRevs;
+  snap.sourcesRev = crypto.createHash("sha1").update(JSON.stringify(snap.sources || [])).digest("hex").slice(0, 10);
+  return snap;
+}
+
+/** 为副机单会话构建并 WeakMap 缓存预解析时间戳与时间边界（零污染原始持久化 JSON） */
+export function getPeerConvIndex(conv) {
+  if (!conv || typeof conv !== "object") return { minTs: Infinity, maxTs: -Infinity, steps: [] };
+  const hit = peerConvIndexCache.get(conv);
+  if (hit) return hit;
+  const rawSteps = Array.isArray(conv.steps) ? conv.steps : [];
+  const steps = [];
+  let minTs = Infinity;
+  let maxTs = -Infinity;
+  for (const s of rawSteps) {
+    if (!s) continue;
+    const ts = Date.parse(s.timestamp || "");
+    if (!Number.isFinite(ts)) continue;
+    if (ts < minTs) minTs = ts;
+    if (ts > maxTs) maxTs = ts;
+    steps.push({ ...s, _ts: ts });
+  }
+  const idx = { minTs, maxTs, steps };
+  peerConvIndexCache.set(conv, idx);
+  return idx;
+}
 
 /** 将 ISO 时间格式化为北京时间 HH:mm:ss */
 export function formatBeijingTime(iso) {
@@ -75,11 +149,19 @@ export function applyDeltaSnapshot(prevSnap, payload) {
     return { ok: false, reason: "revision_mismatch", serverRevision: prevSnap.revision || null };
   }
   const nextSummaries = { ...prevSnap.summaries };
-  for (const key of payload.removedViewKeys || []) delete nextSummaries[key];
+  const nextViewRevs = { ...(prevSnap.viewRevs || {}) };
+  for (const existingKey of Object.keys(prevSnap.summaries)) {
+    if (!nextViewRevs[existingKey]) nextViewRevs[existingKey] = prevSnap.revision || "init";
+  }
+  for (const key of payload.removedViewKeys || []) {
+    delete nextSummaries[key];
+    delete nextViewRevs[key];
+  }
   for (const [key, patch] of Object.entries(payload.viewPatches || {})) {
     const merged = applyViewPatch(prevSnap.summaries[key], patch);
     if (!merged) return { ok: false, reason: `missing_view_base:${key}`, serverRevision: prevSnap.revision };
     nextSummaries[key] = merged;
+    nextViewRevs[key] = hashSummaryView(merged);
   }
 
   let nextSourcesByFilter = prevSnap.sourcesByFilter;
@@ -92,17 +174,25 @@ export function applyDeltaSnapshot(prevSnap, payload) {
     for (const k of payload.prunedSourceFilterKeys || []) delete nextSourcesByFilter[k];
   }
 
+  const nextSources = payload.sources ?? prevSnap.sources;
+  const nextSourcesRev =
+    payload.sources !== undefined
+      ? crypto.createHash("sha1").update(JSON.stringify(nextSources || [])).digest("hex").slice(0, 10)
+      : prevSnap.sourcesRev || "";
+
   const nextSnap = {
     schemaVersion: prevSnap.schemaVersion || 2,
     revision: payload.nextRevision,
     syncedAt: payload.syncedAt || new Date().toISOString(),
     receivedAt: new Date().toISOString(),
-    sources: payload.sources ?? prevSnap.sources,
+    sources: nextSources,
+    sourcesRev: nextSourcesRev,
     sourcesByFilter: nextSourcesByFilter,
     resets: payload.resets !== undefined ? payload.resets : prevSnap.resets,
     calibrations: payload.calibrations !== undefined ? payload.calibrations : prevSnap.calibrations,
     health: payload.health !== undefined ? payload.health : prevSnap.health,
     summaries: nextSummaries,
+    viewRevs: nextViewRevs,
   };
   applySyncLabel(nextSnap);
   return { ok: true, snapshot: nextSnap };

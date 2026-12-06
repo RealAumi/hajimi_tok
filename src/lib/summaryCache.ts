@@ -1,0 +1,214 @@
+/**
+ * Input: DashboardSummaryPayload / QuotaCycleOption 类型与浏览器原生 CacheStorage API。
+ * Output: 导出 isSealedHistoricalCycle、buildSummaryQueryString、pickPrefetchHistoryCycles、readPersistentSummary、writePersistentSummary、clearPersistentSummaryCache 与 createSummaryViewCache（内存 LRU + CacheStorage + 预热在途请求合并）。
+ * Pos: 前端历史周期持久化缓存（Cache API）、查询串构建与下拉预热调度模块（src/lib/summaryCache.ts）。
+ * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
+ */
+import type { DashboardSummaryPayload, QuotaCycleOption } from "@/types/telemetry";
+
+export const HISTORY_CACHE_NAME = "mitok-history-v1";
+const SEALED_WINDOW_RE = /^window:(\d+):(\d+)$/;
+const SEALED_GRACE_MS = 5 * 60_000;
+const MAX_PERSISTENT_ENTRIES = 24;
+
+export interface PersistentSummaryRecord {
+  data: DashboardSummaryPayload;
+  etag?: string;
+}
+
+/** 判定周期标识是否为已封板的历史 window:<start>:<end> 窗口（结束时间早于当前 5 分钟以上） */
+export function isSealedHistoricalCycle(cycle: string, nowMs = Date.now()): boolean {
+  const m = SEALED_WINDOW_RE.exec(String(cycle || "").trim());
+  if (!m) return false;
+  const startMs = Number(m[1]);
+  const endMs = Number(m[2]);
+  return Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs && endMs < nowMs - SEALED_GRACE_MS;
+}
+
+/** 统一构造 /api/summary 查询串，供主拉取、配额池预热与历史下拉预热共用 */
+export function buildSummaryQueryString(opts: {
+  source: string;
+  cycle: string;
+  workspace: string;
+  model: string;
+  nodeLimit: string;
+  refresh?: boolean;
+}): string {
+  const params = new URLSearchParams();
+  if (opts.source) params.set("source", opts.source);
+  params.set("cycle", opts.cycle);
+  if (opts.workspace) params.set("workspace", opts.workspace);
+  if (opts.model) params.set("model", opts.model);
+  if (opts.nodeLimit) params.set("nodeLimit", opts.nodeLimit);
+  if (opts.refresh) params.set("refresh", "1");
+  return params.toString();
+}
+
+/** 从当前可用 7d 周期列表中挑选最常访问的近期历史周期用于下拉打开时静默预热 */
+export function pickPrefetchHistoryCycles(
+  cycles: readonly QuotaCycleOption[] | undefined,
+  currentCycle: string,
+  maxCount = 2
+): string[] {
+  if (!Array.isArray(cycles) || maxCount <= 0) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const opt of cycles) {
+    if (!opt || opt.isCurrent || !opt.key || opt.key === currentCycle) continue;
+    if (!opt.key.startsWith("window:") || seen.has(opt.key)) continue;
+    seen.add(opt.key);
+    out.push(opt.key);
+    if (out.length >= maxCount) break;
+  }
+  return out;
+}
+
+function resolveCacheRequestUrl(cacheKey: string): string {
+  const origin =
+    typeof window !== "undefined" && window.location?.origin && window.location.origin !== "null"
+      ? window.location.origin
+      : "http://localhost";
+  return `${origin}/__mitok_history_cache__/${encodeURIComponent(cacheKey)}`;
+}
+
+function getCacheStorage(): CacheStorage | null {
+  try {
+    if (typeof window === "undefined" || !("caches" in window) || !window.caches) return null;
+    return window.caches;
+  } catch {
+    return null;
+  }
+}
+
+/** 异步读取浏览器 CacheStorage 中已持久化的封板历史周期快照与 ETag */
+export async function readPersistentSummary(cacheKey: string): Promise<PersistentSummaryRecord | null> {
+  const storage = getCacheStorage();
+  if (!storage) return null;
+  try {
+    const cache = await storage.open(HISTORY_CACHE_NAME);
+    const res = await cache.match(resolveCacheRequestUrl(cacheKey));
+    if (!res) return null;
+    const parsed = (await res.json()) as { data?: DashboardSummaryPayload; etag?: string } | null;
+    if (!parsed?.data?.totals) return null;
+    return {
+      data: parsed.data,
+      ...(typeof parsed.etag === "string" && parsed.etag ? { etag: parsed.etag } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** 将已封板的历史周期快照与 ETag 写入 CacheStorage，并按 LRU 上限淘汰最旧条目 */
+export async function writePersistentSummary(
+  cacheKey: string,
+  data: DashboardSummaryPayload,
+  etag?: string | null
+): Promise<void> {
+  const storage = getCacheStorage();
+  if (!storage) return;
+  try {
+    const cache = await storage.open(HISTORY_CACHE_NAME);
+    const reqUrl = resolveCacheRequestUrl(cacheKey);
+    await cache.delete(reqUrl);
+    const payload = JSON.stringify({
+      data,
+      ...(etag ? { etag } : {}),
+      cachedAt: Date.now(),
+    });
+    await cache.put(
+      reqUrl,
+      new Response(payload, { headers: { "Content-Type": "application/json; charset=utf-8" } })
+    );
+    const keys = await cache.keys();
+    if (keys.length > MAX_PERSISTENT_ENTRIES) {
+      const overflow = keys.length - MAX_PERSISTENT_ENTRIES;
+      await Promise.all(keys.slice(0, overflow).map((req) => cache.delete(req)));
+    }
+  } catch {
+    /* 隐私模式或配额受限时静默忽略 */
+  }
+}
+
+/** 会话失效（401）或登出时清空浏览器内持久化的历史周期缓存 */
+export async function clearPersistentSummaryCache(): Promise<void> {
+  const storage = getCacheStorage();
+  if (!storage) return;
+  try {
+    await storage.delete(HISTORY_CACHE_NAME);
+  } catch {
+    /* 忽略受限存储异常 */
+  }
+}
+
+/** 创建带内存 LRU、ETag 追踪、已封板历史落盘回源与在途预热请求复用的前端视图缓存 */
+export function createSummaryViewCache(maxEntries = 32) {
+  const dataMap = new Map<string, DashboardSummaryPayload>();
+  const etagMap = new Map<string, string>();
+  const inFlight = new Map<string, Promise<PersistentSummaryRecord | null>>();
+
+  const put = (key: string, data: DashboardSummaryPayload, etag?: string | null) => {
+    if (etag) etagMap.set(key, etag);
+    dataMap.delete(key);
+    dataMap.set(key, data);
+    if (dataMap.size > maxEntries) {
+      const oldest = dataMap.keys().next().value;
+      if (oldest !== undefined) {
+        dataMap.delete(oldest);
+        etagMap.delete(oldest);
+      }
+    }
+  };
+
+  const get = (key: string): PersistentSummaryRecord | null => {
+    const data = dataMap.get(key);
+    return data ? { data, etag: etagMap.get(key) } : null;
+  };
+
+  const has = (key: string): boolean => dataMap.has(key);
+
+  const hydrateFromDisk = async (key: string, cycle: string): Promise<PersistentSummaryRecord | null> => {
+    if (!isSealedHistoricalCycle(cycle)) return null;
+    const hit = await readPersistentSummary(key);
+    if (!hit) return null;
+    put(key, hit.data, hit.etag);
+    return hit;
+  };
+
+  const prefetch = (
+    key: string,
+    opts: { source: string; cycle: string; workspace: string; model: string; nodeLimit: string },
+    allowNetwork = true,
+    signal?: AbortSignal,
+    fetchImpl: typeof fetch = fetch
+  ): void => {
+    if (dataMap.has(key) || inFlight.has(key)) return;
+    const sealed = isSealedHistoricalCycle(opts.cycle);
+    const task = (async (): Promise<PersistentSummaryRecord | null> => {
+      if (sealed) {
+        const hit = await readPersistentSummary(key);
+        if (hit) {
+          put(key, hit.data, hit.etag);
+          return hit;
+        }
+      }
+      if (!allowNetwork) return null;
+      const res = await fetchImpl(`/api/summary?${buildSummaryQueryString(opts)}`, signal ? { signal } : undefined);
+      if (!res.ok) return null;
+      const etag = res.headers.get("ETag") || undefined;
+      const data = (await res.json()) as DashboardSummaryPayload;
+      put(key, data, etag);
+      if (sealed) void writePersistentSummary(key, data, etag);
+      return { data, etag };
+    })()
+      .catch(() => null)
+      .finally(() => {
+        inFlight.delete(key);
+      });
+    inFlight.set(key, task);
+  };
+
+  const awaitInFlight = (key: string): Promise<PersistentSummaryRecord | null> | null => inFlight.get(key) ?? null;
+
+  return { get, has, put, hydrateFromDisk, prefetch, awaitInFlight };
+}
