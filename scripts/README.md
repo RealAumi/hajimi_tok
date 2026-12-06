@@ -11,3 +11,4 @@
 - `peer-push.mjs`｜副机（如公司 Mac）脱敏账本真增量同步与定时安装 CLI（默认 14 天窗口并按步裁剪超期旧步、参数有限数校验、配额清空增量置 `null`、保留 `PEER_TARGET_SOURCE` 等自定义键、`--no-warnings` + XML 转义 plist 与卸载轮询）
 - `remote-setup.mjs`｜自托管远程看板交互引导与部署 CLI（GCP Cloud Run 经 `0600` 临时 YAML `--env-vars-file` 传密、可选 `COOKIE_NAME` 透传与日志脱敏、VPS POSIX 单引号转义与 `-` 主机拦截、`post-update.sh` 死锁回收与 `dist/` + `deploy/remote-board/` NUL 安全哈希、XML 转义 plist 与卸载轮询、macOS 签名 iOS 快捷指令）
 - `check-rules.mjs`｜工程规范门禁（零 CSS、文件 `<=800` 行、头注释与目录文档检查）
+- `decide-ops.mjs`｜可选 Decisions 运维工具链轻量包装层（`watchdog` / `qa:diff` / `qa:ui` / `qa:anomaly`，按 `PATH` 与 `~/.local/bin` 探测并严格失败降级，脱敏采集本地汇总指标接入 `decide --preset metric_anomaly`，零硬编码个人路径）

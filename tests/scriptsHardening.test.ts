@@ -599,3 +599,76 @@ if (process.env.HIJACK_LOCK_PID) {
     expect(await probeCookie("bad;inject=1")).toContain("mitok_auth=");
   }, 20_000);
 });
+
+describe("scripts/decide-ops.mjs fail-open wrapper", () => {
+  it("resolves optional binaries cleanly, degrades on missing/error, and sanitizes metric_anomaly evidence", async () => {
+    const mod = (await import(pathToFileURL(path.resolve("scripts/decide-ops.mjs")).href)) as {
+      resolveOptionalBin: (name: string, opts?: Record<string, string>) => string | null;
+      runFailOpenCommand: (
+        bin: string | null,
+        args: string[],
+        opts?: { binLabel?: string; failOpenOnNonZero?: boolean; spawnImpl?: (...a: unknown[]) => unknown }
+      ) => { ok: boolean; degraded: boolean; reason: string; exitCode: number };
+      buildMetricAnomalyEvidence: (ctx: {
+        health?: Record<string, unknown>;
+        summary?: Record<string, unknown>;
+        customInput?: string;
+      }) => { flags: string[]; evidenceText: string };
+    };
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mitok-decide-ops-"));
+    try {
+      const fakeBin = path.join(tmp, ".local", "bin", "decide-watchdog");
+      fs.mkdirSync(path.dirname(fakeBin), { recursive: true });
+      fs.writeFileSync(fakeBin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      expect(mod.resolveOptionalBin("decide-watchdog", { binDir: "", pathEnv: "", homeDir: tmp })).toBe(fakeBin);
+      expect(mod.resolveOptionalBin("nonexistent-bin-xyz", { binDir: "", pathEnv: "", homeDir: tmp })).toBeNull();
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+
+    expect(mod.runFailOpenCommand(null, [], { binLabel: "decide" })).toMatchObject({
+      ok: true,
+      degraded: true,
+      reason: "not_installed",
+      exitCode: 0,
+    });
+    expect(
+      mod.runFailOpenCommand("/fake/decide", [], {
+        binLabel: "decide",
+        spawnImpl: () => ({ error: Object.assign(new Error("timeout"), { code: "ETIMEDOUT" }) }),
+      })
+    ).toMatchObject({ ok: true, degraded: true, reason: "ETIMEDOUT", exitCode: 0 });
+    expect(
+      mod.runFailOpenCommand("/fake/decide", [], {
+        binLabel: "decide",
+        failOpenOnNonZero: true,
+        spawnImpl: () => ({ status: 2 }),
+      })
+    ).toMatchObject({ ok: true, degraded: true, reason: "exit_2", exitCode: 0 });
+    expect(
+      mod.runFailOpenCommand("/fake/decide-watchdog", [], {
+        binLabel: "decide-watchdog",
+        failOpenOnNonZero: false,
+        spawnImpl: () => ({ status: 1 }),
+      })
+    ).toMatchObject({ ok: false, degraded: false, exitCode: 1 });
+
+    const { flags, evidenceText } = mod.buildMetricAnomalyEvidence({
+      health: { exists: true, summaryDbAvailable: true, sqliteReadMode: "wal-readonly", warnings: ["wal-lag"], dataDir: "/Users/secret/path" },
+      summary: {
+        totals: { callCount: 10, conversationCount: 2, inputTokens: 80_000, cacheReadTokens: 20_000, totalTokens: 100_000, cacheHitRate: 0.2, estimatedCostUsd: 12.34 },
+        prevCycleComparison: { tokenDeltaPct: 350, costDeltaPct: 320, cacheHitRateDeltaPp: -45 },
+        quotaWindow: { mode: "7d", windowStart: "2026-12-06T00:00:00Z", windowEnd: "2026-12-13T00:00:00Z" },
+        peerStatuses: [{ peerId: "office-mac", status: "offline", ageMs: 99_999_999 }],
+        conversations: [{ title: "SECRET_TITLE", firstPromptPreview: "SECRET_PROMPT", workspacePath: "/Users/secret/repo" }],
+      },
+    });
+    expect(flags).toEqual(
+      expect.arrayContaining(["health_warnings:1", "low_cache_hit:20.0%", "wow_token_swing:350%", "peer_offline:office-mac"])
+    );
+    expect(evidenceText).not.toContain("SECRET_TITLE");
+    expect(evidenceText).not.toContain("SECRET_PROMPT");
+    expect(evidenceText).not.toContain("/Users/secret");
+  });
+});
