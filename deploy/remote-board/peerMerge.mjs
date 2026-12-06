@@ -262,9 +262,14 @@ export function mergePeerLedgersIntoSummary(baseView, peerState, opts = {}) {
 
   if (!skipPeerSteps) {
     for (const { acc, target, peer } of matchedAccounts) {
-      const sw = opts.sourceWindows?.[target.id], accReset = !sw && sourceParam === "all" && qwMode === "7d" ? resolveLiveQuotaResetMs(acc.liveQuota, modelQuery, nowMs) : NaN;
-      const accStart = sw && Number.isFinite(sw.startMs) ? sw.startMs : Number.isFinite(accReset) ? accReset - SEVEN_DAYS_MS : winStartMs;
-      const accEnd = sw && Number.isFinite(sw.endMs) ? sw.endMs : Number.isFinite(accReset) ? accReset : winEndMs;
+      const sw = opts.sourceWindows?.[target.id];
+      const baseStart = sw && Number.isFinite(sw.startMs) ? sw.startMs : winStartMs;
+      const baseEnd = sw && Number.isFinite(sw.endMs) ? sw.endMs : winEndMs;
+      const accReset = sourceParam === "all" && qwMode === "7d" ? resolveLiveQuotaResetMs(acc.liveQuota, modelQuery, nowMs) : NaN;
+      // 仅对副机独有账号、无基线窗口，或副机已先于主机感知到更新一轮重置时采用 accReset；严禁离线副机陈旧配额把主机新周期拉回旧窗口
+      const usePeerReset = Number.isFinite(accReset) && (target.isSyntheticPeer || !Number.isFinite(baseStart) || (Number.isFinite(baseEnd) && accReset > baseEnd + 30 * 60_000));
+      const accStart = usePeerReset ? accReset - SEVEN_DAYS_MS : baseStart;
+      const accEnd = usePeerReset ? accReset : baseEnd;
       for (const rawConv of acc.conversations) {
         if (!rawConv || !rawConv.conversationId) continue;
         const proj = projectPeerConv(rawConv, accStart, accEnd, modelQuery);
@@ -726,8 +731,18 @@ export function mergePeerLedgersIntoSummary(baseView, peerState, opts = {}) {
     if (Object.keys(patch).length > 0) nextQuotaWindow = { ...baseView.quotaWindow, ...patch };
   }
 
+  const prevCmp = baseView.prevCycleComparison;
+  const nextPrevCmp = prevCmp ? {
+    ...prevCmp,
+    tokensDeltaPct: prevCmp.prevTotalTokens > 0 ? Math.round((((totals.totalTokens || 0) - prevCmp.prevTotalTokens) / prevCmp.prevTotalTokens) * 1000) / 10 : null,
+    costDeltaPct: prevCmp.prevEstimatedCostUsd > 0 ? Math.round((((totals.estimatedCostUsd || 0) - prevCmp.prevEstimatedCostUsd) / prevCmp.prevEstimatedCostUsd) * 1000) / 10 : null,
+    cacheHitRateDeltaPp: prevCmp.prevCallCount > 0 ? Math.round(((totals.cacheHitRate || 0) - prevCmp.prevCacheHitRate) * 1000) / 10 : null,
+    callsDeltaPct: prevCmp.prevCallCount > 0 ? Math.round((((totals.callCount || 0) - prevCmp.prevCallCount) / prevCmp.prevCallCount) * 1000) / 10 : null,
+  } : undefined;
+
   return {
     ...baseView, ...resolveLifetimePatch(totalPeerDelta),
+    ...(nextPrevCmp ? { prevCycleComparison: nextPrevCmp } : {}),
     ...(nextQuotaWindow !== baseView.quotaWindow ? { quotaWindow: nextQuotaWindow } : {}),
     health: nextHealth, totals, byModel, byWorkspace, dailyTrend, conversations, callTimeline,
     availableWorkspaces: [...availWs].sort(), availableModels: [...availModels].sort(), sources,

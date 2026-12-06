@@ -40,8 +40,8 @@ export function computeQuotaBurnForecast(input: {
   if (remainingMs <= 0) return null;
   const elapsedMs = nowMs - startMs;
   const usedPct = Math.max(0, 100 - remainingPct);
-  // 周期刚启动不足 1 小时或消耗不足 1% 时样本过短，暂不输出易抖动预测
-  if (elapsedMs < HOUR_MS || usedPct < 1) return null;
+  // 周期刚启动不足 3 小时或已用不足 3% 时样本过短且 0.1% 量化抖动极大，暂不输出易误报预测
+  if (elapsedMs < 3 * HOUR_MS || usedPct < 3) return null;
 
   const burnPctPerHour = usedPct / (elapsedMs / HOUR_MS);
   const burnPctPerDay = burnPctPerHour * 24;

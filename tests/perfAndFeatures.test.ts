@@ -438,7 +438,7 @@ describe("周期环比、配额燃尽预测、低配额预警、CSV/JSON 导出�
     expect(risk?.canLastUntilReset).toBe(false);
     expect(formatRunwayShort(risk?.runwayMs ?? 0)).toBe("12h");
 
-    // Too early (<1h elapsed) => null
+    // Too early (<3h elapsed or <3% used) => null
     expect(
       computeQuotaBurnForecast({
         remainingPct: 90,
@@ -446,7 +446,17 @@ describe("周期环比、配额燃尽预测、低配额预警、CSV/JSON 导出�
         fullCostUsd: 100,
         windowStart: start,
         windowEnd: end,
-        nowMs: Date.parse("2026-12-01T00:30:00.000Z"),
+        nowMs: Date.parse("2026-12-01T02:30:00.000Z"),
+      })
+    ).toBeNull();
+    expect(
+      computeQuotaBurnForecast({
+        remainingPct: 98.5,
+        fullTokens: 10_000_000,
+        fullCostUsd: 100,
+        windowStart: start,
+        windowEnd: end,
+        nowMs: Date.parse("2026-12-02T00:00:00.000Z"),
       })
     ).toBeNull();
 
@@ -624,5 +634,104 @@ describe("周期环比、配额燃尽预测、低配额预警、CSV/JSON 导出�
     expect(wake.maybeWake({ isBrowser: true, usageSig: "105" })).toBe(true);
     await new Promise((r) => setTimeout(r, 15));
     expect(triggers).toBe(2);
+  });
+
+  it("never leaks stale offline peer old-cycle tokens into a freshly reset host 7d window in peerMerge", async () => {
+    const peerMergeUrl = pathToFileURL(path.join(REPO_ROOT, "deploy", "remote-board", "peerMerge.mjs")).href;
+    const pm = (await import(peerMergeUrl)) as {
+      mergePeerLedgersIntoSummary: (baseView: Record<string, unknown>, peerState: Record<string, unknown>, opts: Record<string, unknown>) => {
+        totals: { totalTokens: number; peerTotalTokens?: number; estimatedCostUsd: number };
+        conversations: Array<{ conversationId: string }>;
+      };
+    };
+    const hostView = {
+      sources: [{ id: "t3:minyi_anti", label: "主账号", kind: "t3", accountKey: "acct-same" }],
+      quotaWindow: {
+        mode: "7d",
+        windowStart: "2026-12-06T00:46:14.000Z",
+        windowEnd: "2026-12-13T00:46:14.000Z",
+        isIdleReset: false,
+      },
+      totals: {
+        conversationCount: 1,
+        callCount: 2,
+        inputTokens: 1000,
+        cacheReadTokens: 9000,
+        outputTokens: 500,
+        totalTokens: 10_500,
+        localTotalTokens: 10_500,
+        peerTotalTokens: 0,
+        cacheHitRate: 0.9,
+        estimatedCostUsd: 0.5,
+        cacheSavedUsd: 1,
+        todayTotalTokens: 10_500,
+        todayEstimatedCostUsd: 0.5,
+      },
+      conversations: [],
+      callTimeline: [],
+      dailyTrend: [],
+      byModel: [],
+      byWorkspace: [],
+    };
+    // Offline office-mac still holds stale liveQuota from old 12-03~12-10 cycle and huge 12-04 conversation
+    const peerState = {
+      peers: {
+        "office-mac": {
+          peerId: "office-mac",
+          label: "公司 Mac",
+          syncedAt: "2026-12-05T15:57:56.000Z",
+          accounts: [
+            {
+              sourceId: "native",
+              label: "Native",
+              accountKey: "acct-same",
+              liveQuota: {
+                "pool:gemini": { remainingPct: 55.2, resetTime: "2026-12-10T07:41:50Z", updatedAt: "2026-12-05T15:57:00Z" },
+              },
+              conversations: [
+                makeConv("old-peer-conv", {
+                  createdAt: "2026-12-04T10:00:00.000Z",
+                  lastModifiedAt: "2026-12-04T10:05:00.000Z",
+                  totalTokens: 1_790_000_000,
+                  estimatedCostUsd: 633.55,
+                  steps: [
+                    {
+                      callIndex: 0,
+                      stepIndex: 0,
+                      timestamp: "2026-12-04T10:00:00.000Z",
+                      modelId: "gemini-4-neon",
+                      modelName: "Gemini 4 Neon",
+                      inputTokens: 89_000_000,
+                      cacheReadTokens: 1_700_000_000,
+                      outputTokens: 1_000_000,
+                      thinkingTokens: 0,
+                      responseTokens: 1_000_000,
+                      totalTokens: 1_790_000_000,
+                      contextUsed: 200_000,
+                      contextLimit: 1_000_000,
+                      latencyMs: 1000,
+                      ttftMs: 100,
+                      toolNames: [],
+                      estimatedCostUsd: 633.55,
+                      cacheSavedUsd: 4000,
+                      dataSource: "db",
+                    },
+                  ],
+                }),
+              ],
+            },
+          ],
+        },
+      },
+    };
+    const merged = pm.mergePeerLedgersIntoSummary(hostView, peerState, {
+      sourceParam: "all",
+      model: "pool:gemini",
+      nowMs: Date.parse("2026-12-06T01:46:00.000Z"),
+    });
+    expect(merged.totals.totalTokens).toBe(10_500);
+    expect(merged.totals.peerTotalTokens).toBe(0);
+    expect(merged.totals.estimatedCostUsd).toBeCloseTo(0.5, 4);
+    expect(merged.conversations).toHaveLength(0);
   });
 });
