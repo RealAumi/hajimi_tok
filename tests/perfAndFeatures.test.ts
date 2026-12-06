@@ -23,6 +23,8 @@ import {
   type PeerLedgerPayload,
 } from "../server/peerLedger";
 import { evaluateQuotaAlerts, parseQuotaAlertConfig } from "../server/quotaAlert";
+import { createWakeQuotaRefresher } from "../server/quotaWake";
+import { createResetStore } from "../server/resetStore";
 import {
   buildExportFilename,
   resolveGroupPeakContext,
@@ -556,5 +558,71 @@ describe("周期环比、配额燃尽预测、低配额预警、CSV/JSON 导出�
     });
     expect(reg.get("codex-cli")?.label).toBe("Codex CLI");
     expect(reg.list()).toHaveLength(1);
+  });
+
+  it("auto-detects early reset mid-way through a natural 7d rollover (Claude 12-03 case) without duplicating natural starts", () => {
+    const dir = mkTmp("mitok-claude-early-");
+    const resetsFile = path.join(dir, "resets.json");
+    const store = createResetStore(resetsFile);
+    store.add({ timestamp: "2026-11-24T23:55:17.000Z", pool: "claude", note: "old-claude" });
+    const nowMs = Date.parse("2026-12-06T00:50:00.000Z");
+
+    // 1) Natural 7d rollover: computed active window started 12-02T01:29:28Z, official says 12-02T01:29:46Z (+18s jitter) -> skip!
+    const afterNatural = store.syncFromLiveQuota(
+      { "pool:claude": { remainingPct: 90, resetTime: "2026-12-09T01:29:46Z", updatedAt: "2026-12-02T02:00:00Z" } },
+      Date.parse("2026-12-02T02:05:00.000Z"),
+      { claude: Date.parse("2026-12-02T01:29:28.000Z") }
+    );
+    expect(afterNatural.filter((r) => r.pool === "claude").map((r) => r.timestamp)).toEqual(["2026-11-24T23:55:17.000Z"]);
+
+    // 2) Early reset on 12-03T09:34:08Z while active natural window was 12-02T01:29:28Z -> MUST auto-persist!
+    const afterEarly = store.syncFromLiveQuota(
+      { "pool:claude": { remainingPct: 99.8, resetTime: "2026-12-10T09:34:08Z", updatedAt: "2026-12-06T00:46:58Z" } },
+      nowMs,
+      { claude: Date.parse("2026-12-02T01:29:28.000Z") }
+    );
+    expect(afterEarly.filter((r) => r.pool === "claude").map((r) => r.timestamp)).toEqual([
+      "2026-11-24T23:55:17.000Z",
+      "2026-12-03T09:34:08.000Z",
+    ]);
+  });
+
+  it("wakes official quota refresh on usage delta (>=5m stale) or browser wake (>=30m stale) with zero idle background calls", async () => {
+    let fakeNow = Date.parse("2026-12-06T00:00:00.000Z");
+    let quotaMtime = fakeNow - 2 * 3_600_000; // 2h stale
+    let triggers = 0;
+    let refreshedCallbacks = 0;
+    const wake = createWakeQuotaRefresher({
+      getLatestQuotaMtimeMs: () => quotaMtime,
+      getUsageSig: () => "100",
+      triggerRefresh: async () => {
+        triggers += 1;
+        quotaMtime = fakeNow;
+        return { ok: true, refreshed: 1, total: 1 };
+      },
+      now: () => fakeNow,
+    });
+
+    // Non-browser idle polls (e.g. pusher) with unchanged usageSig -> NEVER trigger overnight
+    expect(wake.maybeWake({ isBrowser: false, usageSig: "100" })).toBe(false);
+    expect(wake.maybeWake({ isBrowser: false, usageSig: "100" })).toBe(false);
+    expect(triggers).toBe(0);
+
+    // Usage changes while quota is >=5m stale -> immediate background refresh!
+    expect(wake.maybeWake({ isBrowser: false, usageSig: "105", onRefreshed: () => { refreshedCallbacks += 1; } })).toBe(true);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(triggers).toBe(1);
+    expect(refreshedCallbacks).toBe(1);
+
+    // Within 5m cooldown -> suppressed even for browser
+    fakeNow += 2 * 60_000;
+    quotaMtime = fakeNow - 60 * 60_000;
+    expect(wake.maybeWake({ isBrowser: true, usageSig: "105" })).toBe(false);
+
+    // Past cooldown + >=30m stale + browser open -> wakes immediately!
+    fakeNow += 5 * 60_000;
+    expect(wake.maybeWake({ isBrowser: true, usageSig: "105" })).toBe(true);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(triggers).toBe(2);
   });
 });

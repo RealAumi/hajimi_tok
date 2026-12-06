@@ -277,8 +277,12 @@ export function createResetStore(
 
       return mergeAll(localRaw);
     },
-    /** 从官方 live-quota.json 自动识别新周期起点（resetTime - 7d），去抖且尊重用户已隐藏墓碑后落盘本机 resets.json。 */
-    syncFromLiveQuota(liveSnapshots: Record<string, LivePoolQuotaSnapshot>, nowMs = Date.now()): QuotaResetEvent[] {
+    /** 从官方 live-quota.json 自动识别新周期起点（resetTime - 7d），结合当前活跃窗口去抖并尊重墓碑后落盘本机 resets.json。 */
+    syncFromLiveQuota(
+      liveSnapshots: Record<string, LivePoolQuotaSnapshot>,
+      nowMs = Date.now(),
+      activePoolWindowStarts?: Partial<Record<"gemini" | "claude", number>>
+    ): QuotaResetEvent[] {
       if (!filePath || !liveSnapshots || Object.keys(liveSnapshots).length === 0) {
         return mergeAll(readLocalSafe());
       }
@@ -311,12 +315,17 @@ export function createResetStore(
           const t = Date.parse(r.timestamp);
           if (t <= nowMs + 60_000 && t > latestActiveMs) latestActiveMs = t;
         }
-        if (latestActiveMs > 0 && cycleStartMs <= latestActiveMs + AUTO_RESET_JITTER_MS) continue;
+        const computedActiveStartMs = activePoolWindowStarts?.[pool] ?? 0;
+        const effectiveAnchorMs =
+          Number.isFinite(computedActiveStartMs) && computedActiveStartMs > latestActiveMs && computedActiveStartMs <= nowMs + 60_000
+            ? computedActiveStartMs
+            : latestActiveMs;
+        if (effectiveAnchorMs > 0 && cycleStartMs <= effectiveAnchorMs + AUTO_RESET_JITTER_MS) continue;
 
         const iso = new Date(cycleStartMs).toISOString();
-        const isEarly = latestActiveMs > 0 && cycleStartMs < latestActiveMs + SEVEN_DAYS_MS - AUTO_RESET_JITTER_MS;
-        // 已有旧重置且已自然到期超过 7 天时无需补写冗余锚点（防官方响应晚数秒切掉首调，且避免单池自然起算时间拦腰截断「全部」池的另一活跃池）
-        if (latestActiveMs > 0 && !isEarly) continue;
+        const isEarly = effectiveAnchorMs > 0 && cycleStartMs < effectiveAnchorMs + SEVEN_DAYS_MS - AUTO_RESET_JITTER_MS;
+        // 已有旧重置且已自然到期超过 7 天（且非活跃自然周期中途提前重置）时无需补写冗余锚点
+        if (effectiveAnchorMs > 0 && !isEarly) continue;
         const entry: StoredLocalResetEvent = {
           id: `${AUTO_LIVE_ID_PREFIX}${pool}:${iso}`,
           timestamp: iso,

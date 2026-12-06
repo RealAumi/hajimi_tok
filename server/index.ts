@@ -14,6 +14,7 @@ import type { DataSourceInfo, TelemetryProvider } from "../src/types/telemetry";
 import { createCompactHookController, createTelemetryHttpServer, type LiveQuotaRefreshOutcome } from "./app";
 import { createMultiSourceTelemetryService } from "./multiSource";
 import { startQuotaAlertLoop } from "./quotaAlert";
+import { createWakeQuotaRefresher, getLatestQuotaFileMtimeMs } from "./quotaWake";
 import { fetchAndCacheRemoteSharedResets, readLiveQuotaSnapshots } from "./resetStore";
 import { discoverLocalDataSources, sanitizeSourceSlug } from "./sources";
 
@@ -731,9 +732,22 @@ function startRemoteSharedResetsSyncLoop(): () => void {
 function bootstrapServer(): void {
   const provider = createMultiSourceTelemetryService(process.env.AGY_DATA_DIR);
   const refreshLiveQuota = createManualQuotaRefresher();
+  const wakeQuota = IS_CANONICAL_PROD_INSTANCE && resolveQuotaSyncIntervalMs() > 0
+    ? createWakeQuotaRefresher({
+        getLatestQuotaMtimeMs: () => getLatestQuotaFileMtimeMs(resolveAgyQuotaSyncTargets().map((t) => t.liveQuotaPath)),
+        getUsageSig: () => "",
+        triggerRefresh: () => refreshLiveQuota(),
+      })
+    : null;
   const compactHook = createCompactHookController(REPO_ROOT);
   const makeServer = () =>
-    createTelemetryHttpServer(provider, { staticDir: STATIC_DIR, refreshLiveQuota, ...compactHook, enableSwr: true });
+    createTelemetryHttpServer(provider, {
+      staticDir: STATIC_DIR,
+      refreshLiveQuota,
+      ...compactHook,
+      enableSwr: true,
+      ...(wakeQuota ? { onSummaryAccess: (ctx) => { wakeQuota.maybeWake(ctx); } } : {}),
+    });
   const servers: Server[] = [];
 
   const primary = makeServer();

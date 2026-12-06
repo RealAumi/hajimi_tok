@@ -28,5 +28,23 @@
     "timestamp": "2026-12-01T06:07:27.000Z",
     "pool": "gemini",
     "note": "周二提前重置"
+  },
+  {
+    "id": "shared-2026-12-03-gemini",
+    "timestamp": "2026-12-03T07:41:50.000Z",
+    "pool": "gemini",
+    "note": "周四提前重置"
+  },
+  {
+    "id": "shared-2026-12-03-claude",
+    "timestamp": "2026-12-03T09:34:08.000Z",
+    "pool": "claude",
+    "note": "周四提前重置"
+  },
+  {
+    "id": "shared-2026-12-06-gemini",
+    "timestamp": "2026-12-06T00:46:14.000Z",
+    "pool": "gemini",
+    "note": "周日提前重置"
   }
 ]

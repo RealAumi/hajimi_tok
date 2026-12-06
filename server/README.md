@@ -12,6 +12,7 @@
 - `resetStore.ts`｜合并仓库与远端缓存 `shared-resets.json`、本机重置/校准/实时配额读写与择新合并，支持从 `live-quota.json` 自动落盘新周期重置（跳过满血 100% 滑动窗口）与 ETag 静默拉取公共重置表
 - `adapter.ts`｜面向开源多 CLI 扩展的极简只读遥测适配器契约（`TelemetryAdapter`）与注册表（`createAdapterRegistry`）
 - `quotaAlert.ts`｜默认静默的可选低配额阈值预警模块（支持 `MITOK_QUOTA_ALERT_PCT` / `MITOK_ALERT_WEBHOOK` / macOS 通知及 6h 冷却去重）
+- `quotaWake.ts`｜按需唤醒官方配额刷新控制器（新消耗 5m 陈旧即补刷、浏览器打开 30m 陈旧即补刷、夜间无消耗零请求，秒级感知隔夜提前重置）
 - `aggregatorHelpers.ts`｜服务端聚合辅助层：`WeakMap` TTL 缓存、15 分钟日桶键缓存、轻量列表剥离、跨周期单步精确投影与紧邻上周期环比汇总
 - `aggregator.ts`｜KPI（含本机/远端同步 Token 拆解与 7d 周期环比 `prevCycleComparison`）、模型、项目、TTL、自动同步本机与同账号副机 `live-quota` 重置日历与严格 `nodeLimit` 调用时间线聚合
 - `multiSourceHelpers.ts`｜多源编排辅助层：跨目录/跨源扫描器去重合并、状态文件非破坏兼容继承与单账号 7d 周剩余配额徽章计算

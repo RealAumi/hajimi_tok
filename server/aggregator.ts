@@ -102,15 +102,30 @@ export function createTelemetryService(
       : {};
     return mergeLiveQuotaSnapshots(local, serviceOpts.peerLiveQuota?.read(nowMs));
   };
-  const syncLiveResets = (nowMs: number): string => {
+  const syncLiveResets = (nowMs: number, allDetails?: ConversationDetail[]): string => {
     const localSig = !isolated || serviceOpts.liveQuotaPath ? getLiveQuotaFileSig(serviceOpts.liveQuotaPath) : "";
     const peerSig = serviceOpts.peerLiveQuota?.sig() ?? "";
-    const sig = peerSig ? `${localSig}|${peerSig}` : localSig;
-    if (resetStore && ((localSig && localSig !== "0") || peerSig) && sig !== lastLiveSyncedSig) {
-      lastLiveSyncedSig = sig;
-      resetStore.syncFromLiveQuota(readMergedLiveQuota(nowMs), nowMs);
+    const baseSig = peerSig ? `${localSig}|${peerSig}` : localSig;
+    const syncSig = `${baseSig}|${allDetails ? "d" : "m"}`;
+    if (resetStore && ((localSig && localSig !== "0") || peerSig) && syncSig !== lastLiveSyncedSig) {
+      lastLiveSyncedSig = syncSig;
+      const liveSnapshots = readMergedLiveQuota(nowMs);
+      let activePoolWindowStarts: Partial<Record<"gemini" | "claude", number>> | undefined;
+      if (allDetails && allDetails.length > 0 && Object.keys(liveSnapshots).length > 0) {
+        const curResets = resetStore.list();
+        activePoolWindowStarts = {};
+        for (const [poolKey, poolName] of [["pool:gemini", "gemini"], ["pool:claude", "claude"]] as const) {
+          if (!liveSnapshots[poolKey]) continue;
+          const win = computeQuotaCycleWindow(allDetails, poolKey, "7d", undefined, nowMs, useEnvAnchors, curResets).quotaWindow;
+          if (!win.isIdleReset && win.windowStart) {
+            const ws = Date.parse(win.windowStart);
+            if (Number.isFinite(ws) && ws > 0) activePoolWindowStarts[poolName] = ws;
+          }
+        }
+      }
+      resetStore.syncFromLiveQuota(liveSnapshots, nowMs, activePoolWindowStarts);
     }
-    return sig;
+    return baseSig;
   };
 
   return {
@@ -131,7 +146,7 @@ export function createTelemetryService(
       const cycleMode: QuotaCycleMode = options.cycle ?? "all";
       const q = options.search?.trim().toLowerCase() || "";
       const modelQuery = options.model?.trim() || "";
-      const liveQuotaSig = syncLiveResets(nowMs);
+      const liveQuotaSig = syncLiveResets(nowMs, allDetails);
       const registeredResets = resetStore ? resetStore.list() : [];
       const resetsSig = registeredResets.map((r) => `${r.timestamp}:${r.pool}`).join(",");
       const cacheKey = JSON.stringify([

@@ -49,6 +49,7 @@ export interface TelemetryHttpServerOptions {
   enableSwr?: boolean; // 启用 /api/summary 的 Stale-While-Revalidate 非阻塞热回源（常驻服默认开启，单测默认关闭）
   swrFreshMs?: number; // SWR 新鲜直返窗口（默认 4000ms）
   swrStaleMs?: number; // SWR 容忍陈旧窗口（默认 45000ms，期间先回旧快照并后台异步刷新）
+  onSummaryAccess?: (ctx: { isBrowser: boolean; usageSig: string; onRefreshed: () => void }) => void; // 可选：/api/summary 命中后的非阻塞配额唤醒钩子
 }
 
 /** 创建基于仓库 scripts/compact-reminder-hook.mjs 的 400K Hook 体检（10s 缓存）与一键修复控制器。 */
@@ -703,15 +704,23 @@ export function createTelemetryHttpServer(
 
       if (pathname === "/api/summary") {
         const filters = parseSummaryQuery(url);
+        const summaryPayload = resolveSummaryPayload(filters);
         sendJson(
           res,
           200,
-          resolveSummaryPayload(filters),
+          summaryPayload,
           buildId ? { "X-Hamiji-Build": buildId } : undefined,
           trustedOrigin,
           req,
           true
         );
+        if (options?.onSummaryAccess) {
+          const isBrowser = Boolean(req.headers["sec-fetch-mode"] || req.headers["sec-fetch-site"]);
+          const lt = (summaryPayload as { lifetimeTotalTokens?: number })?.lifetimeTotalTokens;
+          // 仅用跨周期/跨模型恒定的全机 lifetimeTotalTokens 作消费指纹，避免轮询不同筛选视图在空闲夜间误触发
+          const usageSig = typeof lt === "number" && Number.isFinite(lt) && lt > 0 ? String(lt) : "";
+          options.onSummaryAccess({ isBrowser, usageSig, onRefreshed: invalidateSwr });
+        }
         return;
       }
 
