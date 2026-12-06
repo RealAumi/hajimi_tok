@@ -688,10 +688,9 @@ export const KpiCards = memo(function KpiCards({
         </div>
       </div>
 
-      {/* 单池 7d 周配额校准与燃尽预测底栏（跨全宽独立成条，避免撑高第 4 格破坏四列进度条齐平） */}
+      {/* 单池 7d 周配额校准底栏（跨全宽单行，避免撑高第 4 格破坏四列进度条齐平） */}
       {isWeeklyPoolView && (
         <KpiWeeklyQuotaBar
-          quotaWindow={quotaWindow}
           canWriteWeeklyCalibration={canWriteWeeklyCalibration}
           isCalibrationReadOnly={isCalibrationReadOnly}
           calibrationSyncError={calibrationSyncError}

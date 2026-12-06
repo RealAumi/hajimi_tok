@@ -3,7 +3,7 @@
 - `BrandLogo.tsx`｜MiTok 2D 像素少女明暗双态与全机累计用量 12 档里程碑徽标（日夜装扮自动切换）及 1/2/3 连击极简隐藏彩蛋组件（移动端单行胶囊 30 句短祝福、2 秒自动关闭）
 - `SourceSwitcherBar.tsx`｜紧凑单行分段式多账号切换指令条、悬浮明细、Google / Claude 品牌图标 7d 周剩余配额徽标及远端副机实时同步健康指示器
 - `KpiCards.tsx`｜一体化建筑级四列核心指标条（含 7d 周期环比徽标、真实内联 Sparkline、3px 占比条、本机/远端同步极简图标拆解、前三格点击跳转至对应图表与周剩余 `%` 手动刷新/满额反算）
-- `KpiWeeklyQuotaBar.tsx`｜KpiCards 配套子组件，承载极简周期环比徽标 `WowDeltaPill` 与单池 7d 周剩余校准、官方刷新及燃尽速率预测底栏
+- `KpiWeeklyQuotaBar.tsx`｜KpiCards 配套子组件，承载极简周期环比徽标 `WowDeltaPill` 与单池 7d 周剩余校准、官方刷新及满额反算单行底栏
 - `SvgChartPrimitives.tsx`｜SVG 折线图共享底座（容器宽度监听、路径构造、网格坐标轴、渐变定义、准星与防溢出浮窗）
 - `DailyUsageCard.tsx`｜按日分模型堆叠圆角柱状图（支持 Token / 费用切换）与今日单次消耗折线
 - `CacheHitRateCard.tsx`｜缓存命中率（今日 / 按日 / TTL 衰减切换，按日仅含今日单活跃日时默认切至今日，含无冲突模型配色与扁平图例）

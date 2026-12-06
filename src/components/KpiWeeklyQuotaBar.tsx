@@ -1,13 +1,13 @@
 /**
- * Input: 周配额校准控制态、反算满额结果、QuotaCycleInfo、@/lib/format 与 @/lib/quotaForecast 纯计算函数及 UI 基础组件。
- * Output: 导出 WowDeltaPill 极简周期环比徽标与 KpiWeeklyQuotaBar 单池 7d 周剩余校准及燃尽预测底栏组件。
- * Pos: KpiCards 配套子视图层（src/components/KpiWeeklyQuotaBar.tsx），承载周期环比徽标与周配额燃尽预测条，保持 KpiCards 结构紧凑。
+ * Input: 周配额校准控制态、反算满额结果、@/lib/format、@/lib/quotaForecast 环比格式化函数及 UI 基础组件。
+ * Output: 导出 WowDeltaPill 极简周期环比徽标与 KpiWeeklyQuotaBar 单池 7d 周剩余校准及满额反算单行底栏组件。
+ * Pos: KpiCards 配套子视图层（src/components/KpiWeeklyQuotaBar.tsx），承载周期环比徽标与单行周配额校准底栏，保持 KpiCards 布局紧凑齐平。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { RefreshCw } from "lucide-react";
-import type { QuotaCycleInfo, WeeklyQuotaCalibration } from "@/types/telemetry";
+import type { WeeklyQuotaCalibration } from "@/types/telemetry";
 import { formatTokens, formatUsd } from "@/lib/format";
-import { computeQuotaBurnForecast, formatDeltaText, formatRunwayShort } from "@/lib/quotaForecast";
+import { formatDeltaText } from "@/lib/quotaForecast";
 import { Input } from "@/components/ui/input";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
@@ -50,7 +50,6 @@ export function WowDeltaPill({
 
 /** KpiWeeklyQuotaBar 入参属性 */
 export interface KpiWeeklyQuotaBarProps {
-  quotaWindow?: QuotaCycleInfo;
   canWriteWeeklyCalibration: boolean;
   isCalibrationReadOnly: boolean;
   calibrationSyncError: string;
@@ -65,9 +64,8 @@ export interface KpiWeeklyQuotaBarProps {
   onRefreshQuota: () => void;
 }
 
-/** 单池 7d 周剩余校准输入、官方刷新触发与燃尽速率预测底栏 */
+/** 单池 7d 周剩余校准输入、官方刷新触发与周满额反算单行底栏 */
 export function KpiWeeklyQuotaBar({
-  quotaWindow,
   canWriteWeeklyCalibration,
   isCalibrationReadOnly,
   calibrationSyncError,
@@ -81,20 +79,9 @@ export function KpiWeeklyQuotaBar({
   onDraftBlur,
   onRefreshQuota,
 }: KpiWeeklyQuotaBarProps) {
-  const burnForecast =
-    weeklyProjection && activeCalibration && quotaWindow && !quotaWindow.isIdleReset && quotaWindow.mode === "7d"
-      ? computeQuotaBurnForecast({
-          remainingPct: activeCalibration.remainingPct,
-          fullTokens: weeklyProjection.fullTokens,
-          fullCostUsd: weeklyProjection.fullCostUsd,
-          windowStart: quotaWindow.windowStart,
-          windowEnd: quotaWindow.windowEnd,
-        })
-      : null;
-
   return (
-    <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-t border-[var(--theme-border)] bg-[var(--theme-surface)] px-3 py-2 text-[11px] tabular-nums sm:px-5">
-      <div className="inline-flex min-w-0 items-center gap-1.5 text-[var(--theme-text-muted)]">
+    <div className="flex items-center justify-between gap-2 border-t border-[var(--theme-border)] bg-[var(--theme-surface)] px-3 py-2 text-[11px] tabular-nums sm:px-5">
+      <div className="inline-flex min-w-0 shrink-0 items-center gap-1.5 text-[var(--theme-text-muted)]">
         <label className="inline-flex shrink-0 items-center gap-1.5">
           <span>周剩</span>
           <Input
@@ -140,77 +127,24 @@ export function KpiWeeklyQuotaBar({
       </div>
 
       {weeklyProjection && activeCalibration ? (
-        <div className="flex min-w-0 flex-wrap items-center justify-end gap-x-2.5 gap-y-1 font-mono text-[11px]">
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <span className="truncate font-medium text-amber-700 dark:text-amber-300">
-                满额 ≈ {formatUsd(weeklyProjection.fullCostUsd)} ·{" "}
-                {formatTokens(weeklyProjection.fullTokens)}
-              </span>
-            </TooltipTrigger>
-            <TooltipContent className="max-w-xs space-y-1 p-2.5 text-[11px] tabular-nums">
-              <div className="font-medium">
-                按官方周剩 {activeCalibration.remainingPct}% 反算（已用{" "}
-                {Number((100 - activeCalibration.remainingPct).toFixed(1))}%）
-              </div>
-              <div>
-                100% 周满额：{formatUsd(weeklyProjection.fullCostUsd)} ·{" "}
-                {formatTokens(weeklyProjection.fullTokens)} tokens
-              </div>
-            </TooltipContent>
-          </Tooltip>
-          {burnForecast && (
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <span
-                  className={`inline-flex shrink-0 items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium tabular-nums ${
-                    burnForecast.status === "safe"
-                      ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-                      : burnForecast.status === "tight"
-                        ? "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300"
-                        : "border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300"
-                  }`}
-                >
-                  <span
-                    className={`size-1.5 rounded-full ${
-                      burnForecast.status === "safe"
-                        ? "bg-emerald-500"
-                        : burnForecast.status === "tight"
-                          ? "bg-amber-500"
-                          : "bg-rose-500"
-                    }`}
-                  />
-                  {burnForecast.canLastUntilReset ? (
-                    <>
-                      <span>可撑至重置</span>
-                      <span className="hidden opacity-80 sm:inline">
-                        · 日均 {formatTokens(burnForecast.dailyBudgetTokens)}
-                      </span>
-                    </>
-                  ) : (
-                    <>
-                      <span>约 {formatRunwayShort(burnForecast.runwayMs)} 触顶</span>
-                      <span className="hidden opacity-80 sm:inline">
-                        · 日均 {formatTokens(burnForecast.dailyBudgetTokens)}
-                      </span>
-                    </>
-                  )}
-                </span>
-              </TooltipTrigger>
-              <TooltipContent className="max-w-xs space-y-1 p-2.5 text-[11px] tabular-nums">
-                <div className="font-medium">
-                  {burnForecast.canLastUntilReset
-                    ? `按当前日均消耗 ${burnForecast.burnPctPerDay}% 可稳撑至重置`
-                    : `按当前日均消耗 ${burnForecast.burnPctPerDay}% 预计约 ${formatRunwayShort(burnForecast.runwayMs)} 后触顶`}
-                </div>
-                <div className="font-mono text-[10.5px] opacity-90">
-                  余量估算：{formatTokens(burnForecast.remainingTokensEst)} · 日均可用{" "}
-                  {formatTokens(burnForecast.dailyBudgetTokens)}（{formatUsd(burnForecast.dailyBudgetCostUsd)}/天）
-                </div>
-              </TooltipContent>
-            </Tooltip>
-          )}
-        </div>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span className="min-w-0 truncate font-mono text-[11px] font-medium text-amber-700 dark:text-amber-300">
+              满额 ≈ {formatUsd(weeklyProjection.fullCostUsd)} ·{" "}
+              {formatTokens(weeklyProjection.fullTokens)}
+            </span>
+          </TooltipTrigger>
+          <TooltipContent className="max-w-xs space-y-1 p-2.5 text-[11px] tabular-nums">
+            <div className="font-medium">
+              按官方周剩 {activeCalibration.remainingPct}% 反算（已用{" "}
+              {Number((100 - activeCalibration.remainingPct).toFixed(1))}%）
+            </div>
+            <div>
+              100% 周满额：{formatUsd(weeklyProjection.fullCostUsd)} ·{" "}
+              {formatTokens(weeklyProjection.fullTokens)} tokens
+            </div>
+          </TooltipContent>
+        </Tooltip>
       ) : calibrationSyncError ? (
         <span title={calibrationSyncError} className="truncate text-[10.5px] text-amber-600 dark:text-amber-400">
           校准同步异常（已保留本地）
