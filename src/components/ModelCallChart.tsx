@@ -230,18 +230,18 @@ export const ModelCallChart = memo(function ModelCallChart({
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
-            {leadingTabsSlot}
             <Tabs
               value={windowKey}
               onValueChange={(v) => setWindowKey(v as NodeWindowKey)}
               aria-label="调用节点数量范围"
             >
-              <TabsList className="h-6.5 rounded-lg p-0.5">
-                <TabsTrigger value="60" className="rounded-md px-2 text-[11px]">60</TabsTrigger>
-                <TabsTrigger value="150" className="rounded-md px-2 text-[11px]">150</TabsTrigger>
-                <TabsTrigger value="all" className="rounded-md px-2 text-[11px]">全部</TabsTrigger>
+              <TabsList className="!h-7 rounded-lg p-0.5">
+                <TabsTrigger value="60" className="h-6 rounded-md px-2 py-0 text-[11px]">60</TabsTrigger>
+                <TabsTrigger value="150" className="h-6 rounded-md px-2 py-0 text-[11px]">150</TabsTrigger>
+                <TabsTrigger value="all" className="h-6 rounded-md px-2 py-0 text-[11px]">全部</TabsTrigger>
               </TabsList>
             </Tabs>
+            {leadingTabsSlot}
           </div>
         </div>
 

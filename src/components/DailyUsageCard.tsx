@@ -284,11 +284,11 @@ export const DailyUsageCard = memo(function DailyUsageCard({
       }}
       aria-label="趋势时间范围切换"
     >
-      <TabsList className="h-6 p-0.5">
-        <TabsTrigger value="7d" className="px-2 text-[11px]">
+      <TabsList className="!h-7 rounded-lg p-0.5">
+        <TabsTrigger value="7d" className="h-6 rounded-md px-2.5 py-0 text-[11px]">
           按日
         </TabsTrigger>
-        <TabsTrigger value="today" className="px-2 text-[11px]">
+        <TabsTrigger value="today" className="h-6 rounded-md px-2.5 py-0 text-[11px]">
           今日
         </TabsTrigger>
       </TabsList>
@@ -378,11 +378,11 @@ export const DailyUsageCard = memo(function DailyUsageCard({
               onValueChange={(v) => setMetric(v as DailyMetricMode)}
               aria-label="按日图表指标切换"
             >
-              <TabsList className="h-6 p-0.5">
-                <TabsTrigger value="tokens" className="px-2 text-[11px]">
+              <TabsList className="!h-7 rounded-lg p-0.5">
+                <TabsTrigger value="tokens" className="h-6 rounded-md px-2.5 py-0 text-[11px]">
                   Token
                 </TabsTrigger>
-                <TabsTrigger value="cost" className="px-2 text-[11px]">
+                <TabsTrigger value="cost" className="h-6 rounded-md px-2.5 py-0 text-[11px]">
                   费用
                 </TabsTrigger>
               </TabsList>

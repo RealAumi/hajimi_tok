@@ -259,14 +259,14 @@ export const CacheHitRateCard = memo(function CacheHitRateCard({
       }}
       aria-label="缓存率趋势与 TTL 衰减视图切换"
     >
-      <TabsList className="h-6 p-0.5">
-        <TabsTrigger value="7d" className="px-2 text-[11px]">
+      <TabsList className="!h-7 rounded-lg p-0.5">
+        <TabsTrigger value="7d" className="h-6 rounded-md px-2.5 py-0 text-[11px]">
           按日
         </TabsTrigger>
-        <TabsTrigger value="today" className="px-2 text-[11px]">
+        <TabsTrigger value="today" className="h-6 rounded-md px-2.5 py-0 text-[11px]">
           今日
         </TabsTrigger>
-        <TabsTrigger value="ttl" className="px-2 text-[11px]">
+        <TabsTrigger value="ttl" className="h-6 rounded-md px-2.5 py-0 text-[11px]">
           TTL 衰减
         </TabsTrigger>
       </TabsList>

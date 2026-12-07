@@ -12,7 +12,6 @@ import { formatDateTime, formatPercent } from "@/lib/format";
 import {
   buildAreaPath,
   buildLinePath,
-  CHART_CARD_CLASS,
   ChartEmptyBox,
   ChartFloatingTooltip,
   resolveHoverIndexFromClientX,
@@ -125,8 +124,8 @@ export function CacheTtlPanel({
   }, [activeSummary]);
 
   return (
-    <Card className={CHART_CARD_CLASS}>
-      <CardHeader className="px-4 pb-0">
+    <Card className="h-full min-w-0 gap-2.5 py-4">
+      <CardHeader className="px-5 pb-0">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex min-w-0 flex-wrap items-center gap-2">
             <Timer className="size-3.5 shrink-0 text-emerald-500" />
