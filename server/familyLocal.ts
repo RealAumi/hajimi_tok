@@ -17,6 +17,7 @@ import type {
   TelemetryProvider,
 } from "../src/types/telemetry";
 import { resolvePeersDir, type PeerLedgerPayload } from "./peerLedger";
+import { createSupabaseFamilyBridge } from "./supabaseFamily";
 // 复用远程看板零依赖百分比平分引擎，保证本地与云端规则/状态机唯一事实源
 // @ts-expect-error 无 .d.ts 的纯 ESM 模板模块，由 Vitest 与 Node 22 原生执行
 import { buildMemberBudgetStatus, computeFamilyDashboard, defaultFamilyConfig, generateMemberToken, normalizeFamilyConfig } from "../deploy/remote-board/familyStore.mjs";
@@ -24,13 +25,20 @@ import { buildMemberBudgetStatus, computeFamilyDashboard, defaultFamilyConfig, g
 export interface LocalFamilyControllerOptions {
   stateRootDir?: string;
   configDir?: string;
+  fetchImpl?: typeof fetch;
 }
 
 export interface LocalFamilyController {
-  getDashboard: (opts?: { cycle?: string; model?: string }) => FamilyDashboardPayload;
-  saveConfig: (body: Record<string, unknown>) => { ok: boolean; status: number; payload: unknown };
-  rotateMemberToken: (memberId: string) => { ok: boolean; status: number; payload: unknown };
-  updateMemberAction: (memberId: string, body: Record<string, unknown>) => { ok: boolean; status: number; payload: unknown };
+  getDashboard: (opts?: { cycle?: string; model?: string; forceSync?: boolean }) => Promise<FamilyDashboardPayload>;
+  saveConfig: (body: Record<string, unknown>) => Promise<{ ok: boolean; status: number; payload: unknown }>;
+  rotateMemberToken: (memberId: string) => Promise<{ ok: boolean; status: number; payload: unknown }>;
+  updateMemberAction: (memberId: string, body: Record<string, unknown>) => Promise<{ ok: boolean; status: number; payload: unknown }>;
+  handleCloudRoute: (
+    req: http.IncomingMessage,
+    url: URL,
+    readJsonBody: (req: http.IncomingMessage, maxBytes?: number) => Promise<Record<string, unknown>>,
+    replyJson: (statusCode: number, payload: unknown) => void
+  ) => Promise<boolean>;
 }
 
 function writeJsonAtomic(filePath: string, data: unknown): void {
@@ -111,6 +119,7 @@ export function createLocalFamilyController(
   const configPath = path.join(stateRoot, "family-config.json");
   const budgetPath = path.join(configDir, "family-budget.json");
   const peersDir = resolvePeersDir(stateRoot);
+  const cloudBridge = createSupabaseFamilyBridge(provider, { configDir, fetchImpl: options.fetchImpl });
 
   const loadConfig = () => {
     try {
@@ -175,10 +184,13 @@ export function createLocalFamilyController(
   };
 
   return {
-    getDashboard(opts) {
-      return buildDashboard(opts?.cycle || "7d", opts?.model || "");
+    async getDashboard(opts) {
+      const cloudRes = await cloudBridge.getDashboard({ forceSync: opts?.forceSync, cycle: opts?.cycle, model: opts?.model });
+      if (cloudRes.active && cloudRes.payload) return cloudRes.payload;
+      const localDash = buildDashboard(opts?.cycle || "7d", opts?.model || "");
+      return { ...localDash, cloud: cloudRes.cloud };
     },
-    saveConfig(body) {
+    async saveConfig(body) {
       try {
         const prev = loadConfig();
         const next = normalizeFamilyConfig(body, prev);
@@ -191,21 +203,24 @@ export function createLocalFamilyController(
             /* ignore */
           }
         }
-        return { ok: true, status: 200, payload: buildDashboard("7d", "") };
+        const localDash = buildDashboard("7d", "");
+        const cloudRes = await cloudBridge.getDashboard();
+        return { ok: true, status: 200, payload: { ...localDash, cloud: cloudRes.cloud } };
       } catch (err) {
         return { ok: false, status: 400, payload: { error: err instanceof Error ? err.message : String(err) } };
       }
     },
-    rotateMemberToken(memberId) {
+    async rotateMemberToken(memberId) {
       const cur = loadConfig();
       const idx = (cur.members || []).findIndex((m: { id: string }) => m.id === memberId);
       if (idx < 0) return { ok: false, status: 404, payload: { error: "未找到指定成员" } };
       const members = [...cur.members];
       members[idx] = { ...members[idx], token: generateMemberToken() };
       writeJsonAtomic(configPath, { ...cur, updatedAt: new Date().toISOString(), members });
-      return { ok: true, status: 200, payload: buildDashboard("7d", "") };
+      const cloudRes = await cloudBridge.getDashboard();
+      return { ok: true, status: 200, payload: { ...buildDashboard("7d", ""), cloud: cloudRes.cloud } };
     },
-    updateMemberAction(memberId, body) {
+    async updateMemberAction(memberId, body) {
       const cur = loadConfig();
       const idx = (cur.members || []).findIndex((m: { id: string }) => m.id === memberId);
       if (idx < 0) return { ok: false, status: 404, payload: { error: "未找到指定成员" } };
@@ -216,8 +231,10 @@ export function createLocalFamilyController(
       const bonusPct = Number.isFinite(rawBonus) ? Math.max(-50, Math.min(200, Math.round(rawBonus))) : prev.bonusPct || 0;
       members[idx] = { ...prev, action, bonusPct };
       writeJsonAtomic(configPath, { ...cur, updatedAt: new Date().toISOString(), members });
-      return { ok: true, status: 200, payload: buildDashboard("7d", "") };
+      const cloudRes = await cloudBridge.getDashboard();
+      return { ok: true, status: 200, payload: { ...buildDashboard("7d", ""), cloud: cloudRes.cloud } };
     },
+    handleCloudRoute: cloudBridge.handleCloudHttpRoute,
   };
 }
 
@@ -231,24 +248,31 @@ export async function handleLocalFamilyHttpRoute(
 ): Promise<boolean> {
   const { pathname } = url;
   if (!pathname.startsWith("/api/family")) return false;
+  if (pathname.startsWith("/api/family/cloud")) {
+    return fc.handleCloudRoute(req, url, readJsonBody, replyJson);
+  }
   if (pathname === "/api/family" && req.method === "GET") {
-    replyJson(200, fc.getDashboard({ cycle: url.searchParams.get("cycle")?.trim() || "7d", model: url.searchParams.get("model")?.trim() || "" }));
+    replyJson(200, await fc.getDashboard({
+      cycle: url.searchParams.get("cycle")?.trim() || "7d",
+      model: url.searchParams.get("model")?.trim() || "",
+      forceSync: url.searchParams.get("refresh") === "1",
+    }));
     return true;
   }
   if (pathname === "/api/family/config" && (req.method === "PUT" || req.method === "POST")) {
-    const out = fc.saveConfig(await readJsonBody(req, 256 * 1024));
+    const out = await fc.saveConfig(await readJsonBody(req, 256 * 1024));
     replyJson(out.status, out.payload);
     return true;
   }
   const mRotate = pathname.match(/^\/api\/family\/members\/([^/]+)\/rotate-token$/);
   if (mRotate && req.method === "POST") {
-    const out = fc.rotateMemberToken(decodeURIComponent(mRotate[1]));
+    const out = await fc.rotateMemberToken(decodeURIComponent(mRotate[1]));
     replyJson(out.status, out.payload);
     return true;
   }
   const mAction = pathname.match(/^\/api\/family\/members\/([^/]+)\/action$/);
   if (mAction && req.method === "POST") {
-    const out = fc.updateMemberAction(decodeURIComponent(mAction[1]), await readJsonBody(req, 4096));
+    const out = await fc.updateMemberAction(decodeURIComponent(mAction[1]), await readJsonBody(req, 4096));
     replyJson(out.status, out.payload);
     return true;
   }

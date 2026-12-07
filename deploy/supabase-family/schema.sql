@@ -1,0 +1,267 @@
+-- MiTok 通用 Supabase / PostgREST 家庭拼车共享配额池建表与行级安全策略（RLS）
+-- 适用于标准 Supabase（公域）或任意兼容 PostgREST + GoTrue Auth 的 PostgreSQL BaaS 实例。
+-- 核心安全承诺：
+--   1. 所有表开启 PostgreSQL RLS；
+--   2. 任意登录用户仅能查询「自己所在的家庭组」数据，不同家庭组之间完全互不可见；
+--   3. 成员仅能写入自己名下（user_uid = auth.uid()）的脱敏用量，无法篡改他人记录；
+--   4. 建组与凭邀请码入组通过 SECURITY DEFINER RPC 完成，杜绝遍历全站邀请码。
+
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+
+-- 1. 家庭拼车组表
+CREATE TABLE IF NOT EXISTS public.mitok_family_groups (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  name text NOT NULL DEFAULT '家庭拼车',
+  invite_code text NOT NULL UNIQUE,
+  seat_count integer NOT NULL DEFAULT 5 CHECK (seat_count >= 2 AND seat_count <= 32),
+  owner_uid uuid NOT NULL,
+  owner_label text NOT NULL DEFAULT '车主',
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- 2. 家庭组成员与份额权重表
+CREATE TABLE IF NOT EXISTS public.mitok_family_members (
+  group_id uuid NOT NULL REFERENCES public.mitok_family_groups(id) ON DELETE CASCADE,
+  user_uid uuid NOT NULL,
+  display_name text NOT NULL DEFAULT '成员',
+  role text NOT NULL DEFAULT 'member' CHECK (role IN ('owner', 'member')),
+  weight numeric(6,2) NOT NULL DEFAULT 1 CHECK (weight > 0 AND weight <= 100),
+  action text NOT NULL DEFAULT 'normal' CHECK (action IN ('normal', 'warn', 'pause')),
+  joined_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (group_id, user_uid)
+);
+
+CREATE INDEX IF NOT EXISTS idx_mitok_family_members_user
+  ON public.mitok_family_members (user_uid, joined_at DESC);
+
+-- 3. 成员脱敏用量上报表（零正文、零标题、零代码路径，仅纯统计指标）
+CREATE TABLE IF NOT EXISTS public.mitok_family_usage (
+  group_id uuid NOT NULL REFERENCES public.mitok_family_groups(id) ON DELETE CASCADE,
+  user_uid uuid NOT NULL,
+  device_id text NOT NULL DEFAULT 'default',
+  cycle_key text NOT NULL DEFAULT '7d',
+  pool_key text NOT NULL DEFAULT 'all',
+  cost_usd numeric(12,4) NOT NULL DEFAULT 0,
+  today_cost_usd numeric(12,4) NOT NULL DEFAULT 0,
+  total_tokens bigint NOT NULL DEFAULT 0,
+  call_count integer NOT NULL DEFAULT 0,
+  cache_hit_rate numeric(6,4) NOT NULL DEFAULT 0,
+  high_context_calls integer NOT NULL DEFAULT 0,
+  official_remaining_pct numeric(5,1),
+  official_reset_time timestamptz,
+  synced_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (group_id, user_uid, device_id, cycle_key, pool_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_mitok_family_usage_group_cycle
+  ON public.mitok_family_usage (group_id, cycle_key, pool_key);
+
+-- 4. RLS 辅助判定函数（SECURITY DEFINER 避免自引用死循环）
+CREATE OR REPLACE FUNCTION public.mitok_is_group_member(p_group_id uuid)
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM public.mitok_family_members
+    WHERE group_id = p_group_id AND user_uid = auth.uid()
+  );
+$$;
+
+CREATE OR REPLACE FUNCTION public.mitok_is_group_owner(p_group_id uuid)
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM public.mitok_family_groups
+    WHERE id = p_group_id AND owner_uid = auth.uid()
+  );
+$$;
+
+-- 5. 安全 RPC：创建家庭车（自动生成 8 位随机邀请码并将当前登录用户设为车主）
+CREATE OR REPLACE FUNCTION public.mitok_create_family_group(
+  p_name text DEFAULT '家庭拼车',
+  p_seat_count integer DEFAULT 5,
+  p_owner_name text DEFAULT '车主'
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_uid uuid := auth.uid();
+  v_seats integer := GREATEST(2, LEAST(32, COALESCE(p_seat_count, 5)));
+  v_name text := COALESCE(NULLIF(trim(p_name), ''), '家庭拼车');
+  v_owner text := COALESCE(NULLIF(trim(p_owner_name), ''), '车主');
+  v_code text;
+  v_gid uuid;
+BEGIN
+  IF v_uid IS NULL THEN
+    RAISE EXCEPTION 'Unauthorized';
+  END IF;
+  v_code := upper(substr(replace(gen_random_uuid()::text, '-', ''), 1, 8));
+  INSERT INTO public.mitok_family_groups (name, invite_code, seat_count, owner_uid, owner_label)
+  VALUES (left(v_name, 48), v_code, v_seats, v_uid, left(v_owner, 32))
+  RETURNING id INTO v_gid;
+
+  INSERT INTO public.mitok_family_members (group_id, user_uid, display_name, role, weight, action)
+  VALUES (v_gid, v_uid, left(v_owner, 32), 'owner', 1, 'normal');
+
+  RETURN jsonb_build_object(
+    'id', v_gid,
+    'name', left(v_name, 48),
+    'invite_code', v_code,
+    'seat_count', v_seats
+  );
+END;
+$$;
+
+-- 6. 安全 RPC：凭邀请码加入家庭车（校验席位上限，幂等加入，绝不暴露其他组）
+CREATE OR REPLACE FUNCTION public.mitok_join_family_group(
+  p_invite_code text,
+  p_display_name text DEFAULT '成员'
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_uid uuid := auth.uid();
+  v_code text := upper(trim(COALESCE(p_invite_code, '')));
+  v_name text := COALESCE(NULLIF(trim(p_display_name), ''), '成员');
+  v_group public.mitok_family_groups%ROWTYPE;
+  v_count integer;
+  v_exists boolean;
+BEGIN
+  IF v_uid IS NULL THEN
+    RAISE EXCEPTION 'Unauthorized';
+  END IF;
+  IF length(v_code) < 6 THEN
+    RAISE EXCEPTION '邀请码格式无效';
+  END IF;
+
+  SELECT * INTO v_group FROM public.mitok_family_groups WHERE invite_code = v_code LIMIT 1;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION '邀请码不存在或已失效';
+  END IF;
+
+  SELECT EXISTS (
+    SELECT 1 FROM public.mitok_family_members WHERE group_id = v_group.id AND user_uid = v_uid
+  ) INTO v_exists;
+
+  IF NOT v_exists THEN
+    SELECT count(*) INTO v_count FROM public.mitok_family_members WHERE group_id = v_group.id;
+    IF v_count >= v_group.seat_count THEN
+      RAISE EXCEPTION '该家庭车人数已满（上限 % 人）', v_group.seat_count;
+    END IF;
+    INSERT INTO public.mitok_family_members (group_id, user_uid, display_name, role, weight, action)
+    VALUES (v_group.id, v_uid, left(v_name, 32), 'member', 1, 'normal');
+  ELSE
+    UPDATE public.mitok_family_members
+    SET display_name = left(v_name, 32)
+    WHERE group_id = v_group.id AND user_uid = v_uid;
+  END IF;
+
+  RETURN jsonb_build_object(
+    'id', v_group.id,
+    'name', v_group.name,
+    'seat_count', v_group.seat_count
+  );
+END;
+$$;
+
+-- 7. 安全 RPC：仅车主可重置邀请码（旧邀请码立刻作废）
+CREATE OR REPLACE FUNCTION public.mitok_rotate_invite_code(p_group_id uuid)
+RETURNS text
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_uid uuid := auth.uid();
+  v_code text := upper(substr(replace(gen_random_uuid()::text, '-', ''), 1, 8));
+BEGIN
+  IF v_uid IS NULL OR NOT public.mitok_is_group_owner(p_group_id) THEN
+    RAISE EXCEPTION '仅车主可重置邀请码';
+  END IF;
+  UPDATE public.mitok_family_groups
+  SET invite_code = v_code, updated_at = now()
+  WHERE id = p_group_id;
+  RETURN v_code;
+END;
+$$;
+
+-- 8. 启用 RLS 与严格组内隔离策略
+ALTER TABLE public.mitok_family_groups ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.mitok_family_members ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.mitok_family_usage ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS mitok_groups_select ON public.mitok_family_groups;
+CREATE POLICY mitok_groups_select ON public.mitok_family_groups
+  FOR SELECT TO authenticated USING (public.mitok_is_group_member(id));
+
+DROP POLICY IF EXISTS mitok_groups_update ON public.mitok_family_groups;
+CREATE POLICY mitok_groups_update ON public.mitok_family_groups
+  FOR UPDATE TO authenticated USING (owner_uid = auth.uid()) WITH CHECK (owner_uid = auth.uid());
+
+DROP POLICY IF EXISTS mitok_groups_delete ON public.mitok_family_groups;
+CREATE POLICY mitok_groups_delete ON public.mitok_family_groups
+  FOR DELETE TO authenticated USING (owner_uid = auth.uid());
+
+DROP POLICY IF EXISTS mitok_members_select ON public.mitok_family_members;
+CREATE POLICY mitok_members_select ON public.mitok_family_members
+  FOR SELECT TO authenticated USING (public.mitok_is_group_member(group_id));
+
+DROP POLICY IF EXISTS mitok_members_update_owner ON public.mitok_family_members;
+CREATE POLICY mitok_members_update_owner ON public.mitok_family_members
+  FOR UPDATE TO authenticated
+  USING (public.mitok_is_group_owner(group_id))
+  WITH CHECK (public.mitok_is_group_owner(group_id));
+
+DROP POLICY IF EXISTS mitok_members_delete ON public.mitok_family_members;
+CREATE POLICY mitok_members_delete ON public.mitok_family_members
+  FOR DELETE TO authenticated
+  USING (public.mitok_is_group_owner(group_id) OR user_uid = auth.uid());
+
+DROP POLICY IF EXISTS mitok_usage_select ON public.mitok_family_usage;
+CREATE POLICY mitok_usage_select ON public.mitok_family_usage
+  FOR SELECT TO authenticated USING (public.mitok_is_group_member(group_id));
+
+DROP POLICY IF EXISTS mitok_usage_insert_self ON public.mitok_family_usage;
+CREATE POLICY mitok_usage_insert_self ON public.mitok_family_usage
+  FOR INSERT TO authenticated
+  WITH CHECK (user_uid = auth.uid() AND public.mitok_is_group_member(group_id));
+
+DROP POLICY IF EXISTS mitok_usage_update_self ON public.mitok_family_usage;
+CREATE POLICY mitok_usage_update_self ON public.mitok_family_usage
+  FOR UPDATE TO authenticated
+  USING (user_uid = auth.uid() AND public.mitok_is_group_member(group_id))
+  WITH CHECK (user_uid = auth.uid() AND public.mitok_is_group_member(group_id));
+
+DROP POLICY IF EXISTS mitok_usage_delete_self ON public.mitok_family_usage;
+CREATE POLICY mitok_usage_delete_self ON public.mitok_family_usage
+  FOR DELETE TO authenticated
+  USING (user_uid = auth.uid() OR public.mitok_is_group_owner(group_id));
+
+-- 9. 授权（标准 Supabase 角色；兼容平台如使用带实例后缀的角色名，部署时替换角色后缀即可）
+GRANT SELECT, UPDATE, DELETE ON public.mitok_family_groups TO authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.mitok_family_members TO authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.mitok_family_usage TO authenticated;
+GRANT ALL ON public.mitok_family_groups, public.mitok_family_members, public.mitok_family_usage TO service_role;
+GRANT EXECUTE ON FUNCTION
+  public.mitok_is_group_member(uuid),
+  public.mitok_is_group_owner(uuid),
+  public.mitok_create_family_group(text, integer, text),
+  public.mitok_join_family_group(text, text),
+  public.mitok_rotate_invite_code(uuid)
+TO authenticated, service_role;
+
+NOTIFY pgrst, 'reload schema';

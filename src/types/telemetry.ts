@@ -521,14 +521,33 @@ export interface FamilyBudgetStatus {
   updatedAt: string; // 生成时刻 ISO-8601
 }
 
-/** GET /api/family 返回的家庭拼车完整看板载荷（本地与远程模式统一契约） */
+/** 通用 Supabase / PostgREST 兼容云端同步状态（SSO / OAuth 登录与家庭组邀请码元数据） */
+export interface FamilyCloudState {
+  configured: boolean; // 本机是否已配置云端 BaaS（Supabase 或兼容实例）地址
+  loggedIn: boolean; // 当前用户是否已通过 OAuth/SSO/邮箱登录
+  url: string; // 云端 BaaS API 地址（不含密钥）
+  authProvider: string; // OAuth/SSO Provider 名称（留空则走邮箱密码登录）
+  providerLabel: string; // 登录按钮展示名（如 云端账号 / Google / GitHub）
+  userUid?: string; // 当前登录用户 UID
+  userLabel?: string; // 当前登录用户显示名
+  activeGroupId?: string; // 当前选中的云端家庭组 ID
+  activeGroupName?: string; // 当前云端家庭组名称
+  inviteCode?: string; // 当前家庭组 8 位邀请码（同组成员可见，供拉人入车）
+  seatCount?: number; // 家庭组设定总人数（用于平分总池百分比）
+  isGroupOwner?: boolean; // 当前用户是否为该家庭组车主
+  error?: string; // 最近一次云端请求错误提示
+  groups: Array<{ id: string; name: string; seatCount: number; inviteCode: string; isOwner: boolean }>;
+}
+
+/** GET /api/family 返回的家庭拼车完整看板载荷（本地、远程与云端 Supabase 统一契约） */
 export interface FamilyDashboardPayload {
   mode: "remote" | "local"; // 当前服务运行模式
-  configured: boolean; // 是否已启用家庭车/预算配置
+  configured: boolean; // 是否已启用家庭车配置
   canManage: boolean; // 当前会话是否具备车主管理写权限
   requiresAdminUnlock?: boolean; // 远程模式下需输入车主口令解锁管理时为 true
-  remoteUrl?: string; // 已检测到的远程看板地址（供生成上车命令或一键跳转）
+  remoteUrl?: string; // 已检测到的远程看板地址（供生成上车命令）
   localMemberBudget?: FamilyBudgetStatus | null; // 成员本机拉回的拼车预算状态快照
+  cloud?: FamilyCloudState; // 可选：通用 Supabase / 兼容 BaaS 云同步与家庭组状态
   config: {
     enabled: boolean;
     rules: FamilyRulesConfig;

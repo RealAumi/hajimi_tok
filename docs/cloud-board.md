@@ -165,7 +165,22 @@ npm run remote:shortcut -- --url https://your-mitok-domain.example.com
 
 ## 家庭拼车（多人共享 7d 总池）
 
-如果你与家人/朋友共用同一个 Google 家庭组配额池（如 20X / 200X 共享池），可在看板顶栏点击 **「家庭车」**：
+如果你与家人/朋友共用同一个配额池（如 20X / 200X 共享池），可在看板顶栏点击 **「家庭车」**，支持以下两种跨机同步方式：
+
+### 方式一：通用 Supabase / PostgREST 云端同步（推荐，免自建服务器）
+
+适合不希望单独维护 VPS/公网看板、希望成员用各自账号登录并严格隔离组内数据的车队：
+
+1. **初始化表与行级隔离（RLS）**：在任意 [Supabase](https://supabase.com/)（或兼容 PostgreSQL + PostgREST + GoTrue 的 BaaS）项目的 SQL Editor 中执行 [`deploy/supabase-family/schema.sql`](../deploy/supabase-family/schema.sql)（详细说明见 [`deploy/supabase-family/README.md`](../deploy/supabase-family/README.md)）。
+2. **连接云端服务**：在本地 MiTok 看板点顶栏 **「家庭车」→「连接 Supabase 云同步」**，填入项目 `URL`、公开 `Anon Key`（切勿使用 `service_role` Key）及可选的 OAuth Provider（如 `github` / `google`，留空则走邮箱密码登录）。
+3. **凭邀请码上车**：
+   - 车主登录后选人数（`2 ~ 6 人`）点「创建」，将生成的 **8 位邀请码** 发给成员；
+   - 成员用自己账号登录后输入邀请码即自动上车并定时上报匿名 7d 统计（绝不上传对话标题、正文或目录路径）；
+   - 数据库 RLS 严格保证**只能查看自己所在家庭组、只能写入本人用量**，跨组完全不可见。
+
+### 方式二：复用自托管远程看板（成员令牌上报）
+
+如果你已按上文部署了个人远程看板，也可直接在远程看板使用：
 
 1. **车主选人数**：在远程看板输入车主口令解锁（支持可选环境变量 `ADMIN_PASSWORD`，未单独配置时默认直接输入已有的 `PUSH_TOKEN`），直接点选 **`2 / 3 / 4 / 5 / 6 人`**（或点「加人」/「调比例」微调），系统自动按人数平分 7d 总池百分比，无需手动填美元上限或复杂阈值。
 2. **成员一键匿名上车**：点击成员右侧 **「上车码」** 复制发给对方，对方在 MiTok 目录运行一次即可完成绑定并开启定时匿名上报与本机提醒：

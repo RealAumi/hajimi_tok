@@ -18,6 +18,7 @@
 - `multiSourceHelpers.ts`｜多源编排辅助层：跨目录/跨源扫描器去重合并、状态文件非破坏兼容继承与单账号 7d 周剩余配额徽章计算
 - `multiSource.ts`｜多账号共享扫描与 T3 索引、跨源 `conversationId` 去重、同账号多目录与副机脱敏账本及副机实时配额/健康状态（`peerStatuses`）合并、单源 `accountKey` 身份透出防云端副机误拆、融合已停用历史源与副机全历史总额的成就累计拆解、多源组合响应缓存、单账号周剩余配额直出与分账号状态隔离编排
 - `peerLedger.ts`｜跨机脱敏账本模型（`.json.gz` gzip 原子落盘兼容旧 `.json`、共享单次解析缓存、6 位小数费用舍入精简、副机全历史 `lifetimeTotalTokens` 透传）、匿名邮箱哈希账号匹配、副机实时配额与同步健康状态（`readPeerSyncStatuses`）、窗外历史差额提取、本机/同步/停用历史成就汇总与本机只读扫描适配层
-- `familyLocal.ts`｜本地模式 1~N 人家庭拼车与个人周预算护栏控制器（持久化 `~/.hamiji-sta/family-config.json`、复用云端分摊算法、处理 `/api/family*` 路由并同步本机预算快照至 `~/.config/mitok/family-budget.json`）
+- `familyLocal.ts`｜本地模式家庭拼车控制器（持久化 `~/.hamiji-sta/family-config.json`、复用云端分摊算法、委托 `/api/family/cloud/*` 通用 Supabase 云同步桥并同步本机预算快照至 `~/.config/mitok/family-budget.json`）
+- `supabaseFamily.ts`｜零依赖通用 Supabase/PostgREST 家庭拼车云同步桥（OAuth/SSO/邮箱登录、Token 自动续期、RLS 隔离建组与 8 位邀请码入组、本机脱敏 7d 用量定时上报与百分比平分视图）
 - `app.ts`｜HTTP API（`/api/*`、`GET /api/sources`、`GET /api/hook/compact/status`、`POST /api/hook/compact/repair`、`/api/family*`、`?source=`、`nodeLimit`、可选 `/api/summary` SWR 非阻塞回源、`summary`/`conversations/:id` `WeakMap` 序列化+ETag 304+gzip 缓存）与不可变静态资源内存缓存托管
 - `index.ts`｜本地常驻服务入口（`:4318`，启用 SWR 非阻塞响应）、多账号编排、本地家庭车控制器挂载、可选低配额预警轮询、400K 压缩提醒启动与每 30 分钟幂等自愈、每 30 分钟远端 `shared-resets.json` 静默同步、每 10 分钟后台静默自更新、可选仓库外后置远程发版钩子，以及支持单/多账号、每 10 分钟 ±15% 抖动按需刷新、手动刷新接口与有界失败重试的 `agy` 官方周剩同步

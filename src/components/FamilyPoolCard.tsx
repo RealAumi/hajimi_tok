@@ -1,10 +1,10 @@
 /**
  * Input: FamilyDashboardPayload、FamilyMemberAction、FamilyMemberSummary 类型、@/lib/format 格式化函数与现有 Radix UI 原语。
- * Output: 导出 buildMemberJoinCommand、useFamilyPoolState、FamilyHeaderButton、FamilyPoolCard 与 FamilyPoolSection，以纯 7d 总池百分比平分为核心展示家庭拼车分摊进度。
+ * Output: 导出 buildMemberJoinCommand、useFamilyPoolState、FamilyHeaderButton、FamilyPoolCard 与 FamilyPoolSection，支持 OAuth/SSO 回调接管、纯 7d 总池百分比平分进度展示与云端邀请码一键复制。
  * Pos: 主看板顶部家庭拼车状态钩子、顶栏入口按钮与极简百分比分摊卡片（src/components/FamilyPoolCard.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
-import { lazy, memo, Suspense, useCallback, useEffect, useState } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -37,10 +37,12 @@ export interface FamilyPoolCardProps {
   onQuickAction: (memberId: string, patch: { action?: FamilyMemberAction; bonusPct?: number }) => Promise<void>;
 }
 
-/** 托管家庭拼车数据拉取、定时同步与快捷操作 */
+/** 托管家庭拼车数据拉取、OAuth 回调接管、定时同步与快捷操作 */
 export function useFamilyPoolState(cycle: string, selectedModel: string, active: boolean) {
   const [data, setData] = useState<FamilyDashboardPayload | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
+  const isCloudGroupRef = useRef(false);
+  isCloudGroupRef.current = Boolean(data?.cloud?.activeGroupId);
 
   const refresh = useCallback(async () => {
     try {
@@ -52,13 +54,53 @@ export function useFamilyPoolState(cycle: string, selectedModel: string, active:
   }, [cycle, selectedModel]);
 
   const quickAction = useCallback(async (memberId: string, patch: { action?: FamilyMemberAction; bonusPct?: number }) => {
-    const res = await fetch(`/api/family/members/${encodeURIComponent(memberId)}/action`, {
+    const endpoint = isCloudGroupRef.current
+      ? `/api/family/cloud/members/${encodeURIComponent(memberId)}/action`
+      : `/api/family/members/${encodeURIComponent(memberId)}/action`;
+    const res = await fetch(endpoint, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(patch),
     });
-    if (res.ok) setData((await res.json()) as FamilyDashboardPayload);
-  }, []);
+    if (res.ok) {
+      const json = (await res.json()) as Partial<FamilyDashboardPayload>;
+      if (json && typeof json === "object" && "pool" in json && "members" in json) {
+        setData(json as FamilyDashboardPayload);
+      } else {
+        await refresh();
+      }
+    }
+  }, [refresh]);
+
+  // 接管 Supabase / 兼容 BaaS OAuth 回调的 #access_token=...，写回本机后端并立即清除地址栏 Token
+  useEffect(() => {
+    if (!active || typeof window === "undefined") return;
+    const rawHash = window.location.hash || "";
+    if (!rawHash.includes("access_token=")) return;
+    const hashParams = new URLSearchParams(rawHash.replace(/^#/, ""));
+    const accessToken = hashParams.get("access_token")?.trim() || "";
+    const refreshToken = hashParams.get("refresh_token")?.trim() || "";
+    if (!accessToken) return;
+    window.history.replaceState(null, "", window.location.pathname + window.location.search);
+    void (async () => {
+      try {
+        const res = await fetch("/api/family/cloud/session", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ accessToken, refreshToken }),
+        });
+        const json = res.ok ? ((await res.json()) as { dashboard?: FamilyDashboardPayload | null }) : null;
+        if (json?.dashboard) {
+          setData(json.dashboard);
+        } else {
+          await refresh();
+          setDialogOpen(true);
+        }
+      } catch {
+        await refresh();
+      }
+    })();
+  }, [active, refresh]);
 
   useEffect(() => {
     if (!active) return;
@@ -67,7 +109,7 @@ export function useFamilyPoolState(cycle: string, selectedModel: string, active:
     return () => window.clearInterval(timer);
   }, [active, refresh]);
 
-  return { data, setData, dialogOpen, setDialogOpen, quickAction };
+  return { data, setData, refresh, dialogOpen, setDialogOpen, quickAction };
 }
 
 /** 顶栏右上角紧凑「家庭车」配置入口按钮 */
@@ -113,7 +155,13 @@ export function FamilyPoolSection({ family }: { family: ReturnType<typeof useFam
       <FamilyPoolCard data={family.data} onOpenConfig={() => family.setDialogOpen(true)} onQuickAction={family.quickAction} />
       {family.dialogOpen && (
         <Suspense fallback={null}>
-          <FamilyConfigDialog open={family.dialogOpen} onOpenChange={family.setDialogOpen} data={family.data} onUpdated={family.setData} />
+          <FamilyConfigDialog
+            open={family.dialogOpen}
+            onOpenChange={family.setDialogOpen}
+            data={family.data}
+            onUpdated={family.setData}
+            onRefresh={family.refresh}
+          />
         </Suspense>
       )}
     </>
@@ -216,7 +264,8 @@ export const FamilyPoolCard = memo(function FamilyPoolCard({
 
   if (!data.configured) return null;
 
-  const { pool, config, members, canManage, mode, remoteUrl } = data;
+  const { pool, config, members, canManage, mode, remoteUrl, cloud } = data;
+  const isCloudGroup = Boolean(cloud?.activeGroupId);
   const rules = config.rules;
   const tokenMap = new Map((config.members || []).map((m) => [m.id, m.token || ""]));
   const shareUrl = mode === "remote" && typeof window !== "undefined" ? window.location.origin : remoteUrl || "";
@@ -226,6 +275,15 @@ export const FamilyPoolCard = memo(function FamilyPoolCard({
     pool.unattributedCostUsd >= 2 &&
     pool.unattributedPct >= 15;
   const resetHint = formatResetShort(pool.officialResetInHours);
+
+  const handleCopyInvite = async () => {
+    if (!cloud?.inviteCode) return;
+    try {
+      await navigator.clipboard.writeText(cloud.inviteCode);
+      setCopiedId("__invite__");
+      setTimeout(() => setCopiedId((prev) => (prev === "__invite__" ? null : prev)), 2000);
+    } catch { /* ignore */ }
+  };
 
   const handleCopy = async (member: FamilyMemberSummary) => {
     const tok = tokenMap.get(member.id);
@@ -256,8 +314,21 @@ export const FamilyPoolCard = memo(function FamilyPoolCard({
           <Users className="size-4 shrink-0 text-[var(--theme-accent)]" />
           <h2 className="truncate text-sm font-semibold text-[var(--theme-text)]">{rules.poolName}</h2>
           <Badge variant="secondary" className="h-5 rounded-md px-1.5 font-mono text-[10.5px] tabular-nums">
-            {members.length} 人共享
+            {isCloudGroup && pool.activeMemberCount < pool.memberCount
+              ? `${pool.activeMemberCount}/${pool.memberCount} 人共享`
+              : `${pool.memberCount} 人共享`}
           </Badge>
+          {isCloudGroup && cloud?.inviteCode && (
+            <button
+              type="button"
+              onClick={() => void handleCopyInvite()}
+              className="inline-flex h-5 cursor-pointer items-center gap-1 rounded-md border border-[var(--theme-border)] bg-[var(--theme-surface-elevated)]/70 px-1.5 font-mono text-[10.5px] text-[var(--theme-text-secondary)] hover:bg-[var(--theme-surface-elevated)]"
+              title="点击复制 8 位邀请码，发给成员登录后输入即可加入"
+            >
+              {copiedId === "__invite__" ? <Check className="size-2.5 text-emerald-500" /> : <Copy className="size-2.5" />}
+              <span>{copiedId === "__invite__" ? "已复制" : `邀请码 ${cloud.inviteCode}`}</span>
+            </button>
+          )}
           {pool.officialRemainingPct !== null && (
             <Badge
               variant="outline"
@@ -282,7 +353,7 @@ export const FamilyPoolCard = memo(function FamilyPoolCard({
 
         <Button variant="outline" size="xs" onClick={onOpenConfig} className="h-7 gap-1 rounded-lg px-2 text-xs">
           <Settings2 className="size-3.5" />
-          <span>{canManage ? "设置" : "解锁管理"}</span>
+          <span>{isCloudGroup || canManage ? "设置" : "解锁管理"}</span>
         </Button>
       </div>
 

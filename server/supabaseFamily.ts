@@ -1,0 +1,672 @@
+/**
+ * Input: node:crypto、node:fs、node:os、node:path、node:http、../src/types/telemetry 与标准 Supabase/PostgREST HTTP 接口。
+ * Output: 导出 createSupabaseFamilyBridge，提供标准 GoTrue OAuth/邮箱登录、Token 自动续期、安全 RPC 建组/凭邀请码入组/换码/车主停手、本机脱敏用量定时上报及 7d 纯总池百分比平分视图。
+ * Pos: 零依赖通用 Supabase/PostgREST 家庭拼车云同步引擎（server/supabaseFamily.ts），可直连公域 Supabase 或任意兼容 BaaS 实例。
+ * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
+ */
+import crypto from "node:crypto";
+import fs from "node:fs";
+import type http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import type {
+  FamilyCloudState,
+  FamilyDashboardPayload,
+  FamilyMemberAction,
+  FamilyMemberSummary,
+  QuotaCycleMode,
+  TelemetryProvider,
+} from "../src/types/telemetry";
+
+export interface SupabaseFamilyLocalConfig {
+  url: string;
+  anonKey: string;
+  authProvider: string;
+  providerLabel: string;
+  accessToken?: string;
+  refreshToken?: string;
+  expiresAtMs?: number;
+  userUid?: string;
+  userLabel?: string;
+  activeGroupId?: string;
+  deviceId?: string;
+}
+
+export interface SupabaseFamilyBridgeOptions {
+  configDir?: string;
+  fetchImpl?: typeof fetch;
+}
+
+const SYNC_THROTTLE_MS = 45_000;
+const HIGH_CONTEXT_THRESHOLD = 400_000;
+
+function writeJsonAtomic(filePath: string, data: unknown): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString("hex")}.tmp`;
+  fs.writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+  fs.renameSync(tmp, filePath);
+}
+
+export function isValidSupabaseUrl(raw: string): boolean {
+  const text = String(raw || "").trim();
+  if (!text) return false;
+  try {
+    const u = new URL(text);
+    if (u.protocol === "https:") return true;
+    return u.protocol === "http:" && (u.hostname === "127.0.0.1" || u.hostname === "localhost");
+  } catch {
+    return false;
+  }
+}
+
+function decodeJwtPayload(token: string): Record<string, unknown> | null {
+  try {
+    const parts = String(token || "").split(".");
+    if (parts.length < 2) return null;
+    const b64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    return JSON.parse(Buffer.from(b64, "base64").toString("utf8")) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+function extractUserFromAuthObj(user: Record<string, unknown> | null | undefined, token: string): { uid: string; label: string } {
+  const jwt = decodeJwtPayload(token);
+  const meta = ((user?.user_metadata || jwt?.user_metadata || {}) as Record<string, unknown>);
+  const uid = String(user?.id || jwt?.sub || "").trim();
+  const email = String(user?.email || jwt?.email || "").trim();
+  const emailPrefix = email.includes("@") ? email.split("@")[0] : "";
+  const label = String(meta.name || meta.full_name || meta.preferred_username || meta.sso_mis || emailPrefix || uid.slice(0, 8) || "成员").trim().slice(0, 32);
+  return { uid, label };
+}
+
+function sanitizeDeviceId(): string {
+  const raw = os.hostname().toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 24);
+  return raw || "device";
+}
+
+function formatErr(status: number, bodyText: string): string {
+  try {
+    const j = JSON.parse(bodyText) as { message?: string; msg?: string; error_description?: string; error?: string };
+    return j.message || j.msg || j.error_description || j.error || `HTTP ${status}`;
+  } catch {
+    return bodyText.slice(0, 140) || `HTTP ${status}`;
+  }
+}
+
+/** 创建零依赖通用 Supabase/PostgREST 家庭车桥接器 */
+export function createSupabaseFamilyBridge(
+  provider: TelemetryProvider,
+  options: SupabaseFamilyBridgeOptions = {}
+) {
+  const configDir = options.configDir || path.join(os.homedir(), ".config", "mitok");
+  const configPath = path.join(configDir, "supabase-family.json");
+  const budgetPath = path.join(configDir, "family-budget.json");
+  const fetchFn = options.fetchImpl || fetch;
+  let lastSyncedAtMs = 0;
+
+  function loadCfg(): SupabaseFamilyLocalConfig | null {
+    try {
+      if (!fs.existsSync(configPath)) return null;
+      const parsed = JSON.parse(fs.readFileSync(configPath, "utf8")) as SupabaseFamilyLocalConfig;
+      if (!parsed || typeof parsed !== "object" || !isValidSupabaseUrl(parsed.url) || !parsed.anonKey) return null;
+      return {
+        ...parsed,
+        url: parsed.url.replace(/\/+$/, ""),
+        authProvider: String(parsed.authProvider || "").trim(),
+        providerLabel: String(parsed.providerLabel || "云端账号").trim(),
+        deviceId: parsed.deviceId || sanitizeDeviceId(),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  function saveCfg(next: SupabaseFamilyLocalConfig): void {
+    writeJsonAtomic(configPath, { ...next, url: next.url.replace(/\/+$/, ""), deviceId: next.deviceId || sanitizeDeviceId() });
+  }
+
+  async function ensureAccessToken(cfg: SupabaseFamilyLocalConfig): Promise<SupabaseFamilyLocalConfig | null> {
+    if (!cfg.accessToken) return null;
+    const now = Date.now();
+    const jwt = decodeJwtPayload(cfg.accessToken);
+    const expMs = cfg.expiresAtMs || (typeof jwt?.exp === "number" ? jwt.exp * 1000 : 0);
+    if (!expMs || expMs - now > 120_000) return cfg;
+    if (!cfg.refreshToken) return null;
+
+    try {
+      const res = await fetchFn(`${cfg.url}/auth/v1/token?grant_type=refresh_token`, {
+        method: "POST",
+        headers: { apikey: cfg.anonKey, "Content-Type": "application/json" },
+        body: JSON.stringify({ refresh_token: cfg.refreshToken }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!res.ok) return null;
+      const data = (await res.json()) as { access_token?: string; refresh_token?: string; expires_in?: number; user?: Record<string, unknown> };
+      if (!data.access_token) return null;
+      const u = extractUserFromAuthObj(data.user, data.access_token);
+      const updated: SupabaseFamilyLocalConfig = {
+        ...cfg,
+        accessToken: data.access_token,
+        refreshToken: data.refresh_token || cfg.refreshToken,
+        expiresAtMs: Date.now() + (Number(data.expires_in) || 3600) * 1000,
+        userUid: u.uid || cfg.userUid,
+        userLabel: u.label || cfg.userLabel,
+      };
+      saveCfg(updated);
+      return updated;
+    } catch {
+      return null;
+    }
+  }
+
+  async function pgFetch(
+    cfg: SupabaseFamilyLocalConfig,
+    relPath: string,
+    init: { method?: string; body?: unknown; prefer?: string } = {}
+  ): Promise<{ ok: boolean; status: number; data: unknown; error?: string }> {
+    const headers: Record<string, string> = {
+      apikey: cfg.anonKey,
+      Authorization: `Bearer ${cfg.accessToken}`,
+      Accept: "application/json",
+    };
+    if (init.body !== undefined) headers["Content-Type"] = "application/json";
+    if (init.prefer) headers.Prefer = init.prefer;
+    const res = await fetchFn(`${cfg.url}/rest/v1/${relPath}`, {
+      method: init.method || "GET",
+      headers,
+      body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
+      signal: AbortSignal.timeout(10_000),
+    });
+    const text = await res.text();
+    if (!res.ok) return { ok: false, status: res.status, data: null, error: formatErr(res.status, text) };
+    if (!text.trim()) return { ok: true, status: res.status, data: null };
+    try { return { ok: true, status: res.status, data: JSON.parse(text) }; } catch { return { ok: true, status: res.status, data: text }; }
+  }
+
+  async function syncSelfUsage(cfg: SupabaseFamilyLocalConfig, groupId: string, force = false): Promise<void> {
+    if (!cfg.userUid || (!force && Date.now() - lastSyncedAtMs < SYNC_THROTTLE_MS)) return;
+    const summary = provider.getSummary({ source: "all", cycle: "7d" as QuotaCycleMode, nodeLimit: 0 });
+    const lqEntries = Object.values(summary.liveQuota || {}).filter((x) => x && Number.isFinite(x.remainingPct));
+    lqEntries.sort((a, b) => a.remainingPct - b.remainingPct);
+    const live = lqEntries[0];
+    const highCtx = (summary.conversations || []).filter((c) => (Number(c.peakContextUsed) || 0) >= HIGH_CONTEXT_THRESHOLD).length;
+    const row = {
+      group_id: groupId,
+      user_uid: cfg.userUid,
+      device_id: cfg.deviceId || sanitizeDeviceId(),
+      cycle_key: "7d",
+      pool_key: "all",
+      cost_usd: Math.round((Number(summary.totals.estimatedCostUsd) || 0) * 10000) / 10000,
+      today_cost_usd: Math.round((Number(summary.totals.todayEstimatedCostUsd) || 0) * 10000) / 10000,
+      total_tokens: Math.round(Number(summary.totals.totalTokens) || 0),
+      call_count: Math.round(Number(summary.totals.callCount) || 0),
+      cache_hit_rate: Math.round((Number(summary.totals.cacheHitRate) || 0) * 10000) / 10000,
+      high_context_calls: highCtx,
+      official_remaining_pct: live ? Math.round(live.remainingPct * 10) / 10 : null,
+      official_reset_time: live?.resetTime || null,
+      synced_at: new Date().toISOString(),
+    };
+    const r = await pgFetch(cfg, "mitok_family_usage?on_conflict=group_id,user_uid,device_id,cycle_key,pool_key", {
+      method: "POST",
+      prefer: "resolution=merge-duplicates,return=minimal",
+      body: row,
+    });
+    if (r.ok) lastSyncedAtMs = Date.now();
+  }
+
+  function clearCloudBudgetSnapshot(): void {
+    try {
+      if (!fs.existsSync(budgetPath)) return;
+      const cur = JSON.parse(fs.readFileSync(budgetPath, "utf8")) as { source?: string };
+      if (cur?.source === "supabase-cloud") fs.rmSync(budgetPath, { force: true });
+    } catch { /* ignore */ }
+  }
+
+  function buildCloudMeta(cfg: SupabaseFamilyLocalConfig | null, extras: Partial<FamilyCloudState> = {}): FamilyCloudState {
+    if (!cfg) {
+      return { configured: false, loggedIn: false, url: "", authProvider: "", providerLabel: "云端账号", groups: [] };
+    }
+    return {
+      configured: true,
+      loggedIn: Boolean(cfg.accessToken && cfg.userUid),
+      url: cfg.url,
+      authProvider: cfg.authProvider,
+      providerLabel: cfg.providerLabel,
+      userUid: cfg.userUid,
+      userLabel: cfg.userLabel,
+      activeGroupId: cfg.activeGroupId,
+      groups: [],
+      ...extras,
+    };
+  }
+
+  async function getDashboard(opts: { forceSync?: boolean; cycle?: string; model?: string } = {}): Promise<{ active: boolean; payload?: FamilyDashboardPayload; cloud: FamilyCloudState }> {
+    const rawCfg = loadCfg();
+    if (!rawCfg) return { active: false, cloud: buildCloudMeta(null) };
+
+    const cfg = await ensureAccessToken(rawCfg);
+    if (!cfg || !cfg.userUid) {
+      return { active: false, cloud: buildCloudMeta({ ...rawCfg, accessToken: undefined, userUid: undefined }) };
+    }
+
+    const gRes = await pgFetch(cfg, "mitok_family_groups?select=id,name,invite_code,seat_count,owner_uid,owner_label,created_at&order=created_at.desc");
+    if (!gRes.ok) {
+      return { active: false, cloud: buildCloudMeta(cfg, { error: gRes.error }) };
+    }
+    const groups = (Array.isArray(gRes.data) ? gRes.data : []) as Array<{
+      id: string; name: string; invite_code: string; seat_count: number; owner_uid: string; owner_label: string;
+    }>;
+    const groupRefs = groups.map((g) => ({
+      id: g.id, name: g.name, seatCount: g.seat_count, inviteCode: g.invite_code, isOwner: g.owner_uid === cfg.userUid,
+    }));
+    const activeGroup = groups.find((g) => g.id === cfg.activeGroupId) || groups[0] || null;
+    if (!activeGroup) {
+      return { active: false, cloud: buildCloudMeta(cfg, { groups: groupRefs }) };
+    }
+    if (cfg.activeGroupId !== activeGroup.id) {
+      cfg.activeGroupId = activeGroup.id;
+      saveCfg(cfg);
+    }
+
+    await syncSelfUsage(cfg, activeGroup.id, Boolean(opts.forceSync));
+
+    const [mRes, uRes] = await Promise.all([
+      pgFetch(cfg, `mitok_family_members?group_id=eq.${encodeURIComponent(activeGroup.id)}&select=user_uid,display_name,role,weight,action,joined_at`),
+      pgFetch(cfg, `mitok_family_usage?group_id=eq.${encodeURIComponent(activeGroup.id)}&cycle_key=eq.7d&pool_key=eq.all&select=*`),
+    ]);
+    const memberRows = (Array.isArray(mRes.data) ? mRes.data : []) as Array<{
+      user_uid: string; display_name: string; role: "owner" | "member"; weight: number; action: FamilyMemberAction; joined_at: string;
+    }>;
+    const usageRows = (Array.isArray(uRes.data) ? uRes.data : []) as Array<{
+      user_uid: string; device_id: string; cost_usd: number; today_cost_usd: number; total_tokens: number; call_count: number;
+      cache_hit_rate: number; high_context_calls: number; official_remaining_pct: number | null; official_reset_time: string | null; synced_at: string;
+    }>;
+
+    const nowMs = Date.now();
+    let bestLive: { pct: number; reset: string; ts: number } | null = null;
+    const usageByUid = new Map<string, {
+      costUsd: number; todayCostUsd: number; totalTokens: number; callCount: number; weightedHit: number; highCtx: number; devices: Set<string>; lastSeenMs: number;
+    }>();
+    for (const u of usageRows) {
+      const ts = Date.parse(u.synced_at || "") || 0;
+      if (u.official_remaining_pct !== null && Number.isFinite(Number(u.official_remaining_pct)) && nowMs - ts < 7 * 86_400_000) {
+        if (!bestLive || ts > bestLive.ts) {
+          bestLive = { pct: Number(u.official_remaining_pct), reset: String(u.official_reset_time || ""), ts };
+        }
+      }
+      const cur = usageByUid.get(u.user_uid) || { costUsd: 0, todayCostUsd: 0, totalTokens: 0, callCount: 0, weightedHit: 0, highCtx: 0, devices: new Set<string>(), lastSeenMs: 0 };
+      const tok = Number(u.total_tokens) || 0;
+      cur.costUsd += Number(u.cost_usd) || 0;
+      cur.todayCostUsd += Number(u.today_cost_usd) || 0;
+      cur.totalTokens += tok;
+      cur.callCount += Number(u.call_count) || 0;
+      cur.weightedHit += (Number(u.cache_hit_rate) || 0) * Math.max(1, tok);
+      cur.highCtx += Number(u.high_context_calls) || 0;
+      cur.devices.add(u.device_id || "device");
+      if (ts > cur.lastSeenMs) cur.lastSeenMs = ts;
+      usageByUid.set(u.user_uid, cur);
+    }
+
+    const officialRemainingPct = bestLive ? Math.round(bestLive.pct * 10) / 10 : null;
+    const officialResetTime = bestLive?.reset || "";
+    const resetMs = Date.parse(officialResetTime || "");
+    const officialResetInHours = Number.isFinite(resetMs) && resetMs > nowMs ? Math.round(((resetMs - nowMs) / 3600_000) * 10) / 10 : null;
+    const officialPoolUsedPct = officialRemainingPct !== null ? Math.max(0, Math.round((100 - officialRemainingPct) * 10) / 10) : null;
+    const graceActive = Boolean(officialResetInHours !== null && officialResetInHours > 0 && officialResetInHours <= 24 && officialRemainingPct !== null && officialRemainingPct >= 40);
+
+    // 席位基准：按总权重与预设席位数两者取较大值，避免刚开 5 人车仅 2 人入组时被误算为每人 50%
+    const sumJoinedWeight = memberRows.reduce((a, m) => a + (Number(m.weight) > 0 ? Number(m.weight) : 1), 0);
+    const missingSeats = Math.max(0, activeGroup.seat_count - memberRows.length);
+    const totalWeight = sumJoinedWeight + missingSeats || 1;
+
+    let reportedTotalCostUsd = 0;
+    let reportedTotalTokens = 0;
+    let reportedCallCount = 0;
+    for (const m of memberRows) {
+      const u = usageByUid.get(m.user_uid);
+      if (!u) continue;
+      reportedTotalCostUsd += u.costUsd;
+      reportedTotalTokens += u.totalTokens;
+      reportedCallCount += u.callCount;
+    }
+
+    const isOwner = activeGroup.owner_uid === cfg.userUid;
+    const members: FamilyMemberSummary[] = memberRows.map((m) => {
+      const u = usageByUid.get(m.user_uid);
+      const costUsd = Math.round((u?.costUsd || 0) * 10000) / 10000;
+      const totalTokens = u?.totalTokens || 0;
+      const w = Number(m.weight) > 0 ? Number(m.weight) : 1;
+      const baseSharePct = Math.round((w / totalWeight) * 1000) / 10;
+      const shareOfReportedPct = reportedTotalCostUsd > 0 ? Math.round((costUsd / reportedTotalCostUsd) * 1000) / 10 : 0;
+      const usedPoolPct = officialPoolUsedPct !== null
+        ? reportedTotalCostUsd > 0 ? Math.round(officialPoolUsedPct * (costUsd / reportedTotalCostUsd) * 10) / 10 : 0
+        : null;
+      const usedPctOfFairShare = usedPoolPct !== null ? Math.round((usedPoolPct / baseSharePct) * 1000) / 10 : null;
+      const action: FamilyMemberAction = m.action === "pause" || m.action === "warn" ? m.action : "normal";
+      let status: FamilyMemberSummary["status"] = "ok";
+      if (action === "pause") status = "paused";
+      else if (graceActive) status = "grace";
+      else if (usedPctOfFairShare !== null && usedPctOfFairShare >= 100) status = "over";
+      else if (action === "warn" || (usedPctOfFairShare !== null && usedPctOfFairShare >= 80)) status = "warn";
+
+      return {
+        id: m.user_uid,
+        label: m.display_name,
+        ...(m.role === "owner" ? { isOwner: true } : {}),
+        weight: w,
+        bonusPct: 0,
+        baseSharePct,
+        effectiveSharePct: baseSharePct,
+        action,
+        costUsd,
+        todayCostUsd: Math.round((u?.todayCostUsd || 0) * 10000) / 10000,
+        totalTokens,
+        callCount: u?.callCount || 0,
+        cacheHitRate: totalTokens > 0 && u ? Math.min(1, u.weightedHit / totalTokens) : 0,
+        highContextCalls: u?.highCtx || 0,
+        shareOfReportedPct,
+        usedPoolPct,
+        usedPctOfFairShare,
+        budgetUsd: null,
+        status,
+        deviceCount: u?.devices.size || 0,
+        lastSeenAt: u && u.lastSeenMs > 0 ? new Date(u.lastSeenMs).toISOString() : "",
+        offlineHours: u && u.lastSeenMs > 0 ? Math.max(0, Math.round(((nowMs - u.lastSeenMs) / 3600_000) * 10) / 10) : null,
+      };
+    });
+    members.sort((a, b) => b.costUsd - a.costUsd || a.label.localeCompare(b.label));
+
+    const selfRow = members.find((m) => m.id === cfg.userUid);
+    if (selfRow) {
+      try {
+        writeJsonAtomic(budgetPath, {
+          poolName: activeGroup.name,
+          memberId: selfRow.id,
+          memberLabel: selfRow.label,
+          cycle: "7d",
+          usedCostUsd: selfRow.costUsd,
+          usedPoolPct: selfRow.usedPoolPct,
+          fairSharePct: selfRow.effectiveSharePct,
+          usedPctOfShare: selfRow.usedPctOfFairShare,
+          shareOfReportedPct: selfRow.shareOfReportedPct,
+          poolRemainingPct: officialRemainingPct,
+          resetTime: officialResetTime,
+          resetInHours: officialResetInHours,
+          warnPct: 80,
+          limitPct: 100,
+          graceActive,
+          ownerAction: selfRow.action,
+          bonusPct: 0,
+          status: selfRow.status,
+          updatedAt: new Date(nowMs).toISOString(),
+          source: "supabase-cloud",
+        });
+      } catch { /* ignore */ }
+    }
+
+    const cloud = buildCloudMeta(cfg, {
+      activeGroupId: activeGroup.id,
+      activeGroupName: activeGroup.name,
+      inviteCode: activeGroup.invite_code,
+      seatCount: activeGroup.seat_count,
+      isGroupOwner: isOwner,
+      groups: groupRefs,
+    });
+
+    const payload: FamilyDashboardPayload = {
+      mode: "local",
+      configured: true,
+      canManage: isOwner,
+      cloud,
+      config: {
+        enabled: true,
+        rules: { poolName: activeGroup.name, warnPct: 80, limitPct: 100, graceHoursBeforeReset: 24, graceMinPoolRemainingPct: 40 },
+        members: memberRows.map((m) => ({
+          id: m.user_uid, label: m.display_name, weight: Number(m.weight) || 1, bonusPct: 0, action: m.action, ...(m.role === "owner" ? { isOwner: true } : {}),
+        })),
+      },
+      pool: {
+        cycle: "7d",
+        model: opts.model || "",
+        reportedTotalCostUsd: Math.round(reportedTotalCostUsd * 10000) / 10000,
+        reportedTotalTokens,
+        reportedCallCount,
+        officialRemainingPct,
+        officialResetTime,
+        officialResetInHours,
+        estimatedPoolCapUsd: null,
+        capSource: "none",
+        impliedPoolUsedUsd: null,
+        unattributedCostUsd: null,
+        unattributedPct: null,
+        graceActive,
+        memberCount: activeGroup.seat_count,
+        activeMemberCount: members.length,
+        syncedAt: new Date(nowMs).toISOString(),
+      },
+      members,
+    };
+    return { active: true, payload, cloud };
+  }
+
+  async function handleCloudHttpRoute(
+    req: http.IncomingMessage,
+    url: URL,
+    readJsonBody: (req: http.IncomingMessage, maxBytes?: number) => Promise<Record<string, unknown>>,
+    replyJson: (statusCode: number, payload: unknown) => void
+  ): Promise<boolean> {
+    const { pathname } = url;
+    if (!pathname.startsWith("/api/family/cloud")) return false;
+
+    if (pathname === "/api/family/cloud/config" && (req.method === "PUT" || req.method === "POST")) {
+      const body = await readJsonBody(req, 16 * 1024);
+      const rawUrl = String(body.url || "").trim().replace(/\/+$/, "");
+      const anonKey = String(body.anonKey || "").trim();
+      if (!rawUrl && !anonKey) {
+        if (fs.existsSync(configPath)) fs.rmSync(configPath, { force: true });
+        clearCloudBudgetSnapshot();
+        replyJson(200, { ok: true, cloud: buildCloudMeta(null) });
+        return true;
+      }
+      if (!isValidSupabaseUrl(rawUrl) || anonKey.length < 20) {
+        replyJson(400, { error: "请填入合法的 Supabase/BaaS 地址与 Anon Key" });
+        return true;
+      }
+      const prev = loadCfg();
+      saveCfg({
+        ...(prev && prev.url === rawUrl ? prev : {}),
+        url: rawUrl,
+        anonKey,
+        authProvider: String(body.authProvider ?? prev?.authProvider ?? "").trim(),
+        providerLabel: String(body.providerLabel ?? prev?.providerLabel ?? "云端账号").trim() || "云端账号",
+      });
+      const state = await getDashboard();
+      replyJson(200, { ok: true, cloud: state.cloud });
+      return true;
+    }
+
+    if (pathname === "/api/family/cloud/session" && req.method === "POST") {
+      const cfg = loadCfg();
+      if (!cfg) { replyJson(400, { error: "尚未配置云同步地址" }); return true; }
+      const body = await readJsonBody(req, 16 * 1024);
+      const accessToken = String(body.accessToken || "").trim();
+      const refreshToken = String(body.refreshToken || "").trim();
+      if (!accessToken) { replyJson(400, { error: "缺少 accessToken" }); return true; }
+      const userRes = await fetchFn(`${cfg.url}/auth/v1/user`, {
+        headers: { apikey: cfg.anonKey, Authorization: `Bearer ${accessToken}` },
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!userRes.ok) { replyJson(401, { error: "云端会话验票失败，请重新登录" }); return true; }
+      const userObj = (await userRes.json()) as Record<string, unknown>;
+      const u = extractUserFromAuthObj(userObj, accessToken);
+      const jwt = decodeJwtPayload(accessToken);
+      saveCfg({
+        ...cfg,
+        accessToken,
+        refreshToken: refreshToken || cfg.refreshToken,
+        expiresAtMs: typeof jwt?.exp === "number" ? jwt.exp * 1000 : Date.now() + 3600_000,
+        userUid: u.uid,
+        userLabel: u.label,
+      });
+      const state = await getDashboard({ forceSync: true });
+      replyJson(200, { ok: true, cloud: state.cloud, dashboard: state.payload || null });
+      return true;
+    }
+
+    if (pathname === "/api/family/cloud/login" && req.method === "POST") {
+      const cfg = loadCfg();
+      if (!cfg) { replyJson(400, { error: "尚未配置云同步地址" }); return true; }
+      const body = await readJsonBody(req, 8192);
+      const email = String(body.email || "").trim();
+      const password = String(body.password || "");
+      const signup = Boolean(body.signup);
+      if (!email || password.length < 6) { replyJson(400, { error: "请输入邮箱及至少 6 位密码" }); return true; }
+      const endpoint = signup ? `${cfg.url}/auth/v1/signup` : `${cfg.url}/auth/v1/token?grant_type=password`;
+      const res = await fetchFn(endpoint, {
+        method: "POST",
+        headers: { apikey: cfg.anonKey, "Content-Type": "application/json" },
+        body: JSON.stringify({ email, password }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      const text = await res.text();
+      if (!res.ok) { replyJson(res.status, { error: formatErr(res.status, text) }); return true; }
+      const data = JSON.parse(text) as { access_token?: string; refresh_token?: string; expires_in?: number; user?: Record<string, unknown> };
+      if (!data.access_token) { replyJson(200, { ok: true, needsConfirm: true, message: "请查收验证邮件后再登录" }); return true; }
+      const u = extractUserFromAuthObj(data.user, data.access_token);
+      saveCfg({
+        ...cfg,
+        accessToken: data.access_token,
+        refreshToken: data.refresh_token,
+        expiresAtMs: Date.now() + (Number(data.expires_in) || 3600) * 1000,
+        userUid: u.uid,
+        userLabel: u.label,
+      });
+      const state = await getDashboard({ forceSync: true });
+      replyJson(200, { ok: true, cloud: state.cloud, dashboard: state.payload || null });
+      return true;
+    }
+
+    if (pathname === "/api/family/cloud/logout" && req.method === "POST") {
+      const cfg = loadCfg();
+      if (cfg) {
+        saveCfg({ url: cfg.url, anonKey: cfg.anonKey, authProvider: cfg.authProvider, providerLabel: cfg.providerLabel, deviceId: cfg.deviceId });
+      }
+      clearCloudBudgetSnapshot();
+      replyJson(200, { ok: true });
+      return true;
+    }
+
+    const rawCfg = loadCfg();
+    const cfg = rawCfg ? await ensureAccessToken(rawCfg) : null;
+    if (!cfg || !cfg.userUid) { replyJson(401, { error: "请先登录云端账号" }); return true; }
+
+    if (pathname === "/api/family/cloud/groups" && req.method === "POST") {
+      const body = await readJsonBody(req, 8192);
+      const seatCount = Math.max(2, Math.min(32, Math.round(Number(body.seatCount) || 5)));
+      const name = String(body.name || `家庭拼车`).trim().slice(0, 48) || "家庭拼车";
+      const ownerName = String(body.displayName || cfg.userLabel || "车主").trim().slice(0, 32);
+      const r = await pgFetch(cfg, "rpc/mitok_create_family_group", {
+        method: "POST",
+        body: { p_name: name, p_seat_count: seatCount, p_owner_name: ownerName },
+      });
+      if (!r.ok) { replyJson(r.status, { error: r.error || "创建失败" }); return true; }
+      const created = r.data as { id?: string };
+      if (created?.id) { cfg.activeGroupId = created.id; saveCfg(cfg); }
+      const state = await getDashboard({ forceSync: true });
+      replyJson(200, state.payload || { ok: true, cloud: state.cloud });
+      return true;
+    }
+
+    if (pathname === "/api/family/cloud/join" && req.method === "POST") {
+      const body = await readJsonBody(req, 8192);
+      const inviteCode = String(body.inviteCode || "").trim().toUpperCase();
+      if (!inviteCode) { replyJson(400, { error: "请输入 8 位邀请码" }); return true; }
+      const displayName = String(body.displayName || cfg.userLabel || "成员").trim().slice(0, 32);
+      const r = await pgFetch(cfg, "rpc/mitok_join_family_group", {
+        method: "POST",
+        body: { p_invite_code: inviteCode, p_display_name: displayName },
+      });
+      if (!r.ok) { replyJson(r.status, { error: r.error || "加入失败" }); return true; }
+      const joined = r.data as { id?: string };
+      if (joined?.id) { cfg.activeGroupId = joined.id; saveCfg(cfg); }
+      const state = await getDashboard({ forceSync: true });
+      replyJson(200, state.payload || { ok: true, cloud: state.cloud });
+      return true;
+    }
+
+    if (pathname === "/api/family/cloud/select" && req.method === "POST") {
+      const body = await readJsonBody(req, 4096);
+      cfg.activeGroupId = String(body.groupId || "").trim() || undefined;
+      saveCfg(cfg);
+      const state = await getDashboard({ forceSync: true });
+      replyJson(200, state.payload || { ok: true, cloud: state.cloud });
+      return true;
+    }
+
+    if (pathname === "/api/family/cloud/rotate-invite" && req.method === "POST") {
+      if (!cfg.activeGroupId) { replyJson(400, { error: "未选中家庭组" }); return true; }
+      const r = await pgFetch(cfg, "rpc/mitok_rotate_invite_code", { method: "POST", body: { p_group_id: cfg.activeGroupId } });
+      if (!r.ok) { replyJson(r.status, { error: r.error || "重置失败" }); return true; }
+      const state = await getDashboard();
+      replyJson(200, state.payload || { ok: true, cloud: state.cloud });
+      return true;
+    }
+
+    if (pathname === "/api/family/cloud/seats" && req.method === "POST") {
+      if (!cfg.activeGroupId) { replyJson(400, { error: "未选中家庭组" }); return true; }
+      const body = await readJsonBody(req, 4096);
+      const seatCount = Math.max(2, Math.min(32, Math.round(Number(body.seatCount) || 5)));
+      const r = await pgFetch(cfg, `mitok_family_groups?id=eq.${encodeURIComponent(cfg.activeGroupId)}`, {
+        method: "PATCH",
+        prefer: "return=minimal",
+        body: { seat_count: seatCount, updated_at: new Date().toISOString() },
+      });
+      if (!r.ok) { replyJson(r.status, { error: r.error || "更新人数失败" }); return true; }
+      const state = await getDashboard();
+      replyJson(200, state.payload || { ok: true, cloud: state.cloud });
+      return true;
+    }
+
+    if (pathname === "/api/family/cloud/leave" && req.method === "POST") {
+      if (!cfg.activeGroupId) { replyJson(400, { error: "未选中家庭组" }); return true; }
+      const body = await readJsonBody(req, 4096);
+      const deleteGroup = Boolean(body.deleteGroup);
+      const r = deleteGroup
+        ? await pgFetch(cfg, `mitok_family_groups?id=eq.${encodeURIComponent(cfg.activeGroupId)}`, { method: "DELETE" })
+        : await pgFetch(cfg, `mitok_family_members?group_id=eq.${encodeURIComponent(cfg.activeGroupId)}&user_uid=eq.${encodeURIComponent(cfg.userUid)}`, { method: "DELETE" });
+      if (!r.ok) { replyJson(r.status, { error: r.error || "操作失败" }); return true; }
+      cfg.activeGroupId = undefined;
+      saveCfg(cfg);
+      clearCloudBudgetSnapshot();
+      const state = await getDashboard();
+      replyJson(200, state.payload || { ok: true, cloud: state.cloud });
+      return true;
+    }
+
+    const mAct = pathname.match(/^\/api\/family\/cloud\/members\/([^/]+)\/action$/);
+    if (mAct && req.method === "POST") {
+      if (!cfg.activeGroupId) { replyJson(400, { error: "未选中家庭组" }); return true; }
+      const targetUid = decodeURIComponent(mAct[1]);
+      const body = await readJsonBody(req, 4096);
+      const patch: Record<string, unknown> = {};
+      if (body.action === "pause" || body.action === "warn" || body.action === "normal") patch.action = body.action;
+      if (body.weight !== undefined && Number(body.weight) > 0) patch.weight = Math.round(Number(body.weight) * 100) / 100;
+      if (Object.keys(patch).length === 0) { replyJson(400, { error: "无有效更新字段" }); return true; }
+      const r = await pgFetch(cfg, `mitok_family_members?group_id=eq.${encodeURIComponent(cfg.activeGroupId)}&user_uid=eq.${encodeURIComponent(targetUid)}`, {
+        method: "PATCH",
+        prefer: "return=minimal",
+        body: patch,
+      });
+      if (!r.ok) { replyJson(r.status, { error: r.error || "更新失败" }); return true; }
+      const state = await getDashboard();
+      replyJson(200, state.payload || { ok: true, cloud: state.cloud });
+      return true;
+    }
+
+    replyJson(404, { error: "Cloud family endpoint not found" });
+    return true;
+  }
+
+  return { getDashboard, handleCloudHttpRoute };
+}

@@ -1,6 +1,6 @@
 /**
- * Input: vitest、node:child_process、node:fs、node:net、node:os、node:path、node:url、node:zlib、deploy/remote-board/familyStore.mjs、server/familyLocal.ts、server/app.ts 与 scripts/family-budget-hook.mjs。
- * Output: 覆盖多人家庭车纯百分比平分总池、自动校准黑洞反推、重置前余量宽限期、远程看板成员令牌权限隔离与强制匿名、令牌轮换、车主停手下发及本地 PreInvocation 百分比提醒去重回归单测。
+ * Input: vitest、node:child_process、node:fs、node:net、node:os、node:path、node:url、node:zlib、deploy/remote-board/familyStore.mjs、server/familyLocal.ts、server/supabaseFamily.ts、server/app.ts 与 scripts/family-budget-hook.mjs。
+ * Output: 覆盖多人家庭车纯百分比平分总池、自动校准黑洞反推、重置前余量宽限期、远程看板成员令牌权限隔离与强制匿名、令牌轮换、车主停手下发、本地 PreInvocation 百分比提醒去重及通用 Supabase/PostgREST 云同步全链路回归单测。
  * Pos: 家庭拼车 / 共享配额池全链路自动化测试套件（tests/familyPool.test.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -378,6 +378,178 @@ describe("Local family controller + local Hook percentage reminders", () => {
       }, budgetPath);
       const resPause = compactHook.handlePreInvocation({}, { budgetPath, statePath: hookStatePath });
       expect(resPause.injectSteps?.[0]?.systemMessage?.systemMessage).toContain("暂停提醒");
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
+  });
+});
+
+describe("Generic Supabase/PostgREST family cloud sync bridge", () => {
+  it("supports config, OAuth session exchange, group creation, unfilled-seat share math, anonymized upsert, pause action, and logout cleanup", async () => {
+    const tmp = mkTmp("mitok-family-supabase-");
+    const stateRoot = path.join(tmp, "state");
+    const configDir = path.join(tmp, "cfg");
+    const nowIso = new Date().toISOString();
+
+    const mockSummary: DashboardSummaryPayload = {
+      health: { dataDir: tmp, exists: true, summaryDbAvailable: true, conversationDbCount: 1, transcriptCount: 1, sqliteReadMode: "wal-readonly", scanDurationMs: 1, scannedAt: nowIso, warnings: [] },
+      totals: { conversationCount: 1, subagentCount: 0, callCount: 5, inputTokens: 80_000, cacheReadTokens: 120_000, outputTokens: 10_000, thinkingTokens: 0, responseTokens: 10_000, totalTokens: 210_000, cacheHitRate: 0.6, avgLatencyMs: 900, avgTtftMs: 180, avgOutputTps: 22, avgStreamingTps: 25, estimatedCostUsd: 30, cacheSavedUsd: 4, todayTotalTokens: 210_000, todayEstimatedCostUsd: 30 },
+      liveQuota: { "pool:gemini": { remainingPct: 60, resetTime: new Date(Date.now() + 72 * 3600_000).toISOString(), updatedAt: nowIso } },
+      callTimeline: [],
+      dailyTrend: [],
+      byModel: [],
+      byWorkspace: [],
+      conversations: [{ conversationId: "c1", title: "Secret Plan", firstPromptPreview: "Top secret", workspaceUri: "", workspaceName: "secret-repo", workspacePath: "/private/secret", parentConversationId: "", nestingDepth: 0, agentName: "", archived: false, status: "done", createdAt: nowIso, lastModifiedAt: nowIso, models: ["Gemini 4"], primaryModel: "Gemini 4", callCount: 5, stepCount: 5, inputTokens: 80_000, cacheReadTokens: 120_000, outputTokens: 10_000, thinkingTokens: 0, responseTokens: 10_000, totalTokens: 210_000, cacheHitRate: 0.6, peakContextUsed: 450_000, contextLimit: 512_000, totalLatencyMs: 900, estimatedCostUsd: 30, cacheSavedUsd: 4, subagentCount: 0 }],
+      availableWorkspaces: [],
+      availableModels: [],
+    };
+    const mockProvider: TelemetryProvider = {
+      getSummary: () => mockSummary,
+      getConversationDetail: () => null,
+      getHealth: () => mockSummary.health,
+    };
+
+    // 内存模拟标准 Supabase GoTrue + PostgREST 端点
+    const groups: Array<{ id: string; name: string; invite_code: string; seat_count: number; owner_uid: string; owner_label: string; created_at: string }> = [];
+    const members: Array<{ group_id: string; user_uid: string; display_name: string; role: "owner" | "member"; weight: number; action: string; joined_at: string }> = [];
+    const usageRows: Array<Record<string, unknown>> = [];
+    const upsertedBodies: Array<Record<string, unknown>> = [];
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+      const method = (init?.method || "GET").toUpperCase();
+      const body = typeof init?.body === "string" && init.body ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+      const jsonRes = (data: unknown, status = 200) =>
+        new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json" } });
+
+      if (url.pathname === "/auth/v1/user") {
+        return jsonRes({ id: "uid-owner", email: "owner@example.com", user_metadata: { name: "车主甲" } });
+      }
+      if (url.pathname === "/rest/v1/rpc/mitok_create_family_group" && method === "POST") {
+        const g = {
+          id: "grp-1",
+          name: String(body.p_name || "家庭拼车"),
+          invite_code: "ABCD1234",
+          seat_count: Number(body.p_seat_count) || 5,
+          owner_uid: "uid-owner",
+          owner_label: String(body.p_owner_name || "车主"),
+          created_at: nowIso,
+        };
+        groups.push(g);
+        members.push(
+          { group_id: g.id, user_uid: "uid-owner", display_name: g.owner_label, role: "owner", weight: 1, action: "normal", joined_at: nowIso },
+          { group_id: g.id, user_uid: "uid-bob", display_name: "Bob", role: "member", weight: 1, action: "normal", joined_at: nowIso }
+        );
+        usageRows.push({
+          group_id: g.id, user_uid: "uid-bob", device_id: "bob-mac", cycle_key: "7d", pool_key: "all",
+          cost_usd: 10, today_cost_usd: 10, total_tokens: 100_000, call_count: 2, cache_hit_rate: 0.5,
+          high_context_calls: 0, official_remaining_pct: 60, official_reset_time: null, synced_at: nowIso,
+        });
+        return jsonRes(g);
+      }
+      if (url.pathname === "/rest/v1/rpc/mitok_rotate_invite_code" && method === "POST") {
+        groups[0].invite_code = "ZZZZ9999";
+        return jsonRes("ZZZZ9999");
+      }
+      if (url.pathname === "/rest/v1/mitok_family_groups" && method === "GET") {
+        return jsonRes(groups);
+      }
+      if (url.pathname === "/rest/v1/mitok_family_members" && method === "GET") {
+        return jsonRes(members);
+      }
+      if (url.pathname === "/rest/v1/mitok_family_members" && method === "PATCH") {
+        const target = url.searchParams.get("user_uid")?.replace(/^eq\./, "");
+        const row = members.find((m) => m.user_uid === target);
+        if (row && typeof body.action === "string") row.action = body.action;
+        return new Response(null, { status: 204 });
+      }
+      if (url.pathname === "/rest/v1/mitok_family_usage" && method === "POST") {
+        upsertedBodies.push(body);
+        const idx = usageRows.findIndex((u) => u.user_uid === body.user_uid && u.device_id === body.device_id);
+        if (idx >= 0) usageRows[idx] = body;
+        else usageRows.push(body);
+        return new Response("", { status: 201 });
+      }
+      if (url.pathname === "/rest/v1/mitok_family_usage" && method === "GET") {
+        return jsonRes(usageRows);
+      }
+      return jsonRes({ message: `Unexpected ${method} ${url.pathname}` }, 404);
+    };
+
+    const fc = createLocalFamilyController(mockProvider, { stateRootDir: stateRoot, configDir, fetchImpl: mockFetch });
+    const srv = createTelemetryHttpServer(mockProvider, { familyController: fc });
+    const port = await getFreePort();
+    await new Promise<void>((resolve) => srv.listen(port, "127.0.0.1", () => resolve()));
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      // 1. 绑定通用 Supabase 地址与 Anon Key
+      const cfgRes = await fetch(`${base}/api/family/cloud/config`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url: "https://demo.supabase.co",
+          anonKey: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.demo-anon-key",
+          authProvider: "github",
+          providerLabel: "GitHub",
+        }),
+      });
+      expect(cfgRes.status).toBe(200);
+
+      // 2. 交换 OAuth Token 会话
+      const sessRes = await fetch(`${base}/api/family/cloud/session`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ accessToken: "fake-jwt-token", refreshToken: "fake-refresh" }),
+      });
+      expect(sessRes.status).toBe(200);
+      const sessJson = await sessRes.json();
+      expect(sessJson.cloud.loggedIn).toBe(true);
+      expect(sessJson.cloud.userLabel).toBe("车主甲");
+
+      // 3. 创建 5 人家庭车：虽仅 2 人入组，每人份额仍按 5 席位平分为 20%（不被误算成 50%）
+      const createRes = await fetch(`${base}/api/family/cloud/groups`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ seatCount: 5, name: "5人家庭车" }),
+      });
+      expect(createRes.status).toBe(200);
+      const dash = await createRes.json();
+      expect(dash.cloud.inviteCode).toBe("ABCD1234");
+      expect(dash.pool.memberCount).toBe(5);
+      expect(dash.pool.activeMemberCount).toBe(2);
+      const owner = dash.members.find((m: { id: string }) => m.id === "uid-owner");
+      // 总池已用 40%，车主占全车 30/(30+10)=75% → 已用总池 30% / 应得 20% = 150% (over)
+      expect(owner.effectiveSharePct).toBe(20);
+      expect(owner.usedPoolPct).toBe(30);
+      expect(owner.usedPctOfFairShare).toBe(150);
+      expect(owner.status).toBe("over");
+
+      // 验证匿名上报载荷绝不包含对话标题/提示词/目录路径
+      const lastUpsertBody = upsertedBodies.at(-1);
+      expect(lastUpsertBody).toBeTruthy();
+      expect(JSON.stringify(lastUpsertBody)).not.toContain("Secret Plan");
+      expect(JSON.stringify(lastUpsertBody)).not.toContain("/private/secret");
+      expect(lastUpsertBody?.high_context_calls).toBe(1);
+
+      // 4. 换邀请码 + 车主暂停成员 Bob
+      const rotDash = await fetch(`${base}/api/family/cloud/rotate-invite`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).then((r) => r.json());
+      expect(rotDash.cloud.inviteCode).toBe("ZZZZ9999");
+
+      const pauseDash = await fetch(`${base}/api/family/cloud/members/uid-bob/action`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "pause" }),
+      }).then((r) => r.json());
+      expect(pauseDash.members.find((m: { id: string }) => m.id === "uid-bob").status).toBe("paused");
+
+      // 5. 本地 Hook 快照已写入，退出登录后自动清理云端预算快照
+      const budgetPath = path.join(configDir, "family-budget.json");
+      expect(fs.existsSync(budgetPath)).toBe(true);
+      expect(JSON.parse(fs.readFileSync(budgetPath, "utf8")).source).toBe("supabase-cloud");
+
+      await fetch(`${base}/api/family/cloud/logout`, { method: "POST" });
+      expect(fs.existsSync(budgetPath)).toBe(false);
     } finally {
       await new Promise<void>((resolve) => srv.close(() => resolve()));
     }

@@ -1,0 +1,279 @@
+/**
+ * Input: FamilyCloudState、FamilyDashboardPayload 类型与 Radix Button/Input 原语。
+ * Output: 导出 FamilyCloudSetupForm 与 FamilyCloudPanel，承载通用 Supabase/BaaS 服务连接、OAuth/SSO/邮箱登录、8 位邀请码建组/入组与组内席位管理。
+ * Pos: 家庭拼车弹窗云端同步面板子组件（src/components/FamilyCloudPanel.tsx）。
+ * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
+ */
+import { useState } from "react";
+import { Check, Cloud, Copy, LogIn, LogOut, RefreshCw } from "lucide-react";
+import type { FamilyCloudState, FamilyDashboardPayload } from "@/types/telemetry";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+
+export interface FamilyCloudSetupFormProps {
+  cloud?: FamilyCloudState;
+  busy: boolean;
+  onSave: (body: Record<string, unknown>, okMsg: string) => Promise<void>;
+  onCancel: () => void;
+}
+
+export function FamilyCloudSetupForm({ cloud, busy, onSave, onCancel }: FamilyCloudSetupFormProps) {
+  const [urlInput, setUrlInput] = useState(cloud?.url || "");
+  const [keyInput, setKeyInput] = useState("");
+  const [providerInput, setProviderInput] = useState(cloud?.authProvider || "");
+  const [labelInput, setLabelInput] = useState(cloud?.providerLabel || "");
+
+  return (
+    <div className="space-y-2 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-surface-elevated)]/40 p-3">
+      <div className="flex items-center justify-between text-xs font-medium text-[var(--theme-text)]">
+        <span className="flex items-center gap-1.5">
+          <Cloud className="size-3.5 text-[var(--theme-accent)]" />
+          Supabase / 兼容云同步服务
+        </span>
+        {cloud?.configured && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void onSave({ url: "", anonKey: "" }, "已断开云同步，恢复本机模式。").then(onCancel)}
+            className="cursor-pointer text-[11px] text-rose-600 hover:underline dark:text-rose-400"
+          >
+            断开云同步
+          </button>
+        )}
+      </div>
+      <Input value={urlInput} onChange={(e) => setUrlInput(e.target.value)} placeholder="Supabase 项目地址（https://xxx.supabase.co）" className="h-8 font-mono text-xs" />
+      <Input type="password" value={keyInput} onChange={(e) => setKeyInput(e.target.value)} placeholder="公开 Anon Key（非 service_role）" className="h-8 font-mono text-xs" />
+      <div className="grid grid-cols-2 gap-2">
+        <Input value={providerInput} onChange={(e) => setProviderInput(e.target.value)} placeholder="OAuth Provider（可选，如 github）" className="h-8 text-xs" />
+        <Input value={labelInput} onChange={(e) => setLabelInput(e.target.value)} placeholder="按钮名（默认 云端账号）" className="h-8 text-xs" />
+      </div>
+      <div className="flex justify-end gap-2">
+        <Button type="button" variant="ghost" size="xs" onClick={onCancel}>取消</Button>
+        <Button
+          type="button"
+          size="xs"
+          disabled={busy || !urlInput.trim() || !keyInput.trim()}
+          onClick={() =>
+            void onSave(
+              { url: urlInput.trim(), anonKey: keyInput.trim(), authProvider: providerInput.trim(), providerLabel: labelInput.trim() || "云端账号" },
+              "已保存云同步服务，请登录账号创建或加入家庭车。"
+            ).then(onCancel)
+          }
+        >
+          保存并连接
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+export interface FamilyCloudPanelProps {
+  cloud: FamilyCloudState;
+  data: FamilyDashboardPayload;
+  busy: boolean;
+  onCall: (url: string, body: Record<string, unknown>, okMsg?: string, method?: string) => Promise<void>;
+  onClose: () => void;
+}
+
+export function FamilyCloudPanel({ cloud, data, busy, onCall, onClose }: FamilyCloudPanelProps) {
+  const [createSeats, setCreateSeats] = useState(5);
+  const [joinCode, setJoinCode] = useState("");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [copied, setCopied] = useState(false);
+  const [confirmLeave, setConfirmLeave] = useState(false);
+  const [showSetup, setShowSetup] = useState(false);
+
+  const handleOAuthLogin = () => {
+    if (!cloud.url || !cloud.authProvider || typeof window === "undefined") return;
+    const redirectTo = `${window.location.origin}/`;
+    window.location.href = `${cloud.url}/auth/v1/authorize?provider=${encodeURIComponent(cloud.authProvider)}&redirect_to=${encodeURIComponent(redirectTo)}`;
+  };
+
+  const handleCopyInvite = async () => {
+    if (!cloud.inviteCode) return;
+    try {
+      await navigator.clipboard.writeText(cloud.inviteCode);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch { /* ignore */ }
+  };
+
+  if (!cloud.loggedIn) {
+    return (
+      <div className="space-y-3">
+        {cloud.authProvider ? (
+          <div className="space-y-2.5 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-surface-elevated)]/40 p-4 text-center">
+            <Button type="button" size="sm" onClick={handleOAuthLogin} className="w-full gap-1.5">
+              <LogIn className="size-4" />
+              使用 {cloud.providerLabel} 登录
+            </Button>
+            <p className="text-[11px] text-[var(--theme-text-muted)]">
+              登录后即可创建家庭车或输入邀请码加入，仅同组成员可见各自 7d 匿名统计。
+            </p>
+          </div>
+        ) : (
+          <div className="space-y-2 rounded-xl border border-[var(--theme-border)] p-3">
+            <Input type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="邮箱地址" className="h-8 text-xs" />
+            <Input
+              type="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              onKeyDown={(e) => { if (e.key === "Enter" && email && password.length >= 6) void onCall("/api/family/cloud/login", { email: email.trim(), password }, "登录成功。"); }}
+              placeholder="密码（至少 6 位）"
+              className="h-8 text-xs"
+            />
+            <div className="flex justify-end gap-2">
+              <Button type="button" variant="outline" size="xs" disabled={busy || !email.trim() || password.length < 6} onClick={() => void onCall("/api/family/cloud/login", { email: email.trim(), password, signup: true }, "注册并登录成功。")}>注册</Button>
+              <Button type="button" size="xs" disabled={busy || !email.trim() || password.length < 6} onClick={() => void onCall("/api/family/cloud/login", { email: email.trim(), password }, "登录成功。")}>登录</Button>
+            </div>
+          </div>
+        )}
+
+        {showSetup ? (
+          <FamilyCloudSetupForm cloud={cloud} busy={busy} onSave={(body, msg) => onCall("/api/family/cloud/config", body, msg, "PUT")} onCancel={() => setShowSetup(false)} />
+        ) : (
+          <div className="flex justify-between gap-2 text-[11px] text-[var(--theme-text-muted)]">
+            <span className="truncate font-mono">{cloud.url}</span>
+            <button type="button" onClick={() => setShowSetup(true)} className="shrink-0 cursor-pointer hover:text-[var(--theme-text)]">修改服务</button>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  if (!cloud.activeGroupId) {
+    return (
+      <div className="space-y-3">
+        <div className="flex items-center justify-between text-xs text-[var(--theme-text-secondary)]">
+          <span>当前账号：<strong className="text-[var(--theme-text)]">{cloud.userLabel}</strong></span>
+          <button type="button" disabled={busy} onClick={() => void onCall("/api/family/cloud/logout", {}, "已退出云端账号。")} className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-[var(--theme-text-muted)] hover:text-[var(--theme-text)]">
+            <LogOut className="size-3" />
+            退出登录
+          </button>
+        </div>
+
+        <div className="space-y-2 rounded-xl border border-[var(--theme-border)] p-3">
+          <div className="text-xs font-medium text-[var(--theme-text)]">我是车主 · 创建家庭车</div>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {[2, 3, 4, 5, 6].map((n) => (
+                <Button key={n} type="button" variant={createSeats === n ? "default" : "outline"} size="xs" onClick={() => setCreateSeats(n)} className="h-7 px-2.5 text-xs tabular-nums">
+                  {n} 人
+                </Button>
+              ))}
+            </div>
+            <Button type="button" size="xs" disabled={busy} onClick={() => void onCall("/api/family/cloud/groups", { seatCount: createSeats, name: `${createSeats} 人家庭车` }, "已创建家庭车，复制邀请码发给成员即可。")} className="h-7 px-3 text-xs">
+              创建（每人 {Math.round((100 / createSeats) * 10) / 10}%）
+            </Button>
+          </div>
+        </div>
+
+        <div className="space-y-2 rounded-xl border border-[var(--theme-border)] p-3">
+          <div className="text-xs font-medium text-[var(--theme-text)]">我是成员 · 输入邀请码上车</div>
+          <div className="flex gap-2">
+            <Input
+              value={joinCode}
+              onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
+              onKeyDown={(e) => { if (e.key === "Enter" && joinCode.trim().length >= 6) void onCall("/api/family/cloud/join", { inviteCode: joinCode.trim() }, "已加入家庭车，本机统计将自动同步。"); }}
+              placeholder="输入车主发来的 8 位邀请码"
+              className="h-8 font-mono text-xs uppercase tracking-wider"
+            />
+            <Button type="button" size="sm" disabled={busy || joinCode.trim().length < 6} onClick={() => void onCall("/api/family/cloud/join", { inviteCode: joinCode.trim() }, "已加入家庭车，本机统计将自动同步。")} className="h-8 shrink-0 px-3 text-xs">
+              加入
+            </Button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const seatCount = cloud.seatCount || data.pool.memberCount || 5;
+  const joinedMembers = data.members || [];
+  const emptySeats = Math.max(0, seatCount - joinedMembers.length);
+
+  return (
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--theme-text-secondary)]">
+        <span>当前账号：<strong className="text-[var(--theme-text)]">{cloud.userLabel}</strong></span>
+        <div className="flex items-center gap-3">
+          {cloud.groups.length > 1 && (
+            <select value={cloud.activeGroupId} onChange={(e) => void onCall("/api/family/cloud/select", { groupId: e.target.value })} className="h-6 rounded border border-[var(--theme-border)] bg-transparent px-1.5 text-[11px]" aria-label="切换家庭组">
+              {cloud.groups.map((g) => (<option key={g.id} value={g.id}>{g.name}（{g.seatCount}人）</option>))}
+            </select>
+          )}
+          <button type="button" disabled={busy} onClick={() => void onCall("/api/family/cloud/logout", {}, "已退出云端账号。")} className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-[var(--theme-text-muted)] hover:text-[var(--theme-text)]">
+            <LogOut className="size-3" />
+            退出登录
+          </button>
+        </div>
+      </div>
+
+      {cloud.inviteCode && (
+        <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--theme-accent-border)] bg-[var(--theme-accent-soft)]/50 px-3 py-2">
+          <div className="min-w-0">
+            <div className="text-[11px] text-[var(--theme-text-muted)]">发给成员登录后输入即可自动上车</div>
+            <div className="font-mono text-sm font-semibold tracking-widest text-[var(--theme-text)]">{cloud.inviteCode}</div>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <Button type="button" variant="outline" size="xs" onClick={() => void handleCopyInvite()} className="h-7 gap-1 px-2.5 text-xs">
+              {copied ? <Check className="size-3 text-emerald-500" /> : <Copy className="size-3" />}
+              {copied ? "已复制" : "复制邀请码"}
+            </Button>
+            {cloud.isGroupOwner && (
+              <Button type="button" variant="ghost" size="xs" disabled={busy} onClick={() => void onCall("/api/family/cloud/rotate-invite", {}, "已更换邀请码，旧码立即失效。")} className="h-7 w-7 p-0 text-[var(--theme-text-muted)]" title="更换邀请码（旧码失效）">
+                <RefreshCw className={`size-3.5 ${busy ? "animate-spin" : ""}`} />
+              </Button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {cloud.isGroupOwner && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs text-[var(--theme-text-secondary)]">总席位（每人 {Math.round((100 / seatCount) * 10) / 10}%）</span>
+          <div className="flex items-center gap-1">
+            {[2, 3, 4, 5, 6].map((n) => (
+              <Button key={n} type="button" disabled={busy} variant={seatCount === n ? "default" : "outline"} size="xs" onClick={() => void onCall("/api/family/cloud/seats", { seatCount: n }, `已调整为 ${n} 人平分。`)} className="h-7 px-2.5 text-xs tabular-nums">
+                {n} 人
+              </Button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <div className="space-y-1.5 rounded-xl border border-[var(--theme-border)] p-3">
+        <div className="text-xs font-medium text-[var(--theme-text)]">已加入成员（{joinedMembers.length}/{seatCount} 人）</div>
+        {joinedMembers.map((m) => (
+          <div key={m.id} className="flex items-center justify-between gap-2 rounded-lg bg-[var(--theme-surface-elevated)]/55 px-2.5 py-1.5 text-xs">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <span className="truncate font-medium text-[var(--theme-text)]">{m.label}</span>
+              {m.isOwner && <span className="text-[10.5px] text-[var(--theme-text-muted)]">车主</span>}
+              {m.id === cloud.userUid && <span className="text-[10.5px] text-[var(--theme-accent)]">我</span>}
+            </div>
+            <span className="shrink-0 font-mono text-[11.5px] text-[var(--theme-text-secondary)] tabular-nums">应得 {m.effectiveSharePct}%</span>
+          </div>
+        ))}
+        {emptySeats > 0 && (
+          <p className="pt-1 text-[11px] text-[var(--theme-text-muted)]">尚有 {emptySeats} 个空席位，成员复制上方邀请码即可加入。</p>
+        )}
+      </div>
+
+      <div className="flex items-center justify-between pt-1">
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => {
+            if (!confirmLeave) { setConfirmLeave(true); return; }
+            setConfirmLeave(false);
+            void onCall("/api/family/cloud/leave", { deleteGroup: Boolean(cloud.isGroupOwner) }, cloud.isGroupOwner ? "已解散家庭组。" : "已退出家庭组。");
+          }}
+          className="cursor-pointer text-xs text-rose-600 hover:underline dark:text-rose-400"
+        >
+          {confirmLeave ? `再点一次确认${cloud.isGroupOwner ? "解散" : "退出"}` : cloud.isGroupOwner ? "解散家庭组" : "退出家庭组"}
+        </button>
+        <Button type="button" variant="outline" size="sm" onClick={onClose}>关闭</Button>
+      </div>
+    </div>
+  );
+}
