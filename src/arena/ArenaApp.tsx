@@ -1,13 +1,12 @@
 /**
- * Input: arenaApi、ArenaLeaderboardTab、ArenaFamilyTab 与 Radix Button/Input 原语。
- * Output: 导出 ArenaApp，提供统一的线上「Token 竞技台 & 我的家庭车」双标签单页应用（支持 OAuth/SSO/邮箱登录、全员均值榜单与 RLS 隔离家庭车）。
+ * Input: arenaApi、ArenaLeaderboardTab、ArenaFamilyTab 与 Radix Button/Input/Dialog 原语。
+ * Output: 导出 ArenaApp，提供内网直访即看的「Token 竞技台」与需 SSO 登录隔离的「我的家庭车」双标签应用，内置一键复制发给 Agent 的极简加入榜单弹窗。
  * Pos: 独立线上静态站点主应用组件（src/arena/ArenaApp.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { LogIn, LogOut, Moon, RefreshCw, Sun, Trophy, Users } from "lucide-react";
+import { Check, Copy, LogIn, Moon, Plus, RefreshCw, Sparkles, Sun, Trophy, Users } from "lucide-react";
 import {
-  clearStoredSession,
   computeArenaBoard,
   consumeOAuthHashIfPresent,
   emailPasswordAuth,
@@ -16,6 +15,7 @@ import {
   loadArenaConfig,
   loadStoredSession,
   pgCall,
+  pgPublicSelect,
   saveCustomArenaConfig,
   type ArenaClientConfig,
   type ArenaPeriod,
@@ -28,6 +28,7 @@ import {
 import { ArenaFamilyTab } from "@/arena/ArenaFamilyTab";
 import { ArenaLeaderboardTab } from "@/arena/ArenaLeaderboardTab";
 import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 
 export function ArenaApp() {
@@ -43,6 +44,8 @@ export function ArenaApp() {
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
+  const [joinOpen, setJoinOpen] = useState(false);
+  const [promptCopied, setPromptCopied] = useState(false);
   const [dark, setDark] = useState(() => typeof document !== "undefined" && document.documentElement.classList.contains("dark"));
 
   // 无环境变量时允许开源用户在线填入自己的 Supabase 地址与 Anon Key
@@ -71,24 +74,35 @@ export function ArenaApp() {
   }, [cfg]);
 
   const refreshAll = useCallback(async (activeSession?: ArenaSession | null, targetGroupId?: string) => {
-    const s = activeSession ?? session;
-    if (!cfg.url || !cfg.anonKey || !s) return;
+    if (!cfg.url || !cfg.anonKey) return;
     setLoading(true);
     try {
-      const fresh = await ensureFreshSession(cfg, s);
-      if (!fresh) { setSession(null); return; }
-      const [arenaRows, groupRows] = await Promise.all([
-        pgCall<ArenaRawEntry[]>(cfg, fresh, "mitok_arena_entries?select=*&opted_in=eq.true&order=week_tokens.desc").catch(() => []),
-        pgCall<OnlineFamilyGroup[]>(cfg, fresh, "mitok_family_groups?select=id,name,invite_code,seat_count,owner_uid,owner_label&order=created_at.desc").catch(() => []),
-      ]);
+      const rawSession = activeSession === undefined ? session : activeSession;
+      const fresh = rawSession ? await ensureFreshSession(cfg, rawSession) : null;
+      if (rawSession && !fresh) setSession(null);
+
+      // 榜单竞技台支持免登录直看（仅展示主动 opted_in 的脱敏总值）；家庭车严格要求登录态与 RLS 隔离
+      const arenaRows = fresh
+        ? await pgCall<ArenaRawEntry[]>(cfg, fresh, "mitok_arena_entries?select=*&opted_in=eq.true&order=week_tokens.desc").catch(() => [])
+        : await pgPublicSelect<ArenaRawEntry[]>(cfg, "mitok_arena_entries?select=*&opted_in=eq.true&order=week_tokens.desc").catch(() => []);
       setEntries(Array.isArray(arenaRows) ? arenaRows : []);
-      const gList = Array.isArray(groupRows) ? groupRows : [];
-      setGroups(gList);
-      const picked = gList.find((g) => g.id === (targetGroupId ?? selectedGroupId)) || gList[0] || null;
-      if (picked) {
-        setSelectedGroupId(picked.id);
-        setFamilyDetail(await fetchOnlineFamilyDetail(cfg, fresh, picked));
+
+      if (fresh) {
+        const groupRows = await pgCall<OnlineFamilyGroup[]>(
+          cfg, fresh, "mitok_family_groups?select=id,name,invite_code,seat_count,owner_uid,owner_label&order=created_at.desc"
+        ).catch(() => []);
+        const gList = Array.isArray(groupRows) ? groupRows : [];
+        setGroups(gList);
+        const picked = gList.find((g) => g.id === (targetGroupId ?? selectedGroupId)) || gList[0] || null;
+        if (picked) {
+          setSelectedGroupId(picked.id);
+          setFamilyDetail(await fetchOnlineFamilyDetail(cfg, fresh, picked));
+        } else {
+          setSelectedGroupId("");
+          setFamilyDetail(null);
+        }
       } else {
+        setGroups([]);
         setSelectedGroupId("");
         setFamilyDetail(null);
       }
@@ -100,8 +114,8 @@ export function ArenaApp() {
   }, [cfg, session, selectedGroupId]);
 
   useEffect(() => {
-    if (session) void refreshAll(session);
-  }, [session, refreshAll]);
+    if (cfg.url && cfg.anonKey) void refreshAll(session);
+  }, [cfg, session, refreshAll]);
 
   const board = useMemo(
     () => computeArenaBoard(entries, period, sortKey, session?.userUid || ""),
@@ -112,6 +126,14 @@ export function ArenaApp() {
     if (!cfg.url || !cfg.authProvider) return;
     const redirectTo = `${window.location.origin}${window.location.pathname}`;
     window.location.href = `${cfg.url}/auth/v1/authorize?provider=${encodeURIComponent(cfg.authProvider)}&redirect_to=${encodeURIComponent(redirectTo)}`;
+  };
+
+  const handleCopyPrompt = async () => {
+    try {
+      await navigator.clipboard.writeText(cfg.joinPrompt);
+      setPromptCopied(true);
+      setTimeout(() => setPromptCopied(false), 2500);
+    } catch { /* ignore */ }
   };
 
   const runAction = async (fn: (s: ArenaSession) => Promise<void>, okText?: string) => {
@@ -131,6 +153,37 @@ export function ArenaApp() {
     }
   };
 
+  const renderLoginCard = (heading: string, desc: string) => (
+    <div className="theme-card mx-auto mt-6 max-w-md space-y-4 rounded-2xl border p-6 text-center">
+      <div className="mx-auto inline-flex size-11 items-center justify-center rounded-2xl bg-[var(--theme-accent-soft)] text-[var(--theme-accent)]">
+        <Users className="size-5" />
+      </div>
+      <div>
+        <h1 className="text-base font-bold">{heading}</h1>
+        <p className="mt-1 text-xs leading-relaxed text-[var(--theme-text-muted)]">{desc}</p>
+      </div>
+      {cfg.authProvider ? (
+        <Button type="button" size="sm" onClick={handleOAuthLogin} className="h-9 w-full gap-1.5 text-sm">
+          <LogIn className="size-4" />
+          使用 {cfg.providerLabel} 登录
+        </Button>
+      ) : (
+        <div className="space-y-2 text-left">
+          <Input type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="邮箱" className="h-8 text-xs" />
+          <Input type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="密码（至少 6 位）" className="h-8 text-xs" />
+          <div className="flex gap-2">
+            <Button type="button" variant="outline" size="sm" className="flex-1" disabled={!email || password.length < 6} onClick={async () => {
+              try { const r = await emailPasswordAuth(cfg, email.trim(), password, true); if (r.session) setSession(r.session); else if (r.message) setNotice({ kind: "ok", text: r.message }); } catch (e) { setNotice({ kind: "err", text: e instanceof Error ? e.message : "注册失败" }); }
+            }}>注册</Button>
+            <Button type="button" size="sm" className="flex-1" disabled={!email || password.length < 6} onClick={async () => {
+              try { const r = await emailPasswordAuth(cfg, email.trim(), password, false); if (r.session) setSession(r.session); } catch (e) { setNotice({ kind: "err", text: e instanceof Error ? e.message : "登录失败" }); }
+            }}>登录</Button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+
   return (
     <div className="min-h-screen bg-[var(--theme-bg)] text-[var(--theme-text)]">
       <header className="sticky top-0 z-20 border-b border-[var(--theme-border)] bg-[var(--theme-surface)]/90 backdrop-blur">
@@ -140,8 +193,8 @@ export function ArenaApp() {
               <Trophy className="size-4" />
             </span>
             <span className="text-sm font-bold tracking-tight">MiTok 竞技台</span>
-            {session && (
-              <nav className="ml-2 inline-flex rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg)] p-0.5 text-xs">
+            {cfg.url && cfg.anonKey && (
+              <nav className="ml-1.5 inline-flex rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg)] p-0.5 text-xs">
                 <button
                   type="button"
                   onClick={() => setTab("arena")}
@@ -163,15 +216,24 @@ export function ArenaApp() {
           </div>
 
           <div className="flex items-center gap-1.5">
-            {session && (
+            {cfg.url && cfg.anonKey && (
               <>
-                <span className="hidden text-xs text-[var(--theme-text-secondary)] sm:inline">{session.userLabel}</span>
-                <Button type="button" variant="ghost" size="xs" disabled={loading} onClick={() => void refreshAll()} className="h-7 w-7 p-0" title="刷新">
-                  <RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} />
+                <Button type="button" size="xs" onClick={() => { setPromptCopied(false); setJoinOpen(true); }} className="h-7 gap-1 px-2.5 text-xs">
+                  <Plus className="size-3.5" />
+                  加入榜单
                 </Button>
-                <Button type="button" variant="ghost" size="xs" onClick={() => { clearStoredSession(); setSession(null); }} className="h-7 gap-1 px-2 text-xs text-[var(--theme-text-muted)]">
-                  <LogOut className="size-3.5" />
-                  <span className="hidden sm:inline">退出</span>
+                {session ? (
+                  <span className="hidden rounded-md bg-[var(--theme-surface-elevated)] px-2 py-1 text-xs font-medium text-[var(--theme-text-secondary)] sm:inline">
+                    {session.userLabel}
+                  </span>
+                ) : cfg.authProvider ? (
+                  <Button type="button" variant="outline" size="xs" onClick={handleOAuthLogin} className="hidden h-7 gap-1 px-2 text-xs sm:inline-flex">
+                    <LogIn className="size-3" />
+                    登录
+                  </Button>
+                ) : null}
+                <Button type="button" variant="ghost" size="xs" disabled={loading} onClick={() => void refreshAll()} className="h-7 w-7 p-0" title="刷新数据">
+                  <RefreshCw className={`size-3.5 ${loading ? "animate-spin" : ""}`} />
                 </Button>
               </>
             )}
@@ -202,7 +264,7 @@ export function ArenaApp() {
               className="w-full"
               disabled={!cfgUrl.trim() || cfgKey.trim().length < 20}
               onClick={() => {
-                const next = { url: cfgUrl.trim().replace(/\/+$/, ""), anonKey: cfgKey.trim(), authProvider: cfgProvider.trim(), providerLabel: cfgProvider.trim() || "云端账号" };
+                const next = { ...cfg, url: cfgUrl.trim().replace(/\/+$/, ""), anonKey: cfgKey.trim(), authProvider: cfgProvider.trim(), providerLabel: cfgProvider.trim() || "云端账号" };
                 saveCustomArenaConfig(next);
                 setCfg(next);
               }}
@@ -210,46 +272,19 @@ export function ArenaApp() {
               保存并进入
             </Button>
           </div>
-        ) : !session ? (
-          <div className="theme-card mx-auto mt-8 max-w-md space-y-4 rounded-2xl border p-6 text-center">
-            <div className="mx-auto inline-flex size-12 items-center justify-center rounded-2xl bg-[var(--theme-accent-soft)] text-[var(--theme-accent)]">
-              <Trophy className="size-6" />
-            </div>
-            <div>
-              <h1 className="text-lg font-bold">MiTok Token 竞技台 & 家庭车</h1>
-              <p className="mt-1 text-xs leading-relaxed text-[var(--theme-text-muted)]">
-                登录后可查看全员自愿上榜的周期 Token / 缓存率 / TPS 排行与全员均值，并管理仅你所在组可见的私密家庭车。
-              </p>
-            </div>
-            {cfg.authProvider ? (
-              <Button type="button" size="sm" onClick={handleOAuthLogin} className="h-9 w-full gap-1.5 text-sm">
-                <LogIn className="size-4" />
-                使用 {cfg.providerLabel} 登录
-              </Button>
-            ) : (
-              <div className="space-y-2 text-left">
-                <Input type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="邮箱" className="h-8 text-xs" />
-                <Input type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="密码（至少 6 位）" className="h-8 text-xs" />
-                <div className="flex gap-2">
-                  <Button type="button" variant="outline" size="sm" className="flex-1" disabled={!email || password.length < 6} onClick={async () => {
-                    try { const r = await emailPasswordAuth(cfg, email.trim(), password, true); if (r.session) setSession(r.session); else if (r.message) setNotice({ kind: "ok", text: r.message }); } catch (e) { setNotice({ kind: "err", text: e instanceof Error ? e.message : "注册失败" }); }
-                  }}>注册</Button>
-                  <Button type="button" size="sm" className="flex-1" disabled={!email || password.length < 6} onClick={async () => {
-                    try { const r = await emailPasswordAuth(cfg, email.trim(), password, false); if (r.session) setSession(r.session); } catch (e) { setNotice({ kind: "err", text: e instanceof Error ? e.message : "登录失败" }); }
-                  }}>登录</Button>
-                </div>
-              </div>
-            )}
-          </div>
         ) : tab === "arena" ? (
           <ArenaLeaderboardTab
             board={board}
             period={period}
             sortKey={sortKey}
-            userLabel={session.userLabel}
+            userLabel={session?.userLabel || ""}
+            isLoggedIn={Boolean(session)}
+            providerLabel={cfg.providerLabel}
             busy={busy}
             onPeriodChange={setPeriod}
             onSortChange={setSortKey}
+            onOpenJoinGuide={() => { setPromptCopied(false); setJoinOpen(true); }}
+            onLoginClick={() => { if (cfg.authProvider) handleOAuthLogin(); else setTab("family"); }}
             onUpdateProfile={(displayName, isAnonymous) =>
               runAction(async (s) => {
                 await pgCall(cfg, s, `mitok_arena_entries?user_uid=eq.${encodeURIComponent(s.userUid)}`, {
@@ -264,6 +299,11 @@ export function ArenaApp() {
               }, "已从榜单竞技台撤下你的记录。")
             }
           />
+        ) : !session ? (
+          renderLoginCard(
+            "登录查看你的私密家庭车",
+            "家庭车数据按行级隔离（RLS）严格保密，仅登录本人可见所属家庭组，与其他车队完全互不可见。"
+          )
         ) : (
           <ArenaFamilyTab
             groups={groups}
@@ -304,6 +344,36 @@ export function ArenaApp() {
           />
         )}
       </main>
+
+      <Dialog open={joinOpen} onOpenChange={setJoinOpen}>
+        <DialogContent className="sm:max-w-lg p-5">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 pr-8 text-base">
+              <Sparkles className="size-4 text-[var(--theme-accent)]" />
+              一句话加入 Token 榜单竞技台
+            </DialogTitle>
+            <DialogDescription className="text-xs">
+              复制下面这段话，直接粘贴发给你的 AI Agent（Antigravity / Codex / Claude Code / Cursor），它会自动帮你装好本机看板并接通榜单。
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="space-y-3">
+            <div className="rounded-xl border border-[var(--theme-accent-border)] bg-[var(--theme-accent-soft)]/45 p-3 font-mono text-xs leading-relaxed text-[var(--theme-text)] select-all">
+              {cfg.joinPrompt}
+            </div>
+
+            <Button type="button" size="sm" onClick={() => void handleCopyPrompt()} className="h-9 w-full gap-1.5 text-xs">
+              {promptCopied ? <Check className="size-4" /> : <Copy className="size-4" />}
+              {promptCopied ? "已复制！直接粘贴发给你的 Agent 即可" : "复制一句话指令发给 Agent"}
+            </Button>
+
+            <div className="space-y-1 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-surface-elevated)]/40 px-3 py-2.5 text-[11px] leading-relaxed text-[var(--theme-text-muted)]">
+              <p><strong className="text-[var(--theme-text-secondary)]">已经装过 MiTok？</strong> 打开本机 <span className="font-mono">http://127.0.0.1:4318/</span> → 右上角「家庭车」→ 打开「同步到 Token 榜单竞技台」开关即可。</p>
+              <p><strong className="text-[var(--theme-text-secondary)]">隐私承诺：</strong> 仅上报周期脱敏汇总数字（Token、缓存率、TPS），绝不上传对话内容或目录路径；支持自定义匿名花名，随时可下榜。</p>
+            </div>
+          </div>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

@@ -10,6 +10,7 @@ export interface ArenaClientConfig {
   anonKey: string;
   authProvider: string;
   providerLabel: string;
+  joinPrompt: string;
 }
 
 export interface ArenaSession {
@@ -107,14 +108,17 @@ export interface OnlineFamilyDetail {
 
 const SESSION_KEY = "mitok_arena_session_v1";
 const CUSTOM_CFG_KEY = "mitok_arena_custom_cfg_v1";
+const DEFAULT_JOIN_PROMPT =
+  "帮我拉取并安装 MiTok 看板（https://github.com/ledondev520/hajimi_tok），完成构建与常驻服务启动后打开 http://127.0.0.1:4318/，引导我配置云同步账号并开启「同步到 Token 榜单竞技台」。";
 
 export function loadArenaConfig(): ArenaClientConfig {
   const envUrl = String(import.meta.env.VITE_SUPABASE_URL || "").trim().replace(/\/+$/, "");
   const envKey = String(import.meta.env.VITE_SUPABASE_ANON_KEY || "").trim();
   const envProvider = String(import.meta.env.VITE_SUPABASE_AUTH_PROVIDER || "").trim();
   const envLabel = String(import.meta.env.VITE_SUPABASE_PROVIDER_LABEL || "云端账号").trim() || "云端账号";
+  const envPrompt = String(import.meta.env.VITE_ARENA_JOIN_PROMPT || "").trim() || DEFAULT_JOIN_PROMPT;
   if (envUrl && envKey) {
-    return { url: envUrl, anonKey: envKey, authProvider: envProvider, providerLabel: envLabel };
+    return { url: envUrl, anonKey: envKey, authProvider: envProvider, providerLabel: envLabel, joinPrompt: envPrompt };
   }
   try {
     const saved = JSON.parse(localStorage.getItem(CUSTOM_CFG_KEY) || "null") as Partial<ArenaClientConfig> | null;
@@ -124,10 +128,11 @@ export function loadArenaConfig(): ArenaClientConfig {
         anonKey: String(saved.anonKey).trim(),
         authProvider: String(saved.authProvider || "").trim(),
         providerLabel: String(saved.providerLabel || "云端账号").trim() || "云端账号",
+        joinPrompt: envPrompt,
       };
     }
   } catch { /* ignore */ }
-  return { url: "", anonKey: "", authProvider: "", providerLabel: "云端账号" };
+  return { url: "", anonKey: "", authProvider: "", providerLabel: "云端账号", joinPrompt: envPrompt };
 }
 
 export function saveCustomArenaConfig(cfg: ArenaClientConfig): void {
@@ -248,6 +253,16 @@ export async function emailPasswordAuth(cfg: ArenaClientConfig, email: string, p
       userLabel: u.label,
     }),
   };
+}
+
+export async function pgPublicSelect<T = unknown>(cfg: ArenaClientConfig, relPath: string): Promise<T> {
+  const res = await fetch(`${cfg.url}/rest/v1/${relPath}`, {
+    method: "GET",
+    headers: { apikey: cfg.anonKey, Authorization: `Bearer ${cfg.anonKey}`, Accept: "application/json" },
+  });
+  const text = await res.text();
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return (text.trim() ? JSON.parse(text) : []) as T;
 }
 
 export async function pgCall<T = unknown>(

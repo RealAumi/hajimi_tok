@@ -6,7 +6,6 @@
  */
 import { lazy, memo, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import {
-  AlertTriangle,
   Check,
   ChevronDown,
   ChevronUp,
@@ -430,12 +429,6 @@ export const FamilyPoolCard = memo(function FamilyPoolCard({
                 <span className="flex items-center gap-1.5 font-mono">
                   <span>{formatTokens(m.totalTokens)}</span>
                   <span>· 缓存 {formatPercent(m.cacheHitRate)}</span>
-                  {m.highContextCalls > 0 && (
-                    <span className="inline-flex items-center gap-0.5 text-amber-600 dark:text-amber-400" title="单步超 400K 次数">
-                      <AlertTriangle className="size-3" />
-                      400K×{m.highContextCalls}
-                    </span>
-                  )}
                 </span>
 
                 {canManage && !m.isOwner && (

@@ -276,6 +276,11 @@ CREATE POLICY mitok_usage_delete_self ON public.mitok_family_usage
   FOR DELETE TO authenticated
   USING (user_uid = auth.uid() OR public.mitok_is_group_owner(group_id));
 
+DROP POLICY IF EXISTS mitok_arena_select_public ON public.mitok_arena_entries;
+CREATE POLICY mitok_arena_select_public ON public.mitok_arena_entries
+  FOR SELECT TO anon
+  USING (opted_in = true);
+
 DROP POLICY IF EXISTS mitok_arena_select ON public.mitok_arena_entries;
 CREATE POLICY mitok_arena_select ON public.mitok_arena_entries
   FOR SELECT TO authenticated
@@ -301,6 +306,7 @@ CREATE POLICY mitok_arena_delete_self ON public.mitok_arena_entries
 GRANT SELECT, UPDATE, DELETE ON public.mitok_family_groups TO authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.mitok_family_members TO authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.mitok_family_usage TO authenticated;
+GRANT SELECT ON public.mitok_arena_entries TO anon;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.mitok_arena_entries TO authenticated;
 GRANT ALL ON public.mitok_family_groups, public.mitok_family_members, public.mitok_family_usage, public.mitok_arena_entries TO service_role;
 GRANT EXECUTE ON FUNCTION

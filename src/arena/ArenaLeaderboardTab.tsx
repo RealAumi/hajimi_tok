@@ -17,9 +17,13 @@ export interface ArenaLeaderboardTabProps {
   period: ArenaPeriod;
   sortKey: ArenaSortKey;
   userLabel: string;
+  isLoggedIn: boolean;
+  providerLabel: string;
   busy: boolean;
   onPeriodChange: (p: ArenaPeriod) => void;
   onSortChange: (k: ArenaSortKey) => void;
+  onOpenJoinGuide: () => void;
+  onLoginClick: () => void;
   onUpdateProfile: (displayName: string, isAnonymous: boolean) => Promise<void>;
   onLeaveArena: () => Promise<void>;
 }
@@ -47,9 +51,13 @@ export function ArenaLeaderboardTab({
   period,
   sortKey,
   userLabel,
+  isLoggedIn,
+  providerLabel,
   busy,
   onPeriodChange,
   onSortChange,
+  onOpenJoinGuide,
+  onLoginClick,
   onUpdateProfile,
   onLeaveArena,
 }: ArenaLeaderboardTabProps) {
@@ -247,14 +255,32 @@ export function ArenaLeaderboardTab({
             </div>
           )}
         </section>
+      ) : !isLoggedIn ? (
+        <section className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-dashed border-[var(--theme-border)] bg-[var(--theme-surface-elevated)]/40 px-4 py-3 text-xs">
+          <div className="flex items-center gap-2 text-[var(--theme-text-secondary)]">
+            <ShieldCheck className="size-4 shrink-0 text-[var(--theme-accent)]" />
+            <span>想加入榜单展示你的周期 Token、缓存率与 TPS？一键复制指令发给你的 Agent 即可自动接入（支持匿名花名）。</span>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <Button type="button" size="xs" onClick={onOpenJoinGuide} className="h-7 px-3 text-xs">
+              + 加入榜单
+            </Button>
+            <Button type="button" variant="outline" size="xs" onClick={onLoginClick} className="h-7 px-2.5 text-xs">
+              {providerLabel}登录
+            </Button>
+          </div>
+        </section>
       ) : (
         <section className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-dashed border-[var(--theme-border)] bg-[var(--theme-surface-elevated)]/40 px-4 py-3 text-xs">
           <div className="flex items-center gap-2 text-[var(--theme-text-secondary)]">
             <ShieldCheck className="size-4 shrink-0 text-[var(--theme-accent)]" />
             <span>
-              你当前处于<strong className="text-[var(--theme-text)]">默认隐身态</strong>。想参与排行请在本机 MiTok 打开「家庭车」→ 开启<strong className="text-[var(--theme-text)]">「同步到榜单竞技台」</strong>（可选匿名花名，只传脱敏统计总值）。
+              你当前处于<strong className="text-[var(--theme-text)]">默认隐身态</strong>。在本机 MiTok 打开「家庭车」→ 开启<strong className="text-[var(--theme-text)]">「同步到榜单竞技台」</strong>即可自动上榜（可选匿名花名，只传脱敏总值）。
             </span>
           </div>
+          <Button type="button" variant="outline" size="xs" onClick={onOpenJoinGuide} className="h-7 shrink-0 px-2.5 text-xs">
+            查看接入指南
+          </Button>
         </section>
       )}
 
