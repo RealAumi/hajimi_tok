@@ -8,6 +8,8 @@ import { lazy, memo, Suspense, useCallback, useEffect, useRef, useState } from "
 import {
   AlertTriangle,
   Check,
+  ChevronDown,
+  ChevronUp,
   Copy,
   ExternalLink,
   PauseCircle,
@@ -216,6 +218,7 @@ export const FamilyPoolCard = memo(function FamilyPoolCard({
   onOpenConfig,
   onQuickAction,
 }: FamilyPoolCardProps) {
+  const [expanded, setExpanded] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
 
@@ -274,7 +277,6 @@ export const FamilyPoolCard = memo(function FamilyPoolCard({
     pool.unattributedPct !== null &&
     pool.unattributedCostUsd >= 2 &&
     pool.unattributedPct >= 15;
-  const resetHint = formatResetShort(pool.officialResetInHours);
 
   const handleCopyInvite = async () => {
     if (!cloud?.inviteCode) return;
@@ -307,64 +309,79 @@ export const FamilyPoolCard = memo(function FamilyPoolCard({
         ? "grid-cols-1 sm:grid-cols-2"
         : "grid-cols-1 sm:grid-cols-2 lg:grid-cols-3";
 
+  const selfMember = (cloud?.userUid ? members.find((m) => m.id === cloud.userUid) : null) || members.find((m) => m.isOwner) || members[0];
+  const overCount = members.filter((m) => m.status === "over" || m.status === "paused").length;
+  const selfTone = selfMember ? progressTone(selfMember.status, selfMember.usedPctOfFairShare, rules.warnPct, rules.limitPct) : null;
+
   return (
-    <section aria-label="家庭拼车配额分摊" className="theme-card rounded-2xl border p-3.5 sm:p-4">
+    <section aria-label="家庭拼车配额分摊" className="theme-card rounded-xl border px-3.5 py-2">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <Users className="size-4 shrink-0 text-[var(--theme-accent)]" />
-          <h2 className="truncate text-sm font-semibold text-[var(--theme-text)]">{rules.poolName}</h2>
-          <Badge variant="secondary" className="h-5 rounded-md px-1.5 font-mono text-[10.5px] tabular-nums">
-            {isCloudGroup && pool.activeMemberCount < pool.memberCount
-              ? `${pool.activeMemberCount}/${pool.memberCount} 人共享`
-              : `${pool.memberCount} 人共享`}
-          </Badge>
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          aria-expanded={expanded}
+          className="flex min-w-0 flex-1 cursor-pointer flex-wrap items-center gap-2 text-left"
+        >
+          <Users className="size-3.5 shrink-0 text-[var(--theme-accent)]" />
+          <span className="truncate text-xs font-semibold text-[var(--theme-text)]">{rules.poolName}</span>
+          {selfMember && (
+            <span className={`font-mono text-xs tabular-nums ${selfTone?.text || "text-[var(--theme-text-secondary)]"}`}>
+              {selfMember.usedPoolPct !== null
+                ? `我已用 ${selfMember.usedPoolPct}% / ${selfMember.effectiveSharePct}%`
+                : `占全车 ${selfMember.shareOfReportedPct}% · 份额 ${selfMember.effectiveSharePct}%`}
+            </span>
+          )}
+          {overCount > 0 && (
+            <Badge variant="outline" className="h-4 border-rose-500/40 bg-rose-500/10 px-1.5 text-[10px] text-rose-700 dark:text-rose-300">
+              {overCount} 人超额/暂停
+            </Badge>
+          )}
+          {pool.graceActive && (
+            <Badge variant="outline" className="h-4 gap-0.5 border-sky-500/40 bg-sky-500/10 px-1.5 text-[10px] text-sky-700 dark:text-sky-300">
+              <Sparkles className="size-2.5" />
+              余量放开
+            </Badge>
+          )}
+        </button>
+
+        <div className="flex shrink-0 items-center gap-1.5">
           {isCloudGroup && cloud?.inviteCode && (
             <button
               type="button"
               onClick={() => void handleCopyInvite()}
-              className="inline-flex h-5 cursor-pointer items-center gap-1 rounded-md border border-[var(--theme-border)] bg-[var(--theme-surface-elevated)]/70 px-1.5 font-mono text-[10.5px] text-[var(--theme-text-secondary)] hover:bg-[var(--theme-surface-elevated)]"
-              title="点击复制 8 位邀请码，发给成员登录后输入即可加入"
+              className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-[var(--theme-border)] px-2 font-mono text-[10.5px] text-[var(--theme-text-secondary)] hover:bg-[var(--theme-surface-elevated)]"
+              title="复制 8 位邀请码发给成员"
             >
               {copiedId === "__invite__" ? <Check className="size-2.5 text-emerald-500" /> : <Copy className="size-2.5" />}
-              <span>{copiedId === "__invite__" ? "已复制" : `邀请码 ${cloud.inviteCode}`}</span>
+              <span>{copiedId === "__invite__" ? "已复制" : cloud.inviteCode}</span>
             </button>
           )}
-          {pool.officialRemainingPct !== null && (
-            <Badge
-              variant="outline"
-              className={`h-5 rounded-md px-1.5 font-mono text-[10.5px] tabular-nums ${
-                pool.officialRemainingPct <= 20
-                  ? "border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300"
-                  : pool.officialRemainingPct <= 40
-                    ? "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
-                    : "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-              }`}
-            >
-              7d 总池剩 {pool.officialRemainingPct}%{resetHint ? ` · ${resetHint}` : ""}
-            </Badge>
-          )}
-          {pool.graceActive && (
-            <Badge variant="outline" className="h-5 gap-1 rounded-md border-sky-500/40 bg-sky-500/10 px-1.5 text-[10.5px] text-sky-700 dark:text-sky-300">
-              <Sparkles className="size-3" />
-              重置前余量放开
-            </Badge>
-          )}
+          <Button variant="ghost" size="xs" onClick={onOpenConfig} className="h-6 gap-1 rounded-md px-2 text-[11px] text-[var(--theme-text-secondary)]">
+            <Settings2 className="size-3" />
+            <span>{isCloudGroup || canManage ? "设置" : "解锁"}</span>
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            onClick={() => setExpanded((v) => !v)}
+            className="h-6 gap-0.5 rounded-md px-1.5 text-[11px] text-[var(--theme-text-muted)]"
+            aria-label={expanded ? "收起家庭车详情" : "展开家庭车详情"}
+          >
+            {expanded ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}
+            <span>{expanded ? "收起" : "展开"}</span>
+          </Button>
         </div>
-
-        <Button variant="outline" size="xs" onClick={onOpenConfig} className="h-7 gap-1 rounded-lg px-2 text-xs">
-          <Settings2 className="size-3.5" />
-          <span>{isCloudGroup || canManage ? "设置" : "解锁管理"}</span>
-        </Button>
       </div>
 
-      {showHoleAlert && (
+      {expanded && showHoleAlert && (
         <div role="status" className="mt-2.5 flex items-center gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-800 dark:text-amber-200">
           <ShieldAlert className="size-4 shrink-0" />
           <span>检测到约 <strong className="font-mono">{pool.unattributedPct}%</strong> 未归因消耗，请核对下方未同步成员。</span>
         </div>
       )}
 
-      <div className={`mt-3 grid gap-2.5 ${gridCols}`}>
+      {expanded && <div className={`mt-2.5 grid gap-2.5 ${gridCols}`}>
         {members.map((m) => {
           const pct = m.usedPctOfFairShare;
           const tone = progressTone(m.status, pct, rules.warnPct, rules.limitPct);
@@ -452,7 +469,7 @@ export const FamilyPoolCard = memo(function FamilyPoolCard({
             </div>
           );
         })}
-      </div>
+      </div>}
     </section>
   );
 });

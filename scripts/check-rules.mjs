@@ -8,7 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 const ROOT = process.cwd(); // 仓库根目录路径
-const IGNORED_DIRS = new Set(["node_modules", ".git", "dist", "build", "logs", "RESULTS", "PATCHES"]); // 跳过扫描的非源码目录
+const IGNORED_DIRS = new Set(["node_modules", ".git", "dist", "dist-arena", "build", "logs", "RESULTS", "PATCHES"]); // 跳过扫描的非源码目录
 const CODE_DIRS_REQUIRING_DOC = [
   "server",
   "src",

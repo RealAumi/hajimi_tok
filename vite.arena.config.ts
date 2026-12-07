@@ -4,6 +4,7 @@
  * Pos: 独立线上静态托管前端构建配置（vite.arena.config.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
+import fs from "node:fs";
 import path from "node:path";
 import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
@@ -22,22 +23,32 @@ function virtualTailwindPlugin(): Plugin {
     load(id: string) {
       return id === RESOLVED_VIRTUAL_TAILWIND_ID ? buildVirtualThemeCss() : null;
     },
+    closeBundle() {
+      // 将 dist-arena/arena-web/index.html 提到产物根目录 dist-arena/index.html
+      const outDir = path.resolve(import.meta.dirname, "dist-arena");
+      const nestedHtml = path.join(outDir, "arena-web", "index.html");
+      if (fs.existsSync(nestedHtml)) {
+        const html = fs.readFileSync(nestedHtml, "utf8").replace(/\.\.\/assets\//g, "./assets/");
+        fs.writeFileSync(path.join(outDir, "index.html"), html, "utf8");
+        fs.rmSync(path.join(outDir, "arena-web"), { recursive: true, force: true });
+      }
+    },
   };
 }
 
 export default defineConfig({
-  root: path.resolve(import.meta.dirname, "arena-web"),
   base: process.env.PUBLIC_PATH || "./",
-  envDir: import.meta.dirname,
   plugins: [virtualTailwindPlugin(), tailwindcss(), react()],
   resolve: {
     alias: {
       "@": path.resolve(import.meta.dirname, "./src"),
-      "/src": path.resolve(import.meta.dirname, "./src"),
     },
   },
   build: {
     outDir: path.resolve(import.meta.dirname, "dist-arena"),
     emptyOutDir: true,
+    rollupOptions: {
+      input: path.resolve(import.meta.dirname, "arena-web/index.html"),
+    },
   },
 });
