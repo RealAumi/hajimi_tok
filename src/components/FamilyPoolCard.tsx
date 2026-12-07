@@ -1,6 +1,6 @@
 /**
- * Input: FamilyDashboardPayload、FamilyMemberAction、FamilyMemberSummary 类型、@/lib/format 格式化函数与现有 Radix UI 原语。
- * Output: 导出 buildMemberJoinCommand、useFamilyPoolState、FamilyHeaderButton、FamilyPoolCard 与 FamilyPoolSection，支持 OAuth/SSO 回调接管、纯 7d 总池百分比平分进度展示与云端邀请码一键复制。
+ * Input: FamilyDashboardPayload、FamilyMemberAction、FamilyMemberSummary 类型、@/lib/format 格式化函数、@/lib/summaryCache 本机环回判定与现有 Radix UI 原语。
+ * Output: 导出 buildMemberJoinCommand、useFamilyPoolState、FamilyHeaderButton、FamilyPoolCard 与 FamilyPoolSection，支持 OAuth/SSO 回调接管、ETag/304 协商、未启用零轮询、纯 7d 总池百分比平分进度展示与云端邀请码一键复制。
  * Pos: 主看板顶部家庭拼车状态钩子、顶栏入口按钮与极简百分比分摊卡片（src/components/FamilyPoolCard.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -24,6 +24,7 @@ import type {
   FamilyMemberSummary,
 } from "@/types/telemetry";
 import { formatPercent, formatTokens, formatUsd } from "@/lib/format";
+import { isLoopbackOrigin } from "@/lib/summaryCache";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -38,21 +39,43 @@ export interface FamilyPoolCardProps {
   onQuickAction: (memberId: string, patch: { action?: FamilyMemberAction; bonusPct?: number }) => Promise<void>;
 }
 
-/** 托管家庭拼车数据拉取、OAuth 回调接管、定时同步与快捷操作 */
+/** 托管家庭拼车数据拉取（含 ETag/304 与未启用零轮询）、OAuth 回调接管、定时同步与快捷操作 */
 export function useFamilyPoolState(cycle: string, selectedModel: string, active: boolean) {
-  const [data, setData] = useState<FamilyDashboardPayload | null>(null);
+  const [data, setDataRaw] = useState<FamilyDashboardPayload | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
   const isCloudGroupRef = useRef(false);
+  const etagRef = useRef<string | null>(null);
+  const lastQueryRef = useRef("");
+  const probedRef = useRef(false);
   isCloudGroupRef.current = Boolean(data?.cloud?.activeGroupId);
+
+  const isFamilyActive = Boolean(
+    data?.configured || data?.cloud?.activeGroupId || (data?.members?.length ?? 0) > 0
+  );
+  const params = new URLSearchParams({ cycle });
+  if (selectedModel) params.set("model", selectedModel);
+  const queryStr = params.toString();
+
+  const setData = useCallback((next: FamilyDashboardPayload | null) => {
+    etagRef.current = null;
+    setDataRaw(next);
+  }, []);
 
   const refresh = useCallback(async () => {
     try {
-      const params = new URLSearchParams({ cycle });
-      if (selectedModel) params.set("model", selectedModel);
-      const res = await fetch(`/api/family?${params.toString()}`);
-      if (res.ok) setData((await res.json()) as FamilyDashboardPayload);
+      const headers: HeadersInit = {};
+      if (etagRef.current && lastQueryRef.current === queryStr) {
+        headers["If-None-Match"] = etagRef.current;
+      }
+      const res = await fetch(`/api/family?${queryStr}`, { headers });
+      if (res.status === 304) return;
+      if (res.ok) {
+        lastQueryRef.current = queryStr;
+        etagRef.current = res.headers.get("ETag");
+        setDataRaw((await res.json()) as FamilyDashboardPayload);
+      }
     } catch { /* 旧版后端无此接口或网络抖动时静默降级 */ }
-  }, [cycle, selectedModel]);
+  }, [queryStr]);
 
   const quickAction = useCallback(async (memberId: string, patch: { action?: FamilyMemberAction; bonusPct?: number }) => {
     const endpoint = isCloudGroupRef.current
@@ -64,9 +87,10 @@ export function useFamilyPoolState(cycle: string, selectedModel: string, active:
       body: JSON.stringify(patch),
     });
     if (res.ok) {
+      etagRef.current = null;
       const json = (await res.json()) as Partial<FamilyDashboardPayload>;
       if (json && typeof json === "object" && "pool" in json && "members" in json) {
-        setData(json as FamilyDashboardPayload);
+        setDataRaw(json as FamilyDashboardPayload);
       } else {
         await refresh();
       }
@@ -101,14 +125,29 @@ export function useFamilyPoolState(cycle: string, selectedModel: string, active:
         await refresh();
       }
     })();
+  }, [active, refresh, setData]);
+
+  // 首屏仅探测一次（未启用家庭车时切换周期/模型零请求、后台零轮询）
+  useEffect(() => {
+    if (!active || probedRef.current) return;
+    probedRef.current = true;
+    void refresh();
   }, [active, refresh]);
 
+  // 打开配置弹窗时刷新一次最新状态（带 If-None-Match，未变仅返回 304）
   useEffect(() => {
-    if (!active) return;
+    if (!active || !dialogOpen) return;
     void refresh();
-    const timer = window.setInterval(() => { if (document.visibilityState === "visible") void refresh(); }, 10_000);
+  }, [active, dialogOpen, refresh]);
+
+  // 仅在家庭车已启用或已建组时跟随周期/模型重拉并开启可见页轮询（本机 10s / 远程镜像 30s）
+  useEffect(() => {
+    if (!active || !isFamilyActive) return;
+    if (lastQueryRef.current !== queryStr) void refresh();
+    const pollMs = isLoopbackOrigin() ? 10_000 : 30_000;
+    const timer = window.setInterval(() => { if (document.visibilityState === "visible") void refresh(); }, pollMs);
     return () => window.clearInterval(timer);
-  }, [active, refresh]);
+  }, [active, isFamilyActive, queryStr, refresh]);
 
   return { data, setData, refresh, dialogOpen, setDialogOpen, quickAction };
 }

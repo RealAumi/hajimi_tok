@@ -1,23 +1,24 @@
 /**
- * Input: React 状态/副作用钩子、@/types/telemetry CompactHookHealth 类型、@/lib/resilientFetch 页面恢复监听与 @/components/ui Button/Tooltip 基础组件。
+ * Input: React 状态/副作用钩子、@/types/telemetry CompactHookHealth 类型、@/lib/resilientFetch 页面恢复监听、@/lib/summaryCache 本机环回判定与 @/components/ui Button/Tooltip 基础组件。
  * Output: 导出 CompactHookIndicator 顶栏右上角极简 400K 绿/红状态灯按钮（无弹窗，点击可修复或复检）。
- * Pos: 顶栏右上角极简自检指示灯组件，供主看板（App.tsx）挂载；远程只读镜像或未安装 Antigravity 自动隐藏（src/components/CompactHookIndicator.tsx）。
+ * Pos: 顶栏右上角极简自检指示灯组件，供主看板（App.tsx）挂载；非本机环回域名零请求静默跳过，本机未安装 Antigravity 自动隐藏（src/components/CompactHookIndicator.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { useCallback, useEffect, useState } from "react";
 import type { CompactHookHealth } from "@/types/telemetry";
 import { bindPageResumeLifecycle } from "@/lib/resilientFetch";
+import { isLoopbackOrigin } from "@/lib/summaryCache";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
 /**
  * 职责：在顶栏右上角渲染一颗极简 400K 绿/红状态灯按钮（正常绿色、异常红色，无任何弹窗）。
- * 思路：悬浮 Tooltip 展示精炼原因；点击在可修复时直接触发一键修复，否则立即复检刷新灯色；远程看板 404 或未装 Antigravity 自动隐藏。
+ * 思路：非本机环回来源直接跳过探测避免远程 404；本机悬浮 Tooltip 展示精炼原因，点击在可修复时触发一键修复，否则立即复检刷新灯色。
  * 返回值：紧凑状态灯按钮节点，或不可用时返回 null。
  */
 export function CompactHookIndicator() {
   const [health, setHealth] = useState<CompactHookHealth | null>(null);
-  const [supported, setSupported] = useState(true);
+  const [supported, setSupported] = useState(() => isLoopbackOrigin());
   const [busy, setBusy] = useState(false);
 
   const fetchHealth = useCallback(async (force = false) => {

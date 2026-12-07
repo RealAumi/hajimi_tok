@@ -1,6 +1,6 @@
 /**
  * Input: Node 22 内置 crypto、主快照视图对象、增量补丁 payload、副机账本状态、筛选参数与目标会话 ID。
- * Output: 导出 formatBeijingTime、applyViewPatch、applyDeltaSnapshot、applySyncLabel、stampFullViewRevs、parseSealedWindowBounds、resolveSummaryViewKey、getPeerConvIndex、buildPeerScopedViewShell、finalizePeerScopedView、filterSummaryInMemory、buildRemotePeerSyncStatuses 与 buildSyntheticConversationDetail。
+ * Output: 导出 formatBeijingTime、applyViewPatch、applyDeltaSnapshot、applySyncLabel、stampFullViewRevs、parseSealedWindowBounds、resolveSummaryViewKey、getPeerConvIndex、buildPeerScopedViewShell、finalizePeerScopedView、filterSummaryInMemory、slimSummaryForWire、buildRemotePeerSyncStatuses 与 buildSyntheticConversationDetail。
  * Pos: 远程只读镜像的纯函数快照增量合并、单视图指纹、副机步时间戳预索引、单副机视图壳构造、内存筛选、副机健康状态汇总与合成详情模块（deploy/remote-board/snapshotOps.mjs）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -290,18 +290,59 @@ export function filterSummaryInMemory(base, workspace, search, includeArchived, 
     };
   }
   if (Number.isFinite(nodeLimit) && nodeLimit >= 0 && Array.isArray(out.callTimeline) && out.callTimeline.length > nodeLimit) {
-    if (nodeLimit === 0) {
-      out = { ...out, callTimeline: [] };
-    } else {
-      const nowBj = new Date(Date.now() + 8 * 3600_000);
-      const bjMidnightMs = Date.UTC(nowBj.getUTCFullYear(), nowBj.getUTCMonth(), nowBj.getUTCDate()) - 8 * 3600_000;
-      const tail = out.callTimeline.slice(-nodeLimit);
-      const tailSet = new Set(tail);
-      const todayHead = out.callTimeline.filter((n) => !tailSet.has(n) && Date.parse(n.timestamp || "") >= bjMidnightMs);
-      out = { ...out, callTimeline: [...todayHead, ...tail] };
-    }
+    out = { ...out, callTimeline: nodeLimit === 0 ? [] : out.callTimeline.slice(-nodeLimit) };
   }
   return out;
+}
+
+/** 响应出网前剥离前端零引用死字段与子代理/空 cacheTtl（保持桌面/移动端视觉 100% 无损，显著压缩网络载荷） */
+export function slimSummaryForWire(summary) {
+  if (!summary || typeof summary !== "object") return summary;
+  const slimConvs = Array.isArray(summary.conversations)
+    ? summary.conversations.map((c) => {
+        if (!c || typeof c !== "object") return c;
+        const {
+          workspaceUri: _wu,
+          workspacePath: _wp,
+          stepCount: _sc,
+          createdAt: _ca,
+          sourceUpdatedAt: _su,
+          status: _st,
+          firstPromptPreview: _fp,
+          cacheTtl,
+          ...rest
+        } = c;
+        const keepTtl =
+          !rest.parentConversationId &&
+          cacheTtl &&
+          typeof cacheTtl === "object" &&
+          (cacheTtl.lastEventGapMs !== null || cacheTtl.maxKeptGapMs !== null);
+        if (!keepTtl) return rest;
+        const { buckets: _b, ...compactTtl } = cacheTtl;
+        return { ...rest, cacheTtl: compactTtl };
+      })
+    : summary.conversations;
+  const slimTimeline = Array.isArray(summary.callTimeline)
+    ? summary.callTimeline.map((n) => {
+        if (!n || typeof n !== "object") return n;
+        const {
+          rootConversationId: _ri,
+          rootConversationTitle: _rt,
+          cumulativeTokens: _ct,
+          modelCumulativeTokens: _mt,
+          ...rest
+        } = n;
+        return rest;
+      })
+    : summary.callTimeline;
+  const slimWs = Array.isArray(summary.byWorkspace)
+    ? summary.byWorkspace.map((w) => {
+        if (!w || typeof w !== "object" || !("workspacePath" in w)) return w;
+        const { workspacePath: _wp, ...rest } = w;
+        return rest;
+      })
+    : summary.byWorkspace;
+  return { ...summary, conversations: slimConvs, callTimeline: slimTimeline, byWorkspace: slimWs };
 }
 
 /** 从远程汇总快照与调用时间线合成单会话脱敏详情 */

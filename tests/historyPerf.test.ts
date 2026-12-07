@@ -1,7 +1,7 @@
 /**
  * Input: vitest、node:child_process/fs/os/path/url，scripts/remote-push.mjs、deploy/remote-board/{snapshotOps,peerMerge,server}.mjs 与 src/lib/summaryCache.ts。
- * Output: 覆盖按池全量历史窗口提取、单视图独立指纹防 60s delta 误杀缓存与 304 复用、副机步时间戳 WeakMap 预索引 O(1) 剪枝，以及前端 CacheStorage 持久历史缓存与下拉预热在途合并回归测试。
- * Pos: 历史周期完整性与切换加速专项测试套件（tests/historyPerf.test.ts）。
+ * Output: 覆盖按池全量历史窗口提取、单视图独立指纹防 60s delta 误杀缓存与 304 复用、严格 nodeLimit 裁剪、出网与推送死字段瘦身、`/api/family` ETag/304、副机步时间戳 WeakMap 预索引 O(1) 剪枝，以及前端环回源判定、CacheStorage 持久历史缓存与下拉预热在途合并回归测试。
+ * Pos: 历史周期完整性、载荷瘦身与切换加速专项测试套件（tests/historyPerf.test.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { spawn, type ChildProcess } from "node:child_process";
@@ -19,6 +19,7 @@ import {
   clearPersistentSummaryCache,
   createSummaryViewCache,
   HISTORY_CACHE_NAME,
+  isLoopbackOrigin,
   isSealedHistoricalCycle,
   pickPrefetchHistoryCycles,
   readPersistentSummary,
@@ -651,5 +652,114 @@ describe("per-peer isolated view (local aggregator + remote-board server)", () =
     expect(winBody.totals.avgOutputTps).toBe(60);
     expect(winBody.conversations.map((c) => c.conversationId)).toEqual(["conv-win"]);
     expect(rWin.headers.get("etag")).not.toBe(rMac.headers.get("etag"));
+    // 回归：出网载荷已剥离零引用死字段，且未配置 /api/family 支持快路径 ETag + 304
+    expect("firstPromptPreview" in (winBody.conversations[0] as unknown as Record<string, unknown>)).toBe(false);
+    expect("cumulativeTokens" in (winBody.callTimeline[0] as unknown as Record<string, unknown>)).toBe(false);
+    const fam1 = await fetch(`${baseUrl}/api/family?cycle=7d`, { headers: { Cookie: cookie } });
+    expect(fam1.status).toBe(200);
+    const famEtag = fam1.headers.get("etag") || "";
+    expect(famEtag).toContain("fam-empty");
+    const fam2 = await fetch(`${baseUrl}/api/family?cycle=7d`, {
+      headers: { Cookie: cookie, "If-None-Match": famEtag },
+    });
+    expect(fam2.status).toBe(304);
+  });
+
+  it("filterSummaryInMemory strictly honors nodeLimit without todayHead inflation", async () => {
+    const snapOpsUrl = pathToFileURL(path.resolve("deploy/remote-board/snapshotOps.mjs")).href;
+    const { filterSummaryInMemory, slimSummaryForWire } = (await import(snapOpsUrl)) as {
+      filterSummaryInMemory: (base: Record<string, unknown>, ws: string, q: string, arch: boolean, limit: number) => Record<string, unknown>;
+      slimSummaryForWire: (summary: Record<string, unknown>) => Record<string, unknown>;
+    };
+    const pushUrl = pathToFileURL(path.resolve("scripts/remote-push.mjs")).href;
+    const { sanitizeSummary } = (await import(pushUrl)) as {
+      sanitizeSummary: (raw: Record<string, unknown>) => Record<string, unknown>;
+    };
+
+    const todayIso = new Date().toISOString();
+    const timeline = Array.from({ length: 180 }, (_, i) => ({
+      seq: i + 1,
+      timestamp: todayIso,
+      conversationId: "c-root",
+      rootConversationId: "c-root",
+      rootConversationTitle: "主会话",
+      totalTokens: 1000,
+      cumulativeTokens: (i + 1) * 1000,
+      modelCumulativeTokens: (i + 1) * 1000,
+    }));
+    const rawView = {
+      sources: [{ id: "local" }],
+      health: { ok: true },
+      byWorkspace: [{ workspaceName: "app", workspacePath: "/Users/me/app", totalTokens: 1000 }],
+      conversations: [
+        {
+          conversationId: "c-root",
+          title: "主会话",
+          firstPromptPreview: "secret prompt",
+          workspacePath: "/Users/me/app",
+          workspaceUri: "file:///Users/me/app",
+          stepCount: 99,
+          createdAt: todayIso,
+          sourceUpdatedAt: todayIso,
+          status: "completed",
+          lastModifiedAt: todayIso,
+          cacheTtl: { sampleCount: 5, expiredCount: 1, maxKeptGapMs: 60_000, minExpiredGapMs: 300_000, lastEventKind: "kept", lastEventGapMs: 60_000, lastEventAt: todayIso, buckets: [{ key: "1m" }] },
+        },
+        {
+          conversationId: "c-sub",
+          parentConversationId: "c-root",
+          title: "子代理",
+          firstPromptPreview: "sub prompt",
+          workspacePath: "/Users/me/app",
+          workspaceUri: "file:///Users/me/app",
+          sourceUpdatedAt: todayIso,
+          lastModifiedAt: todayIso,
+          cacheTtl: { sampleCount: 2, expiredCount: 0, maxKeptGapMs: 30_000, minExpiredGapMs: null, lastEventKind: "kept", lastEventGapMs: 30_000, lastEventAt: todayIso },
+        },
+      ],
+      callTimeline: timeline,
+    };
+
+    const cut60 = filterSummaryInMemory(rawView, "", "", true, 60) as { callTimeline: Array<{ seq: number }> };
+    expect(cut60.callTimeline).toHaveLength(60);
+    expect(cut60.callTimeline[0].seq).toBe(121);
+    expect(cut60.callTimeline[59].seq).toBe(180);
+    const cut0 = filterSummaryInMemory(rawView, "", "", true, 0) as { callTimeline: unknown[] };
+    expect(cut0.callTimeline).toHaveLength(0);
+
+    // sanitizeSummary 保留 peerMerge 所需 sourceUpdatedAt 与 cumulativeTokens，剥离死字段与子代理 cacheTtl
+    const san = sanitizeSummary(rawView) as {
+      byWorkspace: Array<Record<string, unknown>>;
+      conversations: Array<Record<string, unknown>>;
+      callTimeline: Array<Record<string, unknown>>;
+    };
+    expect("workspacePath" in san.byWorkspace[0]).toBe(false);
+    expect(san.conversations[0].sourceUpdatedAt).toBe(todayIso);
+    expect("firstPromptPreview" in san.conversations[0]).toBe(false);
+    expect("stepCount" in san.conversations[0]).toBe(false);
+    expect((san.conversations[0].cacheTtl as Record<string, unknown>).maxKeptGapMs).toBe(60_000);
+    expect("buckets" in (san.conversations[0].cacheTtl as Record<string, unknown>)).toBe(false);
+    expect("cacheTtl" in san.conversations[1]).toBe(false);
+    expect(san.callTimeline[0].cumulativeTokens).toBe(1000);
+    expect("rootConversationId" in san.callTimeline[0]).toBe(false);
+
+    // slimSummaryForWire 出网前再剥离 sourceUpdatedAt 与 cumulativeTokens
+    const wire = slimSummaryForWire(san) as {
+      conversations: Array<Record<string, unknown>>;
+      callTimeline: Array<Record<string, unknown>>;
+    };
+    expect("sourceUpdatedAt" in wire.conversations[0]).toBe(false);
+    expect((wire.conversations[0].cacheTtl as Record<string, unknown>).maxKeptGapMs).toBe(60_000);
+    expect("cumulativeTokens" in wire.callTimeline[0]).toBe(false);
+    expect("modelCumulativeTokens" in wire.callTimeline[0]).toBe(false);
+  });
+
+  it("isLoopbackOrigin distinguishes localhost from remote mirror hostnames", () => {
+    expect(isLoopbackOrigin("127.0.0.1")).toBe(true);
+    expect(isLoopbackOrigin("localhost")).toBe(true);
+    expect(isLoopbackOrigin("::1")).toBe(true);
+    expect(isLoopbackOrigin("[::1]")).toBe(true);
+    expect(isLoopbackOrigin("hajimi-board-589771501003.us-central1.run.app")).toBe(false);
+    expect(isLoopbackOrigin("board.example.com")).toBe(false);
   });
 });

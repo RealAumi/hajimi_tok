@@ -229,7 +229,7 @@ export const ConversationExplorer = memo(function ConversationExplorer({
       if (!q) return true;
       const inRoot =
         c.title.toLowerCase().includes(q) ||
-        c.firstPromptPreview.toLowerCase().includes(q) ||
+        (c.firstPromptPreview || "").toLowerCase().includes(q) ||
         c.conversationId.toLowerCase().includes(q) ||
         c.workspaceName.toLowerCase().includes(q) ||
         Boolean(c.swarm && "swarm".includes(q)) ||

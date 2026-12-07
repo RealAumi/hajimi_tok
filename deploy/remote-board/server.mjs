@@ -12,7 +12,7 @@ import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { buildEmptyPeerViewShell, createPeerLedgerStore, findPeerConversationDetail, handlePeerLedgerRoute, mergePeerLedgersIntoSources, mergePeerLedgersIntoSummary } from "./peerMerge.mjs";
 import { createAuthLimiter, createWriteQueue, decodeJsonBody, encodeStorageJson, fetchGcsGeneration, gunzipSafe, parseCookies, readBody, readGcsObject, safeDecodeSegment, writeDiskAtomic, writeGcsObject } from "./peerStore.mjs";
-import { applyDeltaSnapshot, applySyncLabel, buildPeerScopedViewShell, buildRemotePeerSyncStatuses, buildSyntheticConversationDetail, filterSummaryInMemory, finalizePeerScopedView, formatBeijingTime, parseSealedWindowBounds, resolveSummaryViewKey, stampFullViewRevs } from "./snapshotOps.mjs";
+import { applyDeltaSnapshot, applySyncLabel, buildPeerScopedViewShell, buildRemotePeerSyncStatuses, buildSyntheticConversationDetail, filterSummaryInMemory, finalizePeerScopedView, formatBeijingTime, parseSealedWindowBounds, resolveSummaryViewKey, slimSummaryForWire, stampFullViewRevs } from "./snapshotOps.mjs";
 import { createFamilyStore, handleFamilyRoute } from "./familyStore.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -627,7 +627,7 @@ const server = http.createServer(async (req, res) => {
         }
         const peerStatuses = buildRemotePeerSyncStatuses(peerState);
         const withPeers = peerStatuses.length > 0 ? { ...merged, peerStatuses } : merged;
-        return filterSummaryInMemory(withPeers, workspace, search, includeArchived, nodeLimit);
+        return slimSummaryForWire(filterSummaryInMemory(withPeers, workspace, search, includeArchived, nodeLimit));
       }, req, { ETag: etag, "X-Hamiji-Build": BUILD_ID });
       if (!served) sendJson(res, 404, { error: "Summary view not found" }, req);
       return;

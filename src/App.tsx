@@ -21,7 +21,7 @@ import {
 import { buildModelShortcuts, type ModelShortcutItem } from "@/lib/models";
 export { buildModelShortcuts, type ModelShortcutItem };
 import { bindPageResumeLifecycle, fetchWithRetry, isSilentFetchAbort } from "@/lib/resilientFetch";
-import { buildSummaryQueryString, clearPersistentSummaryCache, createSummaryViewCache, isSealedHistoricalCycle, pickPrefetchHistoryCycles, resolveCycleSelectLabels, writePersistentSummary } from "@/lib/summaryCache";
+import { buildSummaryQueryString, clearPersistentSummaryCache, createSummaryViewCache, isLoopbackOrigin, isSealedHistoricalCycle, pickPrefetchHistoryCycles, resolveCycleSelectLabels, writePersistentSummary } from "@/lib/summaryCache";
 import { useDashboardAvatarMilestone } from "@/lib/avatarMilestones";
 import { useThemeState } from "@/lib/theme";
 import { BrandLogo } from "@/components/BrandLogo";
@@ -335,7 +335,7 @@ export function App() {
   // live-quota.json 已纳入服务端 summaryCache 指纹键，刷新配额无需 refresh=1 清空 500+ 历史会话缓存
   const handleRefreshLiveQuota = useCallback(() => fetchSummary(false), [fetchSummary]);
 
-  // 1.2. 筛选变化即拉取；仅在前台可见且位于主看板时 10 秒轮询，并在 Safari 唤醒/恢复联网时防抖重连
+  // 1.2. 筛选变化即拉取；仅在前台可见且位于主看板时按运行来源轮询（本机 10 秒 / 远程镜像 30 秒），并在 Safari 唤醒/恢复联网时防抖重连
   useEffect(() => {
     if (isCalendarRoute) return;
     void fetchSummary(false);
@@ -345,7 +345,7 @@ export function App() {
   useEffect(() => {
     if (isCalendarRoute) return;
     const poll = () => { if (document.visibilityState === "visible") void fetchSummary(false); };
-    const timer = window.setInterval(poll, 10_000);
+    const timer = window.setInterval(poll, isLoopbackOrigin() ? 10_000 : 30_000);
     const unbind = bindPageResumeLifecycle(poll, () => abortRef.current?.abort(), 120);
     return () => { window.clearInterval(timer); unbind(); };
   }, [fetchSummary, isCalendarRoute]);

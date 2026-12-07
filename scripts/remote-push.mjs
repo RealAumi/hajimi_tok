@@ -105,19 +105,45 @@ async function fetchLocalJson(relPath) {
   return res.json();
 }
 
-/** 剥离本机路径与首句提示词预览，确保上传快照零敏感原文 */
-function sanitizeSummary(raw) {
+/** 剥离本机路径、首句提示词预览、前端零引用死字段与子代理/空 cacheTtl（保留 peerMerge 所需的 sourceUpdatedAt 与累计字段） */
+export function sanitizeSummary(raw) {
   const { sources: _s, health: _h, ...clone } = raw;
   if (Array.isArray(clone.byWorkspace)) {
-    clone.byWorkspace = clone.byWorkspace.map((w) => ({ ...w, workspacePath: "" }));
+    clone.byWorkspace = clone.byWorkspace.map((w) => {
+      if (!w || typeof w !== "object" || !("workspacePath" in w)) return w;
+      const { workspacePath: _wp, ...rest } = w;
+      return rest;
+    });
   }
   if (Array.isArray(clone.conversations)) {
-    clone.conversations = clone.conversations.map((c) => ({
-      ...c,
-      firstPromptPreview: "",
-      workspacePath: "",
-      workspaceUri: "",
-    }));
+    clone.conversations = clone.conversations.map((c) => {
+      if (!c || typeof c !== "object") return c;
+      const {
+        firstPromptPreview: _fp,
+        workspacePath: _wp,
+        workspaceUri: _wu,
+        stepCount: _sc,
+        createdAt: _ca,
+        status: _st,
+        cacheTtl,
+        ...rest
+      } = c;
+      const keepTtl =
+        !rest.parentConversationId &&
+        cacheTtl &&
+        typeof cacheTtl === "object" &&
+        (cacheTtl.lastEventGapMs !== null || cacheTtl.maxKeptGapMs !== null);
+      if (!keepTtl) return rest;
+      const { buckets: _b, ...compactTtl } = cacheTtl;
+      return { ...rest, cacheTtl: compactTtl };
+    });
+  }
+  if (Array.isArray(clone.callTimeline)) {
+    clone.callTimeline = clone.callTimeline.map((n) => {
+      if (!n || typeof n !== "object") return n;
+      const { rootConversationId: _ri, rootConversationTitle: _rt, ...rest } = n;
+      return rest;
+    });
   }
   return clone;
 }

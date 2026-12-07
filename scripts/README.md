@@ -8,7 +8,7 @@
 - `statusline-bridge.mjs`｜可选 `agy` CLI 官方 `statusLine` 配额桥接（支持 `--install` 无侵入升级旧 Node 路径并拒绝覆盖自定义包装命令，及 `--login` 多账号隔离周剩同步与退出码校验）
 - `compact-reminder-hook.mjs`｜Antigravity 全局 400K 上下文 `/compact` 与家庭拼车预算联合轻量软提醒 Hook（`PreInvocation` + `Stop` 单次兜底、1 行素色引用 + 单行裸 `/compact` 复制框防桌面端粘贴漏触发斜杠菜单、遗留旧脚本自迁移、配置与运行日志体检 `--status`，拒绝覆盖含 shell 串接符的自定义包装命令）
 - `family-budget-hook.mjs`｜本地家庭拼车 / 个人预算分级软提醒护栏模块（读取 `~/.config/mitok/family-budget.json`，支持 80% 周期单次预警、100% 红线冷却提醒、车主暂停提醒与重置前宽限静默）
-- `remote-push.mjs`｜通用脱敏本机双向增量同步守护脚本（串行 `setTimeout` 轮询防重入、`POLL_MS` 有限数校验、单源去重仅推 `all`、按三池各自 `available7dCycles` 全量补齐历史窗口、忽略 `resetsInMs` 时钟抖动防空推、视图删除字段显式置 `null`、按会话 Delta Pull 增量拉回副机账本至 `~/.hamiji-sta/peers`，并响应云端捎带的远程配额刷新指令触发本机刷新后回执）
+- `remote-push.mjs`｜通用脱敏本机双向增量同步守护脚本（串行 `setTimeout` 轮询防重入、`POLL_MS` 有限数校验、单源去重仅推 `all`、按三池各自 `available7dCycles` 全量补齐历史窗口、上传前剔除死字段与子代理/空 `cacheTtl`、忽略 `resetsInMs` 时钟抖动防空推、视图删除字段显式置 `null`、按会话 Delta Pull 增量拉回副机账本至 `~/.hamiji-sta/peers`，并响应云端捎带的远程配额刷新指令触发本机刷新后回执）
 - `peer-push.mjs`｜副机与家庭拼车成员一键匿名接入（`npm run family:join -- --url ... --token ...`）、脱敏账本真增量同步、本人预算回写/心跳与定时安装 CLI（默认 14 天窗口并按步裁剪超期旧步、参数有限数校验、配额清空增量置 `null`、保留 `PEER_TARGET_SOURCE` 等自定义键、`--no-warnings` + XML 转义 plist 与卸载轮询）
 - `remote-setup.mjs`｜自托管远程看板交互引导与部署 CLI（GCP Cloud Run 经 `0600` 临时 YAML `--env-vars-file` 传密、可选 `COOKIE_NAME` / `ADMIN_PASSWORD` 透传与日志脱敏、VPS POSIX 单引号转义与 `-` 主机拦截、`post-update.sh` 死锁回收与 `dist/` + `deploy/remote-board/` NUL 安全哈希、XML 转义 plist 与卸载轮询、macOS 签名 iOS 快捷指令）
 - `check-rules.mjs`｜工程规范门禁（零 CSS、文件 `<=800` 行、头注释与目录文档检查）

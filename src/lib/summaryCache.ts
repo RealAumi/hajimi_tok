@@ -1,12 +1,13 @@
 /**
  * Input: DashboardSummaryPayload / QuotaCycleOption 类型与浏览器原生 CacheStorage API。
- * Output: 导出 isSealedHistoricalCycle、buildSummaryQueryString、resolveCycleSelectLabels、pickPrefetchHistoryCycles、readPersistentSummary、writePersistentSummary、clearPersistentSummaryCache 与 createSummaryViewCache（内存 LRU + CacheStorage + 预热在途请求合并）。
- * Pos: 前端历史周期持久化缓存（Cache API）、查询串构建与下拉预热调度模块（src/lib/summaryCache.ts）。
+ * Output: 导出 isLoopbackOrigin、isSealedHistoricalCycle、buildSummaryQueryString、resolveCycleSelectLabels、pickPrefetchHistoryCycles、readPersistentSummary、writePersistentSummary、clearPersistentSummaryCache 与 createSummaryViewCache（内存 LRU + CacheStorage + 预热在途请求合并）。
+ * Pos: 前端运行源判定、历史周期持久化缓存（Cache API）、查询串构建与下拉预热调度模块（src/lib/summaryCache.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import type { DashboardSummaryPayload, QuotaCycleOption } from "@/types/telemetry";
 
 export const HISTORY_CACHE_NAME = "mitok-history-v1";
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 const SEALED_WINDOW_RE = /^window:(\d+):(\d+)$/;
 const SEALED_GRACE_MS = 5 * 60_000;
 const MAX_PERSISTENT_ENTRIES = 24;
@@ -14,6 +15,18 @@ const MAX_PERSISTENT_ENTRIES = 24;
 export interface PersistentSummaryRecord {
   data: DashboardSummaryPayload;
   etag?: string;
+}
+
+/** 判定当前运行来源是否为本机环回地址（用于区分本地直连与远程只读镜像的轮询和本地探测策略） */
+export function isLoopbackOrigin(hostname?: string): boolean {
+  const host = (
+    hostname !== undefined
+      ? hostname
+      : typeof window !== "undefined" && window.location
+        ? window.location.hostname
+        : "127.0.0.1"
+  ).toLowerCase();
+  return LOOPBACK_HOSTS.has(host);
 }
 
 /** 判定周期标识是否为已封板的历史 window:<start>:<end> 窗口（结束时间早于当前 5 分钟以上） */

@@ -44,19 +44,28 @@ export {
   sanitizeMemberPeerPayload,
 };
 
-const FAMILY_TTL_MS = 60_000;
+const FAMILY_TTL_MS = 120_000;
+const EMPTY_FAMILY_TTL_MS = 5 * 60_000;
 
-/** 家庭车配置持久化存储层（GCS 乐观锁 / VPS 磁盘原子写） */
+/** 家庭车配置持久化存储层（GCS 条件 304 与空态长缓存 + 乐观锁 / VPS 磁盘原子写） */
 export function createFamilyStore({ gcsBucket, gcsObject = "family-config.json.gz", diskFile, getGcpToken }) {
   let cache = defaultFamilyConfig();
   let loadedAt = 0;
   let generation = null;
   let ready = !gcsBucket;
+  let isEmpty = true;
   let loadPromise = null;
   const withWriteLock = createWriteQueue();
 
-  async function readFromStorage() {
-    if (gcsBucket) return readGcsObject({ bucket: gcsBucket, object: gcsObject, getGcpToken });
+  async function readFromStorage(useIfNotMatch = false) {
+    if (gcsBucket) {
+      return readGcsObject({
+        bucket: gcsBucket,
+        object: gcsObject,
+        getGcpToken,
+        ifGenerationNotMatch: useIfNotMatch && ready && !isEmpty ? generation : null,
+      });
+    }
     try {
       const buf = fs.readFileSync(diskFile);
       return { ok: true, empty: false, data: JSON.parse(gunzipSafe(buf).toString("utf8")), generation: null };
@@ -72,15 +81,17 @@ export function createFamilyStore({ gcsBucket, gcsObject = "family-config.json.g
     return writeDiskAtomic(diskFile, gzBuf);
   }
 
-  async function refresh(bypass = false) {
+  async function refresh(bypass = false, useIfNotMatch = false) {
     if (!bypass && loadPromise) return loadPromise;
-    const p = readFromStorage()
+    const p = readFromStorage(useIfNotMatch)
       .then((res) => {
         if (!res.ok) { ready = false; return cache; }
         ready = true;
-        generation = res.generation;
         loadedAt = Date.now();
-        if (res.empty || !res.data) { cache = defaultFamilyConfig(); return cache; }
+        if (res.notModified) return cache;
+        generation = res.generation;
+        if (res.empty || !res.data) { isEmpty = true; cache = defaultFamilyConfig(); return cache; }
+        isEmpty = false;
         cache = res.data;
         return cache;
       })
@@ -90,7 +101,10 @@ export function createFamilyStore({ gcsBucket, gcsObject = "family-config.json.g
   }
 
   async function get(force = false) {
-    if (force || loadedAt === 0 || (gcsBucket && Date.now() - loadedAt > FAMILY_TTL_MS)) return refresh(force);
+    const ttl = isEmpty ? EMPTY_FAMILY_TTL_MS : FAMILY_TTL_MS;
+    if (force || loadedAt === 0 || (gcsBucket && Date.now() - loadedAt > ttl)) {
+      return refresh(force, !force && ready);
+    }
     return cache;
   }
 
@@ -117,6 +131,7 @@ export function createFamilyStore({ gcsBucket, gcsObject = "family-config.json.g
         if (w.preconditionFailed && attempt < 2) continue;
         if (!w.ok) return { ok: false, status: 503, error: "Storage write failed" };
         cache = next;
+        isEmpty = false;
         generation = w.generation ?? attemptGen;
         loadedAt = Date.now();
         return { ok: true, config: next };
@@ -239,11 +254,32 @@ export async function handleFamilyRoute(req, res, pathname, url, deps) {
     const cycle = (url.searchParams.get("cycle") || "7d").trim() || "7d";
     const model = (url.searchParams.get("model") || "").trim();
     const force = url.searchParams.get("refresh") === "1";
-    const [cfg, snap, peerState] = await Promise.all([familyStore.get(force), getSnapshot(force), peerStore.get(force)]);
     const admin = isAdmin();
+    const cfg = await familyStore.get(force);
+    const hasFamily = Boolean(cfg?.enabled || (Array.isArray(cfg?.members) && cfg.members.length > 0));
+    if (!hasFamily) {
+      const etag = `W/"fam-empty-${admin ? 1 : 0}"`;
+      if (!force && req.headers["if-none-match"] === etag) {
+        res.writeHead(304, { ETag: etag, "Cache-Control": "no-store" });
+        res.end();
+        return true;
+      }
+      sendJson(res, 200, computeFamilyDashboard({
+        config: cfg, snap: null, peerState: null, cycle, model, canManage: admin, mode: "remote", requiresAdminUnlock: !admin,
+      }), req, { ETag: etag });
+      return true;
+    }
+    const [snap, peerState] = await Promise.all([getSnapshot(force), peerStore.get(force)]);
+    const etagRaw = `${cfg.updatedAt || ""}|${snap?.revision || ""}|${peerState?.revision || ""}|${cycle}|${model}|${admin ? 1 : 0}`;
+    const etag = `W/"fam-${crypto.createHash("sha1").update(etagRaw).digest("hex").slice(0, 14)}"`;
+    if (!force && req.headers["if-none-match"] === etag) {
+      res.writeHead(304, { ETag: etag, "Cache-Control": "no-store" });
+      res.end();
+      return true;
+    }
     sendJson(res, 200, computeFamilyDashboard({
       config: cfg, snap, peerState, cycle, model, canManage: admin, mode: "remote", requiresAdminUnlock: !admin,
-    }), req);
+    }), req, { ETag: etag });
     return true;
   }
 

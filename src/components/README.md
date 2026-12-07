@@ -2,7 +2,7 @@
 
 - `BrandLogo.tsx`｜MiTok 2D 像素少女明暗双态与全机累计用量 12 档里程碑徽标（日夜装扮自动切换）及 1/2/3 连击极简隐藏彩蛋组件（移动端单行胶囊 30 句短祝福、2 秒自动关闭）
 - `SourceSwitcherBar.tsx`｜紧凑单行分段式多账号切换指令条、悬浮明细、Google / Claude 品牌图标 7d 周剩余配额徽标及可一键切换单机独立视角的远端副机同步健康指示器
-- `FamilyPoolCard.tsx`｜家庭拼车状态钩子（含 OAuth/SSO `#access_token=` 回调接管）、顶栏入口按钮与纯 7d 总池百分比平分卡片（每人已用总池 `%`、邀请码一键复制、缓存效率、心跳、车主快捷停手及乘客本机单行视图）
+- `FamilyPoolCard.tsx`｜家庭拼车状态钩子（含 ETag/304 协商、未启用零轮询、本机 10s / 远程 30s 轮询与 OAuth/SSO `#access_token=` 回调接管）、顶栏入口按钮与纯 7d 总池百分比平分卡片（每人已用总池 `%`、邀请码一键复制、缓存效率、心跳、车主快捷停手及乘客本机单行视图）
 - `FamilyConfigDialog.tsx`｜极简家庭拼车设置弹窗（统一承载云端同步面板与传统 2~6 人均分 7d 总池百分比及远程口令解锁）
 - `FamilyCloudPanel.tsx`｜家庭拼车云端同步子组件（通用 Supabase/BaaS 服务配置、OAuth/SSO/邮箱登录、8 位邀请码建组/入组、组内席位管理与自愿上榜「Token 榜单竞技台」开关）
 - `KpiCards.tsx`｜一体化建筑级四列核心指标条（含 7d 周期环比徽标、真实内联 Sparkline、3px 占比条、本机/远端同步极简图标拆解、前三格点击跳转至对应图表与周剩余 `%` 手动刷新/满额反算）
@@ -19,7 +19,7 @@
 - `ConversationDetailDialog.tsx`｜单会话响应式明细弹窗（移动端 76svh 底部安全抽屉与固定顶栏关闭、主会话+子代理「全部汇总」与成员切换条、2×2 汇总格、Swarm/Orchestrator 标、Top6 可展开工具条并集成 `ConversationCacheRateChart`）
 - `ConversationStepList.tsx`｜会话单步明细响应式列表（移动端单层滚动 15 轮首屏卡片流、桌面端零横滑精简表、汇总视图归属成员标、多模型色点、缓存失效/工具快筛与分页加载）
 - `ResetCalendarPage.tsx`｜`/calendar` 配额重置月历与在线登记页（移动端色点月历 + 点击展开当日明细，支持 SPA 无缝切回主面板）
-- `CompactHookIndicator.tsx`｜顶栏右上角极简 400K 绿/红状态灯按钮（无弹窗，悬浮看状态、点击一键修复或复检，远程镜像自动隐藏）
+- `CompactHookIndicator.tsx`｜顶栏右上角极简 400K 绿/红状态灯按钮（无弹窗，悬浮看状态、点击一键修复或复检，非本机环回来源零请求静默跳过）
 - `ThemeSwitcher.tsx`｜顶栏主题配色弹窗（明暗切换、全机累计 12 档日夜头像装扮解锁栏与本机/同步/停用历史极简图标拆解、经典原版 + 7 套风格主题 2×4 缩略卡实时预览、移动端视口安全定位）与一键明暗切换控件
 - `GithubRepoButton.tsx`｜顶栏右上角极简 GitHub 仓库跳转图标按钮（新标签页直达本项目 GitHub 仓库）
 - `ui/`｜`shadcn/ui` 基础无障碍组件
