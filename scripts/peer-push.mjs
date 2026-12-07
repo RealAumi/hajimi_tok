@@ -1,7 +1,7 @@
 /**
- * Input: Node 22 内置模块、~/.config/mitok/peer-pusher.env 与 ../server/{sources,scanner,peerLedger,resetStore,pricing}。
- * Output: 在副机（如公司 Mac）只读扫描本机 AntiGravity/T3 会话并剥离提示词原文与本地路径后，单向 gzip 推送纯统计账本至共享远程看板（支持 --once / --install / --uninstall）。
- * Pos: 多机跨端周额度还原的副机推送与定时安装 CLI（scripts/peer-push.mjs，挂载为 npm run peer:push:*）。
+ * Input: Node 22 内置模块、~/.config/mitok/peer-pusher.env、./family-budget-hook.mjs、./compact-reminder-hook.mjs 与 ../server/{sources,scanner,peerLedger,resetStore,pricing}。
+ * Output: 在副机或家庭拼车成员机只读扫描本机 AntiGravity/T3 会话并剥离提示词原文与本地路径后，单向 gzip 推送纯统计账本至共享远程看板，并自动同步本人家庭车预算快照供本地 Hook 提醒（支持 --once / --install / --uninstall / --url / --token / --name）。
+ * Pos: 多机跨端与家庭拼车成员一键入车、定时上报与预算同步 CLI（scripts/peer-push.mjs，挂载为 npm run peer:push:* 与 npm run family:join）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { spawnSync } from "node:child_process";
@@ -19,6 +19,8 @@ import { resolveScanCachePath } from "../server/scanCache";
 import { createTelemetryScanner, openSqliteSafe } from "../server/scanner";
 import { discoverDisabledLocalDataDirs, discoverLocalDataSources } from "../server/sources";
 import { createT3ThreadIndex } from "../server/t3Threads";
+import { installCompactReminderHook } from "./compact-reminder-hook.mjs";
+import { DEFAULT_FAMILY_BUDGET_PATH, readFamilyBudgetSnapshot, writeFamilyBudgetSnapshot } from "./family-budget-hook.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -276,6 +278,34 @@ async function postPeerBody(remoteUrl, pushToken, bodyObj) {
   return { status: res.status, ok: res.ok, text: await res.text(), gzLen: gz.length };
 }
 
+function saveBudgetFromServerResponse(text, remoteUrl) {
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed?.familyBudget && typeof parsed.familyBudget === "object") {
+      writeFamilyBudgetSnapshot({ ...parsed.familyBudget, remoteUrl }, DEFAULT_FAMILY_BUDGET_PATH);
+      return parsed.familyBudget;
+    }
+  } catch {
+    /* 忽略非 JSON 或无家庭预算字段 */
+  }
+  return null;
+}
+
+async function syncMemberBudgetHeartbeat(remoteUrl, pushToken) {
+  if (!String(pushToken || "").startsWith("mtk_")) return;
+  const cached = readFamilyBudgetSnapshot(DEFAULT_FAMILY_BUDGET_PATH);
+  if (cached && Date.now() - Date.parse(cached.updatedAt || "") < 4 * 60_000) return;
+  try {
+    const res = await fetch(`${remoteUrl}/api/family/my-budget`, {
+      headers: { "X-Push-Token": pushToken },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (res.ok) saveBudgetFromServerResponse(await res.text(), remoteUrl);
+  } catch {
+    /* 心跳失败静默跳过 */
+  }
+}
+
 async function runPushOnce(envPath, force = false) {
   const fileEnv = loadEnvFile(envPath);
   const cfg = { ...fileEnv, ...process.env };
@@ -306,6 +336,7 @@ async function runPushOnce(envPath, force = false) {
     prev.revision;
 
   if (!force && canDelta && prev.revision === payload.revision) {
+    await syncMemberBudgetHeartbeat(remoteUrl, pushToken);
     return;
   }
 
@@ -316,6 +347,7 @@ async function runPushOnce(envPath, force = false) {
       nextState.accounts
     );
     if (accountPatches.length === 0 && removedAccountSources.length === 0 && !force) {
+      await syncMemberBudgetHeartbeat(remoteUrl, pushToken);
       return;
     }
 
@@ -332,6 +364,7 @@ async function runPushOnce(envPath, force = false) {
     });
     if (deltaResp.ok) {
       saveSyncState(nextState);
+      saveBudgetFromServerResponse(deltaResp.text, remoteUrl);
       console.log(`[mitok-peer-push] ${new Date().toISOString()} DELTA peer=${payload.peerId} upserted=${upserted} removed=${removed} gz=${deltaResp.gzLen}B rev=${payload.revision}`);
       return;
     }
@@ -345,6 +378,7 @@ async function runPushOnce(envPath, force = false) {
     throw new Error(`Full HTTP ${fullResp.status}: ${fullResp.text.slice(0, 200)}`);
   }
   saveSyncState(nextState);
+  saveBudgetFromServerResponse(fullResp.text, remoteUrl);
   const totalConvs = payload.accounts.reduce((a, x) => a + x.conversations.length, 0);
   console.log(`[mitok-peer-push] ${new Date().toISOString()} FULL peer=${payload.peerId} accounts=${payload.accounts.length} convs=${totalConvs} gz=${fullResp.gzLen}B rev=${payload.revision}`);
 }
@@ -426,11 +460,16 @@ async function bootoutAndWait(serviceTarget) {
 
 async function installPeerPusher(envPath) {
   const existing = loadEnvFile(envPath);
-  let remoteUrl = (process.env.REMOTE_URL || existing.REMOTE_URL || "").trim();
-  let pushToken = (process.env.PUSH_TOKEN || existing.PUSH_TOKEN || "").trim();
-  let peerId = (process.env.PEER_ID || existing.PEER_ID || "office-mac").trim();
-  let peerLabel = (process.env.PEER_LABEL || existing.PEER_LABEL || "公司 Mac").trim();
-  const anonymize = (process.env.PEER_ANONYMIZE || existing.PEER_ANONYMIZE || "1").trim();
+  const cliUrl = parseArgValue("--url");
+  const cliToken = parseArgValue("--token");
+  const cliName = parseArgValue("--name");
+  const cliId = parseArgValue("--id");
+  let remoteUrl = (cliUrl || process.env.REMOTE_URL || existing.REMOTE_URL || "").trim();
+  let pushToken = (cliToken || process.env.PUSH_TOKEN || existing.PUSH_TOKEN || "").trim();
+  const defaultPeerId = sanitizePeerId(cliId || cliName || os.hostname() || "member-device");
+  let peerId = (cliId || process.env.PEER_ID || existing.PEER_ID || defaultPeerId).trim();
+  let peerLabel = (cliName || process.env.PEER_LABEL || existing.PEER_LABEL || (pushToken.startsWith("mtk_") ? os.hostname() : "公司 Mac")).trim();
+  const anonymize = pushToken.startsWith("mtk_") ? "1" : (process.env.PEER_ANONYMIZE || existing.PEER_ANONYMIZE || "1").trim();
   const maxDays = parseFiniteInt(process.env.PEER_MAX_DAYS || existing.PEER_MAX_DAYS, 14, 7);
   const intervalSec = parseFiniteInt(process.env.PEER_INTERVAL_SEC || existing.PEER_INTERVAL_SEC, 180, 60);
 
@@ -438,16 +477,16 @@ async function installPeerPusher(envPath) {
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
     try {
       remoteUrl = (await rl.question(`远程看板地址 REMOTE_URL [${remoteUrl || "https://..."}]: `)).trim() || remoteUrl;
-      pushToken = (await rl.question(`共享推送令牌 PUSH_TOKEN [${pushToken ? "已配置，回车沿用" : "粘贴主机的 PUSH_TOKEN"}]: `)).trim() || pushToken;
-      peerId = sanitizePeerId((await rl.question(`本副机标识 PEER_ID [${peerId}]: `)).trim() || peerId);
-      peerLabel = (await rl.question(`本副机显示名 PEER_LABEL [${peerLabel}]: `)).trim() || peerLabel;
+      pushToken = (await rl.question(`上报令牌 PUSH_TOKEN / 成员 Token [${pushToken ? "已配置，回车沿用" : "粘贴车主提供的 Token"}]: `)).trim() || pushToken;
+      peerId = sanitizePeerId((await rl.question(`本机标识 PEER_ID [${peerId}]: `)).trim() || peerId);
+      peerLabel = (await rl.question(`本机备注名 PEER_LABEL [${peerLabel}]: `)).trim() || peerLabel;
     } finally {
       rl.close();
     }
   }
 
   if (!remoteUrl || !pushToken) {
-    throw new Error("未提供 REMOTE_URL 或 PUSH_TOKEN，请在交互终端或通过环境变量传入后重试。");
+    throw new Error("未提供 REMOTE_URL 或 PUSH_TOKEN，请在交互终端或通过 --url / --token 参数传入后重试。");
   }
 
   const envBase = process.env.PEER_TARGET_SOURCE?.trim()
@@ -457,9 +496,13 @@ async function installPeerPusher(envPath) {
     envPath,
     buildPeerEnvEntries(envBase, { remoteUrl, pushToken, peerId, peerLabel, anonymize, maxDays, intervalSec })
   );
-  console.log(`已保存副机推送配置（chmod 600）：${envPath}`);
+  console.log(`已保存上报配置（chmod 600，全程完全匿名，零代码与正文外传）：${envPath}`);
 
   await runPushOnce(envPath, true);
+  if (pushToken.startsWith("mtk_")) {
+    const hookRes = installCompactReminderHook({ auto: true });
+    if (hookRes.installed) console.log("已自动接通本机配额预算软提醒 Hook（达到个人份额 80%/100% 时温和提醒）。");
+  }
 
   if (process.platform !== "darwin") {
     console.log(`\n当前非 macOS，可加入定时任务每 ${Math.round(intervalSec / 60)} 分钟执行一次：`);

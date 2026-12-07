@@ -11,6 +11,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { evaluateFamilyBudgetReminder } from "./family-budget-hook.mjs";
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const DEFAULT_GEMINI_DIR = path.join(os.homedir(), ".gemini");
@@ -300,32 +301,28 @@ export function scanCurrentCycle(transcriptPath, threshold = REMIND_THRESHOLD_TO
  * 参数：payload - Hook stdin 解析出的 JSON 对象。
  * 返回值：Antigravity Hook 响应对象（空对象或 injectSteps 软提醒）。
  */
-export function handlePreInvocation(payload) {
+export function handlePreInvocation(payload, extraOpts = {}) {
   const transcriptPath = typeof payload?.transcriptPath === "string" ? payload.transcriptPath : "";
   const modelName = typeof payload?.modelName === "string" ? payload.modelName : "";
   const { latestPrompt, alreadyReminded, stopReminded, cardRendered } = scanCurrentCycle(transcriptPath);
-
-  if (alreadyReminded || stopReminded || cardRendered || latestPrompt === null || latestPrompt < REMIND_THRESHOLD_TOKENS) {
-    return {};
+  const parts = [];
+  if (!alreadyReminded && !stopReminded && !cardRendered && latestPrompt !== null && latestPrompt >= REMIND_THRESHOLD_TOKENS) {
+    const usedK = Math.round(latestPrompt / 1000);
+    const limitSuffix = /(?:neon|carbon|argon|hydrogen)/i.test(modelName) ? " / 512K" : "";
+    parts.push(
+      `${REMINDER_MARKER} 当前会话上下文已达 ${usedK}K${limitSuffix}（≥400K 轻量提醒，严禁因此停工、中断或拒答）。` +
+      "请正常完成本轮全部工作，并在最终回复的最末尾原样附上以下轻量提示（严禁追加额外标题、警告框或分割线，且严禁在代码块内的 `/compact` 后追加任何额外文字）：\n\n" +
+      buildCompactCardMarkdown(usedK, limitSuffix)
+    );
   }
-
-  const usedK = Math.round(latestPrompt / 1000);
-  const limitSuffix = /(?:neon|carbon|argon|hydrogen)/i.test(modelName) ? " / 512K" : "";
-
-  const systemMessage =
-    `${REMINDER_MARKER} 当前会话上下文已达 ${usedK}K${limitSuffix}（≥400K 轻量提醒，严禁因此停工、中断或拒答）。` +
-    "请正常完成本轮全部工作，并在最终回复的最末尾原样附上以下轻量提示（严禁追加额外标题、警告框或分割线，且严禁在代码块内的 `/compact` 后追加任何额外文字）：\n\n" +
-    buildCompactCardMarkdown(usedK, limitSuffix);
+  const allowFamilyCheck = Boolean(extraOpts.budgetPath || process.env.MITOK_FAMILY_BUDGET_FILE || !process.env.VITEST);
+  const familyMsg = allowFamilyCheck ? evaluateFamilyBudgetReminder(extraOpts) : null;
+  if (familyMsg) parts.push(familyMsg);
+  if (parts.length === 0) return {};
 
   // shortcut: 省略 metadata.user_markdown，因 Antigravity 宿主 utils.scrubMessage 会对 map<string,string> panic（1.5.22 仍复现）；改由回复末尾 1 行轻量提示 + Stop 单次兜底保证 100% 可见
   return {
-    injectSteps: [
-      {
-        systemMessage: {
-          systemMessage,
-        },
-      },
-    ],
+    injectSteps: [{ systemMessage: { systemMessage: parts.join("\n\n") } }],
     terminationBehavior: "",
   };
 }

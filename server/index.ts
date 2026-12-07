@@ -12,6 +12,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { DataSourceInfo, TelemetryProvider } from "../src/types/telemetry";
 import { createCompactHookController, createTelemetryHttpServer, type LiveQuotaRefreshOutcome } from "./app";
+import { createLocalFamilyController } from "./familyLocal";
 import { createMultiSourceTelemetryService } from "./multiSource";
 import { startQuotaAlertLoop } from "./quotaAlert";
 import { createWakeQuotaRefresher, getLatestQuotaFileMtimeMs } from "./quotaWake";
@@ -740,11 +741,13 @@ function bootstrapServer(): void {
       })
     : null;
   const compactHook = createCompactHookController(REPO_ROOT);
+  const familyController = createLocalFamilyController(provider);
   const makeServer = () =>
     createTelemetryHttpServer(provider, {
       staticDir: STATIC_DIR,
       refreshLiveQuota,
       ...compactHook,
+      familyController,
       enableSwr: true,
       ...(wakeQuota ? { onSummaryAccess: (ctx) => { wakeQuota.maybeWake(ctx); } } : {}),
     });

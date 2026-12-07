@@ -46,6 +46,7 @@ npm run hook:compact:install           # 手动安装 400K 压缩提醒 Hook（�
 - **分池与周期**：`全部 / Claude 池 / Gemini 池`（快捷键 `1/2/3`），自动对齐 5h / 7d 窗口、公共/个人重置日历（`/calendar`）与周满额反算。
 - **趋势与缓存诊断**：每日/今日消耗、缓存命中率（区分冷启动与真失效）、TTL 衰减与端到端 TPS；主会话自动折叠同 T3 线程运行与 Subagent。
 - **400K 压缩软提醒**：`service:install`、`service:restart`、`npm run update` 与常驻启动均自动无侵入注册 `~/.gemini/config/hooks.json`；也支持手动 `npm run hook:compact:install` / `uninstall`（卸载后自动记住退订不再重装）。
+- **家庭拼车 / 共享配额池（1~N 人可选）**：支持 1 人自用预算护栏或多人 Google 家庭组共用总池分摊；不配置默认完全隐藏零打扰。车主在看板右上角点「家庭车」即可一键选人数/权重、下发成员专属匿名上报命令（`npm run family:join -- --url ... --token ...`，零正文/零代码路径外传）、查看每人占比与未归因黑洞、临时加额或发暂停提醒，并可选接通本机 80%/100% 温和预算提醒与飞书/企微/钉钉/Discord 群播报。
 
 ## 进阶：自托管手机远程看板（GCP Cloud Run / 自有 VPS）
 

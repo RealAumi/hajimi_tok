@@ -1,0 +1,280 @@
+/**
+ * Input: node:crypto、node:fs、node:os、node:path、../deploy/remote-board/familyStore.mjs 算法模块与 ../src/types/telemetry 类型契约。
+ * Output: 导出 createLocalFamilyController，为本地 MiTok 看板（127.0.0.1:4318）提供 1~N 人家庭车/个人预算配置读写、本机副机账本融合计算、乘客本机预算展示与本地 Hook 预算快照同步。
+ * Pos: 本地服务端家庭拼车与个人预算护栏控制器（server/familyLocal.ts）。
+ * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
+ */
+import crypto from "node:crypto";
+import fs from "node:fs";
+import type http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import zlib from "node:zlib";
+import type {
+  FamilyBudgetStatus,
+  FamilyDashboardPayload,
+  QuotaCycleMode,
+  TelemetryProvider,
+} from "../src/types/telemetry";
+import { resolvePeersDir, type PeerLedgerPayload } from "./peerLedger";
+// 复用远程看板零依赖分摊与校验引擎，保证本地与云端规则/状态机唯一事实源
+// @ts-expect-error 无 .d.ts 的纯 ESM 模板模块，由 Vitest 与 Node 22 原生执行
+import { buildMemberBudgetStatus, computeFamilyDashboard, defaultFamilyConfig, dispatchFamilyWebhook, generateMemberToken, isAllowedWebhookUrl, normalizeFamilyConfig } from "../deploy/remote-board/familyStore.mjs";
+
+export interface LocalFamilyControllerOptions {
+  stateRootDir?: string;
+  configDir?: string;
+}
+
+export interface LocalFamilyController {
+  getDashboard: (opts?: { cycle?: string; model?: string }) => FamilyDashboardPayload;
+  saveConfig: (body: Record<string, unknown>) => { ok: boolean; status: number; payload: unknown };
+  rotateMemberToken: (memberId: string) => { ok: boolean; status: number; payload: unknown };
+  updateMemberAction: (memberId: string, body: Record<string, unknown>) => { ok: boolean; status: number; payload: unknown };
+  testWebhook: (webhookUrl?: string) => Promise<{ ok: boolean; status: number; payload: unknown }>;
+}
+
+function writeJsonAtomic(filePath: string, data: unknown): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString("hex")}.tmp`;
+  fs.writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+  fs.renameSync(tmp, filePath);
+}
+
+function readEnvValue(filePath: string, key: string): string {
+  try {
+    if (!fs.existsSync(filePath)) return "";
+    for (const line of fs.readFileSync(filePath, "utf8").split(/\r?\n/)) {
+      const t = line.trim();
+      if (!t || t.startsWith("#")) continue;
+      const eq = t.indexOf("=");
+      if (eq <= 0 || t.slice(0, eq).trim() !== key) continue;
+      let val = t.slice(eq + 1).trim();
+      if (val.length >= 2 && ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'")))) {
+        val = val.slice(1, -1);
+      }
+      return val;
+    }
+  } catch {
+    /* ignore */
+  }
+  return "";
+}
+
+function readLocalPeersState(peersDir: string): { peers: Record<string, PeerLedgerPayload> } {
+  const peers: Record<string, PeerLedgerPayload> = {};
+  if (!peersDir || !fs.existsSync(peersDir)) return { peers };
+  try {
+    for (const name of fs.readdirSync(peersDir)) {
+      if (!name.endsWith(".json") && !name.endsWith(".json.gz")) continue;
+      try {
+        const raw = fs.readFileSync(path.join(peersDir, name));
+        const text = name.endsWith(".json.gz") || (raw[0] === 0x1f && raw[1] === 0x8b)
+          ? zlib.gunzipSync(raw).toString("utf8")
+          : raw.toString("utf8");
+        const parsed = JSON.parse(text) as PeerLedgerPayload;
+        if (parsed && parsed.peerId && Array.isArray(parsed.accounts)) {
+          peers[parsed.peerId] = parsed;
+        }
+      } catch {
+        /* 跳过损坏副机文件 */
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  return { peers };
+}
+
+function readLocalMemberBudget(budgetPath: string): FamilyBudgetStatus | null {
+  try {
+    if (!fs.existsSync(budgetPath)) return null;
+    const parsed = JSON.parse(fs.readFileSync(budgetPath, "utf8")) as FamilyBudgetStatus;
+    if (!parsed || typeof parsed !== "object" || !parsed.memberId || !parsed.updatedAt) return null;
+    const ageMs = Date.now() - Date.parse(parsed.updatedAt);
+    if (!Number.isFinite(ageMs) || ageMs > 14 * 86_400_000) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+/** 创建本地看板家庭拼车 / 个人预算护栏控制器（配置原子落盘至 ~/.hamiji-sta/family-config.json） */
+export function createLocalFamilyController(
+  provider: TelemetryProvider,
+  options: LocalFamilyControllerOptions = {}
+): LocalFamilyController {
+  const stateRoot =
+    options.stateRootDir ||
+    process.env.AGY_STATE_DIR?.trim() ||
+    path.join(os.homedir(), ".hamiji-sta");
+  const configDir = options.configDir || path.join(os.homedir(), ".config", "mitok");
+  const configPath = path.join(stateRoot, "family-config.json");
+  const budgetPath = path.join(configDir, "family-budget.json");
+  const peersDir = resolvePeersDir(stateRoot);
+
+  const loadConfig = () => {
+    try {
+      if (!fs.existsSync(configPath)) return defaultFamilyConfig();
+      const parsed = JSON.parse(fs.readFileSync(configPath, "utf8"));
+      return parsed && typeof parsed === "object" ? parsed : defaultFamilyConfig();
+    } catch {
+      return defaultFamilyConfig();
+    }
+  };
+
+  const detectRemoteUrl = () =>
+    readEnvValue(path.join(configDir, "remote-pusher.env"), "REMOTE_URL") ||
+    readEnvValue(path.join(configDir, "peer-pusher.env"), "REMOTE_URL") ||
+    "";
+
+  const isPeerPusherManaged = () => fs.existsSync(path.join(configDir, "peer-pusher.env"));
+
+  const buildDashboard = (cycle = "7d", model = ""): FamilyDashboardPayload => {
+    const cfg = loadConfig();
+    const safeCycle = (cycle || "7d") as QuotaCycleMode;
+    const summary = provider.getSummary({ source: "all", cycle: safeCycle, model: model || undefined, nodeLimit: 5000 });
+    const calibrations = provider.getCalibrations ? provider.getCalibrations("all") : {};
+    const syntheticSnap = {
+      syncedAt: summary.health.scannedAt,
+      receivedAt: summary.health.scannedAt,
+      calibrations: { all: { calibrations } },
+      summaries: { [`all|${safeCycle}|${model}`]: summary },
+    };
+    const peerState = readLocalPeersState(peersDir);
+    const remoteUrl = detectRemoteUrl();
+    const localMemberBudget = readLocalMemberBudget(budgetPath);
+    const dashboard = computeFamilyDashboard({
+      config: cfg,
+      snap: syntheticSnap,
+      peerState,
+      cycle: safeCycle,
+      model,
+      canManage: true,
+      mode: "local",
+      requiresAdminUnlock: false,
+      remoteUrl,
+      localMemberBudget,
+      ownerFallbackSummary: summary,
+    }) as FamilyDashboardPayload;
+
+    // 单人自用或本地开启车队护栏且非远程成员托管时，自动把本机 owner 预算同步给本地 Hook
+    if (dashboard.configured && !isPeerPusherManaged() && safeCycle === "7d" && !model) {
+      const owner = (cfg.members || []).find((m: { isOwner?: boolean }) => m.isOwner) || cfg.members?.[0];
+      if (owner?.id) {
+        const budget = buildMemberBudgetStatus(dashboard, owner.id, remoteUrl);
+        if (budget) {
+          try {
+            writeJsonAtomic(budgetPath, { ...budget, source: "local-self" });
+          } catch {
+            /* 不阻断看板查询 */
+          }
+        }
+      }
+    }
+    return dashboard;
+  };
+
+  return {
+    getDashboard(opts) {
+      return buildDashboard(opts?.cycle || "7d", opts?.model || "");
+    },
+    saveConfig(body) {
+      try {
+        const prev = loadConfig();
+        const next = normalizeFamilyConfig(body, prev);
+        writeJsonAtomic(configPath, next);
+        if (!next.enabled && !isPeerPusherManaged() && fs.existsSync(budgetPath)) {
+          try {
+            const cur = JSON.parse(fs.readFileSync(budgetPath, "utf8")) as { source?: string };
+            if (cur?.source === "local-self") fs.rmSync(budgetPath, { force: true });
+          } catch {
+            /* ignore */
+          }
+        }
+        return { ok: true, status: 200, payload: buildDashboard("7d", "") };
+      } catch (err) {
+        return { ok: false, status: 400, payload: { error: err instanceof Error ? err.message : String(err) } };
+      }
+    },
+    rotateMemberToken(memberId) {
+      const cur = loadConfig();
+      const idx = (cur.members || []).findIndex((m: { id: string }) => m.id === memberId);
+      if (idx < 0) return { ok: false, status: 404, payload: { error: "未找到指定成员" } };
+      const members = [...cur.members];
+      members[idx] = { ...members[idx], token: generateMemberToken() };
+      writeJsonAtomic(configPath, { ...cur, updatedAt: new Date().toISOString(), members });
+      return { ok: true, status: 200, payload: buildDashboard("7d", "") };
+    },
+    updateMemberAction(memberId, body) {
+      const cur = loadConfig();
+      const idx = (cur.members || []).findIndex((m: { id: string }) => m.id === memberId);
+      if (idx < 0) return { ok: false, status: 404, payload: { error: "未找到指定成员" } };
+      const members = [...cur.members];
+      const prev = members[idx];
+      const action = body.action === "pause" || body.action === "warn" || body.action === "normal" ? body.action : prev.action || "normal";
+      const rawBonus = body.bonusPct !== undefined ? Number(body.bonusPct) : prev.bonusPct || 0;
+      const bonusPct = Number.isFinite(rawBonus) ? Math.max(-50, Math.min(200, Math.round(rawBonus))) : prev.bonusPct || 0;
+      members[idx] = { ...prev, action, bonusPct };
+      writeJsonAtomic(configPath, { ...cur, updatedAt: new Date().toISOString(), members });
+      return { ok: true, status: 200, payload: buildDashboard("7d", "") };
+    },
+    async testWebhook(webhookUrl) {
+      const cfg = loadConfig();
+      const target =
+        typeof webhookUrl === "string" && webhookUrl.trim() && webhookUrl.trim() !== "__KEEP__"
+          ? webhookUrl.trim()
+          : cfg?.rules?.webhookUrl || "";
+      if (!isAllowedWebhookUrl(target)) {
+        return { ok: false, status: 400, payload: { ok: false, error: "请先填写合法的 HTTPS Webhook 地址" } };
+      }
+      const res = await dispatchFamilyWebhook(
+        target,
+        `【MiTok · ${cfg?.rules?.poolName || "家庭拼车"}】群播报连通测试成功！`,
+        "test"
+      );
+      return { ok: res.ok, status: res.ok ? 200 : 502, payload: res };
+    },
+  };
+}
+
+/** 处理本地 HTTP 服务全部 /api/family* 路由（供 server/app.ts 单行委托调用） */
+export async function handleLocalFamilyHttpRoute(
+  req: http.IncomingMessage,
+  url: URL,
+  fc: LocalFamilyController,
+  readJsonBody: (req: http.IncomingMessage, maxBytes?: number) => Promise<Record<string, unknown>>,
+  replyJson: (statusCode: number, payload: unknown) => void
+): Promise<boolean> {
+  const { pathname } = url;
+  if (!pathname.startsWith("/api/family")) return false;
+  if (pathname === "/api/family" && req.method === "GET") {
+    replyJson(200, fc.getDashboard({ cycle: url.searchParams.get("cycle")?.trim() || "7d", model: url.searchParams.get("model")?.trim() || "" }));
+    return true;
+  }
+  if (pathname === "/api/family/config" && (req.method === "PUT" || req.method === "POST")) {
+    const out = fc.saveConfig(await readJsonBody(req, 256 * 1024));
+    replyJson(out.status, out.payload);
+    return true;
+  }
+  if (pathname === "/api/family/webhook/test" && req.method === "POST") {
+    const body = await readJsonBody(req, 8192);
+    const out = await fc.testWebhook(typeof body.webhookUrl === "string" ? body.webhookUrl : undefined);
+    replyJson(out.status, out.payload);
+    return true;
+  }
+  const mRotate = pathname.match(/^\/api\/family\/members\/([^/]+)\/rotate-token$/);
+  if (mRotate && req.method === "POST") {
+    const out = fc.rotateMemberToken(decodeURIComponent(mRotate[1]));
+    replyJson(out.status, out.payload);
+    return true;
+  }
+  const mAction = pathname.match(/^\/api\/family\/members\/([^/]+)\/action$/);
+  if (mAction && req.method === "POST") {
+    const out = fc.updateMemberAction(decodeURIComponent(mAction[1]), await readJsonBody(req, 4096));
+    replyJson(out.status, out.payload);
+    return true;
+  }
+  replyJson(404, { error: "Family API not found" });
+  return true;
+}

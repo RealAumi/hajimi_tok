@@ -66,7 +66,7 @@ function redactCliArgs(args) {
     } else if (SECRET_FLAG_RE.test(s)) {
       out.push(s);
       maskNext = true;
-    } else if (/(?:VIEW_PASSWORD|PUSH_TOKEN|COOKIE_SECRET)=/.test(s)) {
+    } else if (/(?:VIEW_PASSWORD|PUSH_TOKEN|COOKIE_SECRET|ADMIN_PASSWORD)=/.test(s)) {
       out.push("<redacted>");
     } else {
       out.push(s);
@@ -168,6 +168,7 @@ function deployGcpFromConfig(cfg) {
     GCS_BUCKET: bucket,
     GCS_OBJECT: cfg.GCS_OBJECT || "snapshot-full.json.gz",
     ...(cfg.COOKIE_NAME ? { COOKIE_NAME: cfg.COOKIE_NAME } : {}),
+    ...(cfg.ADMIN_PASSWORD ? { ADMIN_PASSWORD: cfg.ADMIN_PASSWORD } : {}),
   });
   try {
     fs.writeFileSync(envFile, envYaml, { encoding: "utf8", mode: 0o600 });
@@ -257,6 +258,7 @@ function packOrPushVps(cfg) {
       BIND_HOST: cfg.VPS_BIND_HOST || "127.0.0.1",
       BIND_PORT: cfg.VPS_BIND_PORT || "8080",
       ...(cfg.TRUST_PROXY ? { TRUST_PROXY: cfg.TRUST_PROXY } : {}),
+      ...(cfg.ADMIN_PASSWORD ? { ADMIN_PASSWORD: cfg.ADMIN_PASSWORD } : {}),
     },
     cfg.TRUST_PROXY ? [] : [VPS_TRUST_PROXY_HINT]
   );

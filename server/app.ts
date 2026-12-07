@@ -17,6 +17,7 @@ import type {
   TelemetryFilterOptions,
   TelemetryProvider,
 } from "../src/types/telemetry";
+import { handleLocalFamilyHttpRoute, type LocalFamilyController } from "./familyLocal";
 
 const VALID_CYCLES = new Set<QuotaCycleMode>(["5h", "prev-5h", "7d", "prev-7d", "today", "all"]); // 合法配额周期枚举集合
 const WINDOW_CYCLE_RE = /^window:\d+:\d+$/; // 任意历史周周期窗口标识正则
@@ -50,6 +51,7 @@ export interface TelemetryHttpServerOptions {
   swrFreshMs?: number; // SWR 新鲜直返窗口（默认 4000ms）
   swrStaleMs?: number; // SWR 容忍陈旧窗口（默认 45000ms，期间先回旧快照并后台异步刷新）
   onSummaryAccess?: (ctx: { isBrowser: boolean; usageSig: string; onRefreshed: () => void }) => void; // 可选：/api/summary 命中后的非阻塞配额唤醒钩子
+  familyController?: LocalFamilyController; // 本地家庭拼车 / 个人预算护栏控制器
 }
 
 /** 创建基于仓库 scripts/compact-reminder-hook.mjs 的 400K Hook 体检（10s 缓存）与一键修复控制器。 */
@@ -158,7 +160,7 @@ function setCorsHeaders(res: http.ServerResponse, trustedOrigin: string | null):
   if (trustedOrigin) {
     res.setHeader("Access-Control-Allow-Origin", trustedOrigin);
     res.setHeader("Vary", "Origin");
-    res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
     res.setHeader("Access-Control-Allow-Headers", "Content-Type, Accept, If-None-Match");
   }
 }
@@ -483,7 +485,7 @@ export function createTelemetryHttpServer(
       const url = new URL(req.url ?? "/", "http://127.0.0.1"); // 解析请求路径与查询参数
       const { pathname } = url;
       const secFetchSite = String(req.headers["sec-fetch-site"] || "").toLowerCase();
-      const isMutating = req.method === "POST" || req.method === "DELETE";
+      const isMutating = req.method === "POST" || req.method === "PUT" || req.method === "DELETE";
       if (secFetchSite === "cross-site" && !trustedOrigin && (isMutating || pathname.startsWith("/api/"))) {
         sendJson(res, 403, { error: "Forbidden cross-site request" });
         return;
@@ -683,6 +685,11 @@ export function createTelemetryHttpServer(
         }
         const outcome = await options.repairCompactHook();
         replyJson(outcome.repaired ? 200 : 409, outcome);
+        return;
+      }
+
+      // 1.1.5. 本地家庭拼车 / 个人预算护栏读写接口（/api/family*）
+      if (options?.familyController && (await handleLocalFamilyHttpRoute(req, url, options.familyController, readJsonBody, replyJson))) {
         return;
       }
 

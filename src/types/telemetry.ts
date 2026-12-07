@@ -1,6 +1,6 @@
 /**
  * Input: 无外部运行时依赖，纯 TypeScript 领域契约定义。
- * Output: 导出 AntiGravity Token 遥测采集、单步记录、多维聚合、价格配置与服务接口类型。
+ * Output: 导出 AntiGravity Token 遥测采集、单步记录、多维聚合、价格配置、家庭拼车配额分摊与服务接口类型。
  * Pos: 前后端与 CLI 共享的唯一核心数据契约层（Single Source of Truth）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -444,4 +444,118 @@ export interface TelemetryProvider {
     sourceId?: string
   ): { conflict: boolean; calibrations: Record<string, WeeklyQuotaCalibration> };
   deleteCalibration?(key: string, deletedAt?: string, sourceId?: string): Record<string, WeeklyQuotaCalibration>;
+}
+
+/** 车主对单成员下发的轻量管控动作（正常 / 重点提醒 / 建议暂停） */
+export type FamilyMemberAction = "normal" | "warn" | "pause";
+
+/** 家庭拼车单个成员配置（支持 1 人自用或 2~N 人共享总池） */
+export interface FamilyMemberConfig {
+  id: string; // 成员稳定唯一标识（如 owner / m-a1b2c3）
+  label: string; // 成员显示名称（如 车主 / 张三）
+  weight: number; // 份额权重（>0，默认 1 表示均分，支持按出资比例自定义）
+  bonusPct?: number; // 车主临时加额百分比（如 10 表示本周期个人预算临时上浮 +10%）
+  action?: FamilyMemberAction; // 车主管控动作（normal / warn / pause）
+  isOwner?: boolean; // 是否绑定主看板本机/车主快照消耗（免重复配置副机上报）
+  token?: string; // 成员专属上报令牌（仅管理员解锁态可见，普通只读访客不返回）
+  hasToken?: boolean; // 只读视图用：标记是否已签发专属上报令牌
+  createdAt?: string; // 加入时间 ISO-8601
+}
+
+/** 家庭拼车总池规则与提醒策略配置 */
+export interface FamilyRulesConfig {
+  poolName: string; // 车队/共享池可读名称（如 Google 20X 家庭车）
+  poolWeeklyCapUsd?: number | null; // 可选：手动设定的 7d 总池基准美元上限（留空则优先结合官方剩%反算）
+  warnPct: number; // 个人份额预警线（%，默认 80）
+  limitPct: number; // 个人份额红线（%，默认 100）
+  poolTightPct: number; // 总池吃紧线（%，默认 30；高于此值且未超红线时不打扰）
+  graceHoursBeforeReset: number; // 重置前宽限小时数（默认 24）
+  graceMinPoolRemainingPct: number; // 重置前触发宽限放开的最低总池剩余（%，默认 40）
+  webhookUrl?: string; // 可选群通知 Webhook 地址（仅管理员解锁态可见）
+  webhookConfigured?: boolean; // 只读视图用：是否已配置群通知
+  dailyReportEnabled?: boolean; // 是否开启每日车队脱敏简报
+}
+
+/** 单个家庭成员在当前筛选周期下的实时分摊统计行 */
+export interface FamilyMemberSummary {
+  id: string; // 成员 ID
+  label: string; // 成员名称
+  isOwner?: boolean; // 是否为车主本机绑定席位
+  weight: number; // 基准份额权重
+  bonusPct: number; // 临时加额百分比
+  baseSharePct: number; // 基准应得占比（0 ~ 100）
+  effectiveSharePct: number; // 含临时加额后的有效预算占比（0 ~ 200）
+  action: FamilyMemberAction; // 车主下发管控动作
+  costUsd: number; // 本周期累计等效 API 成本（USD）
+  todayCostUsd: number; // 今日等效成本（USD）
+  totalTokens: number; // 本周期累计总 Token
+  callCount: number; // 本周期调用次数
+  cacheHitRate: number; // 本周期 Prompt 缓存命中率（0 ~ 1）
+  highContextCalls: number; // 单步 Prompt ≥400K 的重上下文调用次数
+  shareOfReportedPct: number; // 占全车已上报总消耗的百分比（0 ~ 100）
+  usedPctOfFairShare: number | null; // 占个人应得预算的百分比（无有效总池上限且零消耗时为 null）
+  budgetUsd: number | null; // 本周期个人参考美元上限（有总池上限时返回）
+  status: "ok" | "warn" | "over" | "paused" | "grace"; // 当前公平状态
+  deviceCount: number; // 已归集到此成员名下的设备数
+  lastSeenAt: string; // 最近上报/活跃时间 ISO-8601
+  offlineHours: number | null; // 距最近心跳的小时数（未上报过为 null）
+}
+
+/** 下发至成员本机 ~/.config/mitok/family-budget.json 的轻量预算护栏载荷 */
+export interface FamilyBudgetStatus {
+  poolName: string; // 车队名称
+  memberId: string; // 当前成员 ID
+  memberLabel: string; // 当前成员名称
+  cycle: string; // 统计周期（默认 7d）
+  usedCostUsd: number; // 本人本周期已用等效美元
+  budgetUsd: number | null; // 本人本周期参考上限美元
+  usedPctOfShare: number | null; // 本人已用占个人份额百分比
+  shareOfReportedPct: number; // 本人占全车已报总消耗百分比
+  poolRemainingPct: number | null; // 官方总池剩余百分比
+  resetTime: string; // 官方总池预计重置时间 ISO-8601
+  resetInHours: number | null; // 距重置剩余小时数
+  warnPct: number; // 预警阈值 %
+  limitPct: number; // 红线阈值 %
+  poolTightPct: number; // 总池吃紧线 %
+  graceActive: boolean; // 当前是否处于重置前余量宽限期
+  ownerAction: FamilyMemberAction; // 车主管控动作
+  bonusPct: number; // 车主临时加额 %
+  status: "ok" | "warn" | "over" | "paused" | "grace"; // 综合状态
+  remoteUrl?: string; // 远程看板地址（供本机一键跳转）
+  updatedAt: string; // 生成时刻 ISO-8601
+}
+
+/** GET /api/family 返回的家庭拼车完整看板载荷（本地与远程模式统一契约） */
+export interface FamilyDashboardPayload {
+  mode: "remote" | "local"; // 当前服务运行模式
+  configured: boolean; // 是否已启用家庭车/预算配置
+  canManage: boolean; // 当前会话是否具备车主管理写权限
+  requiresAdminUnlock?: boolean; // 远程模式下需输入车主口令解锁管理时为 true
+  remoteUrl?: string; // 已检测到的远程看板地址（供生成上车命令或一键跳转）
+  localMemberBudget?: FamilyBudgetStatus | null; // 成员本机拉回的拼车预算状态快照
+  config: {
+    enabled: boolean;
+    rules: FamilyRulesConfig;
+    members: FamilyMemberConfig[];
+  };
+  pool: {
+    cycle: string;
+    model: string;
+    reportedTotalCostUsd: number;
+    reportedTotalTokens: number;
+    reportedCallCount: number;
+    officialRemainingPct: number | null;
+    officialResetTime: string;
+    officialResetInHours: number | null;
+    estimatedPoolCapUsd: number | null;
+    capSource: "manual" | "calibrated" | "official" | "none";
+    impliedPoolUsedUsd: number | null;
+    unattributedCostUsd: number | null;
+    unattributedPct: number | null;
+    graceActive: boolean;
+    memberCount: number;
+    activeMemberCount: number;
+    syncedAt: string;
+  };
+  members: FamilyMemberSummary[];
 }

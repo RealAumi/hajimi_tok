@@ -18,3 +18,4 @@
 - `uiSmoke.test.tsx`｜本地 TS 与云端 MJS 模型池单一真源一致性、`callChartModel` 纯数据建模，以及 `KpiCards`/`SourceSwitcherBar`/`DailyUsageCard`/`CacheHitRateCard`/`ModelCallChart`/`ConversationExplorer`/`ConversationCacheRateChart`/`ThemeSwitcher` 核心组件 SSR 无崩溃冒烟测试
 - `perfAndFeatures.test.ts`｜远程静态资源 brotli/gzip 压缩与 `HEAD`、GCS `ifGenerationNotMatch` 304 轻校验、本地 `/api/summary` SWR 与写失效、副机 `.json.gz` 压缩存储与同步状态、周期环比、配额燃尽预测、可选低配额预警冷却、CSV/JSON 导出及 `TelemetryAdapter` 注册表回归测试
 - `historyPerf.test.ts`｜按池全量历史周期推送提取、单视图独立指纹防 60s delta 误杀缓存与 304 复用、副机步时间戳 WeakMap 预索引 O(1) 剪枝，以及前端 CacheStorage 持久历史缓存与下拉预热在途合并回归测试
+- `familyPool.test.ts`｜1~N 人家庭拼车与个人周预算分摊、未归因黑洞反推、重置前余量宽限期、远程看板成员令牌越权拦截与强制匿名、Token 轮换、Webhook 推送及本地 PreInvocation 预算软提醒去重集成测试

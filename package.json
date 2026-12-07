@@ -35,6 +35,7 @@
     "peer:push:once": "NODE_OPTIONS='--no-warnings' tsx scripts/peer-push.mjs --once",
     "peer:push:install": "NODE_OPTIONS='--no-warnings' tsx scripts/peer-push.mjs --install",
     "peer:push:uninstall": "NODE_OPTIONS='--no-warnings' tsx scripts/peer-push.mjs --uninstall",
+    "family:join": "NODE_OPTIONS='--no-warnings' tsx scripts/peer-push.mjs --install",
     "remote:shortcut": "node scripts/remote-setup.mjs shortcut",
     "watchdog": "node scripts/decide-ops.mjs watchdog",
     "qa:diff": "node scripts/decide-ops.mjs diff",

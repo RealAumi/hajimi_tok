@@ -34,6 +34,7 @@ import {
   groupByMainConversation,
 } from "@/components/ConversationExplorer";
 import { CompactHookIndicator } from "@/components/CompactHookIndicator";
+import { FamilyHeaderButton, FamilyPoolSection, useFamilyPoolState } from "@/components/FamilyPoolCard";
 import { GithubRepoButton } from "@/components/GithubRepoButton";
 import { SourceSwitcherBar } from "@/components/SourceSwitcherBar";
 import { ThemeSwitcher } from "@/components/ThemeSwitcher";
@@ -147,6 +148,7 @@ export function App() {
   const [isSwitching, setIsSwitching] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [activeConvId, setActiveConvId] = useState<string | null>(null);
+  const family = useFamilyPoolState(cycle, selectedModel, !isCalendarRoute);
   const activeConvIdRef = useRef<string | null>(null);
   activeConvIdRef.current = activeConvId;
   const [chartWindow, setChartWindow] = useState<NodeWindowKey>(
@@ -376,7 +378,7 @@ export function App() {
   useEffect(() => {
     if (isCalendarRoute) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing || activeConvId !== null) {
+      if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing || activeConvId !== null || family.dialogOpen) {
         return;
       }
       const target = e.target as HTMLElement | null;
@@ -394,7 +396,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [isCalendarRoute, activeConvId, modelShortcuts]);
+  }, [isCalendarRoute, activeConvId, family.dialogOpen, modelShortcuts]);
 
   // 1.5. 统计顶层主会话数量与当前快捷选中的模型名称供卡片展示
   const mainConvCount = useMemo(
@@ -610,6 +612,8 @@ export function App() {
 
               <span className="hidden h-4 w-px bg-[var(--theme-border)] sm:inline-block" />
 
+              <FamilyHeaderButton data={family.data} onClick={() => family.setDialogOpen(true)} />
+
               <CompactHookIndicator />
 
               <Tooltip>
@@ -680,6 +684,7 @@ export function App() {
                   peerStatuses={summary.peerStatuses}
                 />
               )}
+              <FamilyPoolSection family={family} />
               <KpiCards
                 key={appliedSource || "all"}
                 activeSource={appliedSource}

@@ -1,6 +1,6 @@
 /**
- * Input: Node 22 内置 http/fs/path/crypto/zlib 模块、./peerMerge.mjs、./peerStore.mjs、./snapshotOps.mjs、环境变量（VIEW_PASSWORD/PUSH_TOKEN/COOKIE_SECRET 及可选 COOKIE_NAME/GCS_BUCKET/SNAPSHOT_FILE）、sw.js 与 dist/ 构建产物。
- * Output: 启动带口令门禁、SW 秒开 App Shell、增量快照接收与非阻塞双模式持久化（GCP GCS 或 VPS 本地磁盘）的 MiTok 只读远程看板 HTTP 服务。
+ * Input: Node 22 内置 http/fs/path/crypto/zlib 模块、./peerMerge.mjs、./peerStore.mjs、./snapshotOps.mjs、./familyStore.mjs、环境变量（VIEW_PASSWORD/PUSH_TOKEN/COOKIE_SECRET 及可选 ADMIN_PASSWORD/COOKIE_NAME/GCS_BUCKET/SNAPSHOT_FILE）、sw.js 与 dist/ 构建产物。
+ * Output: 启动带口令门禁、SW 秒开 App Shell、增量快照接收、1~N 人家庭拼车分摊与成员令牌管控及非阻塞双模式持久化（GCP GCS 或 VPS 本地磁盘）的 MiTok 远程看板 HTTP 服务。
  * Pos: 可直接部署至 GCP Cloud Run 或任意自有 VPS/Docker 的通用脱敏远程看板服务端模板（deploy/remote-board/server.mjs）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -13,18 +13,18 @@ import { fileURLToPath } from "node:url";
 import { buildEmptyPeerViewShell, createPeerLedgerStore, findPeerConversationDetail, handlePeerLedgerRoute, mergePeerLedgersIntoSources, mergePeerLedgersIntoSummary } from "./peerMerge.mjs";
 import { createAuthLimiter, createWriteQueue, decodeJsonBody, encodeStorageJson, fetchGcsGeneration, gunzipSafe, parseCookies, readBody, readGcsObject, safeDecodeSegment, writeDiskAtomic, writeGcsObject } from "./peerStore.mjs";
 import { applyDeltaSnapshot, applySyncLabel, buildRemotePeerSyncStatuses, buildSyntheticConversationDetail, filterSummaryInMemory, formatBeijingTime, parseSealedWindowBounds, resolveSummaryViewKey, stampFullViewRevs } from "./snapshotOps.mjs";
+import { computeFamilyDashboard, createFamilyNotifier, createFamilyStore, handleFamilyRoute } from "./familyStore.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 8080);
 const HOST = String(process.env.HOST || "0.0.0.0").trim() || "0.0.0.0";
 const VIEW_PASSWORD = String(process.env.VIEW_PASSWORD || "");
 const PUSH_TOKEN = String(process.env.PUSH_TOKEN || "");
+const ADMIN_PASSWORD = String(process.env.ADMIN_PASSWORD || "").trim();
 const COOKIE_SECRET = String(process.env.COOKIE_SECRET || PUSH_TOKEN || "ephemeral-cookie-secret");
 const GCS_BUCKET = String(process.env.GCS_BUCKET || "").trim();
 const GCS_OBJECT = String(process.env.GCS_OBJECT || "snapshot-full.json.gz").trim();
-const SNAPSHOT_FILE = path.resolve(
-  String(process.env.SNAPSHOT_FILE || path.join(__dirname, "data", "snapshot-full.json.gz")).trim()
-);
+const SNAPSHOT_FILE = path.resolve(String(process.env.SNAPSHOT_FILE || path.join(__dirname, "data", "snapshot-full.json.gz")).trim());
 const DIST_DIR = path.resolve(String(process.env.DIST_DIR || path.join(__dirname, "dist")).trim());
 const rawCookieName = String(process.env.COOKIE_NAME || "mitok_auth").trim();
 const COOKIE_NAME = /^[A-Za-z0-9_-]{1,64}$/.test(rawCookieName) ? rawCookieName : "mitok_auth";
@@ -76,17 +76,9 @@ function safeEqual(a, b) {
   return crypto.timingSafeEqual(ha, hb);
 }
 
-const EXPECTED_COOKIE_VAL = crypto
-  .createHmac("sha256", COOKIE_SECRET)
-  .update("v1:" + crypto.createHash("sha256").update(VIEW_PASSWORD).digest("hex"))
-  .digest("hex");
-
+const EXPECTED_COOKIE_VAL = crypto.createHmac("sha256", COOKIE_SECRET).update("v1:" + crypto.createHash("sha256").update(VIEW_PASSWORD).digest("hex")).digest("hex");
 const authLimiter = createAuthLimiter();
-
-function isAuthed(req) {
-  const val = parseCookies(req)[COOKIE_NAME];
-  return Boolean(val && safeEqual(val, EXPECTED_COOKIE_VAL));
-}
+const isAuthed = (req) => { const val = parseCookies(req)[COOKIE_NAME]; return Boolean(val && safeEqual(val, EXPECTED_COOKIE_VAL)); };
 
 function extractPushToken(req) {
   const direct = String(req.headers["x-push-token"] || "").trim();
@@ -166,6 +158,11 @@ const peerStore = createPeerLedgerStore({
   forceAnonymize: process.env.PEER_FORCE_ANONYMIZE === "1" || process.env.PEER_FORCE_ANONYMIZE === "true",
   maxDays: Math.max(0, Number(process.env.PEER_MAX_DAYS || 0) || 0),
 });
+const familyStore = createFamilyStore({
+  gcsBucket: GCS_BUCKET, gcsObject: String(process.env.GCS_FAMILY_OBJECT || "family-config.json.gz").trim(),
+  diskFile: path.join(path.dirname(SNAPSHOT_FILE), "family-config.json.gz"), getGcpToken: getGcpAccessToken,
+});
+const familyNotifier = createFamilyNotifier();
 
 function refreshSnapshotFromStorage(bypassInFlight = false, useIfNotMatch = false) {
   if (!bypassInFlight && storageLoadingPromise) return storageLoadingPromise;
@@ -367,9 +364,16 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === "/api/logout" && req.method === "POST") {
-      sendJson(res, 200, { ok: true }, req, { "Set-Cookie": buildAuthCookie(req, true) });
+      const clearAdmin = buildAuthCookie(req, true).replace(`${COOKIE_NAME}=`, `${COOKIE_NAME}_admin=`);
+      sendJson(res, 200, { ok: true }, req, { "Set-Cookie": [buildAuthCookie(req, true), clearAdmin] });
       return;
     }
+
+    if (await handleFamilyRoute(req, res, pathname, url, {
+      familyStore, peerStore, getSnapshot, notifier: familyNotifier,
+      extractPushToken, pushToken: PUSH_TOKEN, adminPassword: ADMIN_PASSWORD, cookieSecret: COOKIE_SECRET, cookieName: COOKIE_NAME,
+      authLimiter, isAuthed, readBody, sendJson, maxBodyBytes: MAX_BODY_BYTES,
+    })) return;
 
     if (pathname === "/api/peer-ledger" && req.method === "GET" && isQuotaCmdPending() && safeEqual(extractPushToken(req), PUSH_TOKEN)) {
       res.setHeader("X-Quota-Refresh-Id", quotaCmd.id);
@@ -452,6 +456,11 @@ const server = http.createServer(async (req, res) => {
         }
         return { status: 503, body: { ok: false, persisted: false, error: "Storage write failed" } };
       });
+      if (pushRes.status === 200) {
+        void Promise.all([familyStore.get(false), peerStore.get(false)]).then(([cfg, ps]) => {
+          if (cfg?.enabled) return familyNotifier(cfg, computeFamilyDashboard({ config: cfg, snap: snapshotCache, peerState: ps, cycle: "7d", model: "", canManage: false }));
+        }).catch(() => {});
+      }
       sendJson(res, pushRes.status, pushRes.body);
       return;
     }
@@ -650,8 +659,5 @@ server.headersTimeout = 66_000;
 server.listen(PORT, HOST, () => {
   const mode = GCS_BUCKET ? `gcs://${GCS_BUCKET}/${GCS_OBJECT}` : `disk:${SNAPSHOT_FILE}`;
   console.log(`[mitok-remote] listening on http://${HOST}:${PORT} (${mode})`);
-  if (!GCS_BUCKET) {
-    void getSnapshot(false);
-    void peerStore.get(false);
-  }
+  if (!GCS_BUCKET) { void getSnapshot(false); void peerStore.get(false); void familyStore.get(false); }
 });
