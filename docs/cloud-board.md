@@ -177,6 +177,9 @@ npm run remote:shortcut -- --url https://your-mitok-domain.example.com
    - 车主登录后选人数（`2 ~ 6 人`）点「创建」，将生成的 **8 位邀请码** 发给成员；
    - 成员用自己账号登录后输入邀请码即自动上车并定时上报匿名 7d 统计（绝不上传对话标题、正文或目录路径）；
    - 数据库 RLS 严格保证**只能查看自己所在家庭组、只能写入本人用量**，跨组完全不可见。
+4. **可选：自愿上榜「Token 竞技台」与统一静态网页**：
+   - 登录后可在弹窗里自主开关「同步到 Token 榜单竞技台」（默认隐身，支持 SSO 实名或自定义匿名花名，只上传周期 Token、缓存率与 TPS 总值）；
+   - 如需托管统一的线上静态网页（同时查看全员自愿上榜的竞技台排行与私密家庭车），设置 `VITE_SUPABASE_URL`、`VITE_SUPABASE_ANON_KEY`（及可选 `VITE_SUPABASE_AUTH_PROVIDER`）后执行 `npm run build:arena`，将 `dist-arena/` 部署到任意静态托管平台即可。
 
 ### 方式二：复用自托管远程看板（成员令牌上报）
 

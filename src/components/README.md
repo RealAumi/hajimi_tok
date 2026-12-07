@@ -4,7 +4,7 @@
 - `SourceSwitcherBar.tsx`｜紧凑单行分段式多账号切换指令条、悬浮明细、Google / Claude 品牌图标 7d 周剩余配额徽标及远端副机实时同步健康指示器
 - `FamilyPoolCard.tsx`｜家庭拼车状态钩子（含 OAuth/SSO `#access_token=` 回调接管）、顶栏入口按钮与纯 7d 总池百分比平分卡片（每人已用总池 `%`、邀请码一键复制、缓存效率、心跳、车主快捷停手及乘客本机单行视图）
 - `FamilyConfigDialog.tsx`｜极简家庭拼车设置弹窗（统一承载云端同步面板与传统 2~6 人均分 7d 总池百分比及远程口令解锁）
-- `FamilyCloudPanel.tsx`｜家庭拼车云端同步子组件（通用 Supabase/BaaS 服务配置、OAuth/SSO/邮箱登录、8 位邀请码建组/入组与组内席位管理）
+- `FamilyCloudPanel.tsx`｜家庭拼车云端同步子组件（通用 Supabase/BaaS 服务配置、OAuth/SSO/邮箱登录、8 位邀请码建组/入组、组内席位管理与自愿上榜「Token 榜单竞技台」开关）
 - `KpiCards.tsx`｜一体化建筑级四列核心指标条（含 7d 周期环比徽标、真实内联 Sparkline、3px 占比条、本机/远端同步极简图标拆解、前三格点击跳转至对应图表与周剩余 `%` 手动刷新/满额反算）
 - `KpiWeeklyQuotaBar.tsx`｜KpiCards 配套子组件，承载极简周期环比徽标 `WowDeltaPill` 与单池 7d 周剩余校准、官方刷新及满额反算单行底栏
 - `SvgChartPrimitives.tsx`｜SVG 折线图共享底座（容器宽度监听、路径构造、网格坐标轴、渐变定义、准星与防溢出浮窗）

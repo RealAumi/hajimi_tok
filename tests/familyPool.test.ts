@@ -14,6 +14,7 @@ import zlib from "node:zlib";
 import { afterAll, describe, expect, it } from "vitest";
 import { createTelemetryHttpServer } from "../server/app";
 import { createLocalFamilyController } from "../server/familyLocal";
+import { computeArenaBoard, type ArenaRawEntry } from "../src/arena/arenaApi";
 import type { DashboardSummaryPayload, TelemetryProvider } from "../src/types/telemetry";
 
 const FAMILY_STORE_URL = pathToFileURL(path.resolve(process.cwd(), "deploy", "remote-board", "familyStore.mjs")).href;
@@ -414,6 +415,8 @@ describe("Generic Supabase/PostgREST family cloud sync bridge", () => {
     const members: Array<{ group_id: string; user_uid: string; display_name: string; role: "owner" | "member"; weight: number; action: string; joined_at: string }> = [];
     const usageRows: Array<Record<string, unknown>> = [];
     const upsertedBodies: Array<Record<string, unknown>> = [];
+    const arenaBodies: Array<Record<string, unknown>> = [];
+    let arenaDeleted = false;
 
     const mockFetch: typeof fetch = async (input, init) => {
       const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
@@ -472,6 +475,14 @@ describe("Generic Supabase/PostgREST family cloud sync bridge", () => {
       }
       if (url.pathname === "/rest/v1/mitok_family_usage" && method === "GET") {
         return jsonRes(usageRows);
+      }
+      if (url.pathname === "/rest/v1/mitok_arena_entries" && method === "POST") {
+        arenaBodies.push(body);
+        return new Response(null, { status: 201 });
+      }
+      if (url.pathname === "/rest/v1/mitok_arena_entries" && method === "DELETE") {
+        arenaDeleted = true;
+        return new Response(null, { status: 204 });
       }
       return jsonRes({ message: `Unexpected ${method} ${url.pathname}` }, 404);
     };
@@ -543,7 +554,29 @@ describe("Generic Supabase/PostgREST family cloud sync bridge", () => {
       }).then((r) => r.json());
       expect(pauseDash.members.find((m: { id: string }) => m.id === "uid-bob").status).toBe("paused");
 
-      // 5. 本地 Hook 快照已写入，退出登录后自动清理云端预算快照
+      // 5. 自愿开启榜单竞技台（匿名花名），校验仅传聚合总值含缓存率与 TPS；关闭即删库下榜
+      const arenaOn = await fetch(`${base}/api/family/cloud/arena`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ optIn: true, anonymous: true, alias: "幽灵码农" }),
+      });
+      expect(arenaOn.status).toBe(200);
+      const lastArena = arenaBodies.at(-1);
+      expect(lastArena?.display_name).toBe("幽灵码农");
+      expect(lastArena?.is_anonymous).toBe(true);
+      expect(lastArena?.week_tokens).toBe(210_000);
+      expect(lastArena?.week_cache_hit_rate).toBe(0.6);
+      expect(lastArena?.week_avg_tps).toBe(25);
+      expect(JSON.stringify(lastArena)).not.toContain("Secret Plan");
+
+      await fetch(`${base}/api/family/cloud/arena`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ optIn: false }),
+      });
+      expect(arenaDeleted).toBe(true);
+
+      // 6. 本地 Hook 快照已写入，退出登录后自动清理云端预算快照
       const budgetPath = path.join(configDir, "family-budget.json");
       expect(fs.existsSync(budgetPath)).toBe(true);
       expect(JSON.parse(fs.readFileSync(budgetPath, "utf8")).source).toBe("supabase-cloud");
@@ -553,5 +586,35 @@ describe("Generic Supabase/PostgREST family cloud sync bridge", () => {
     } finally {
       await new Promise<void>((resolve) => srv.close(() => resolve()));
     }
+  });
+
+  it("computes Arena leaderboard rankings, stale today filtering, and benchmark averages", () => {
+    const entries: ArenaRawEntry[] = [
+      {
+        user_uid: "u1", display_name: "高产侠", is_anonymous: false, opted_in: true,
+        today_date: "2026-12-07", today_tokens: 500_000, today_cost_usd: 12,
+        week_tokens: 2_000_000, week_cost_usd: 40, week_call_count: 50, week_cache_hit_rate: 0.9, week_avg_tps: 80,
+        lifetime_tokens: 9_000_000, lifetime_cache_hit_rate: 0.88, lifetime_avg_tps: 75, synced_at: "2026-12-07T10:00:00Z",
+      },
+      {
+        user_uid: "u2", display_name: "匿名极客 #B2", is_anonymous: true, opted_in: true,
+        today_date: "2026-12-06", today_tokens: 9_999_999, today_cost_usd: 99, // 昨日陈旧数据：今日榜应归 0
+        week_tokens: 1_000_000, week_cost_usd: 20, week_call_count: 25, week_cache_hit_rate: 0.7, week_avg_tps: 40,
+        lifetime_tokens: 12_000_000, lifetime_cache_hit_rate: 0.72, lifetime_avg_tps: 45, synced_at: "2026-12-06T10:00:00Z",
+      },
+    ];
+    const weekBoard = computeArenaBoard(entries, "7d", "tokens", "u2", "2026-12-07");
+    expect(weekBoard.rows[0].userUid).toBe("u1");
+    expect(weekBoard.selfRow?.rank).toBe(2);
+    expect(weekBoard.benchmarks.avgCacheHitRate).toBeCloseTo(0.8, 4);
+    expect(weekBoard.benchmarks.avgTps).toBe(60);
+
+    const todayBoard = computeArenaBoard(entries, "today", "tokens", "u1", "2026-12-07");
+    expect(todayBoard.rows[0].userUid).toBe("u1");
+    expect(todayBoard.rows[1].tokens).toBe(0);
+    expect(todayBoard.benchmarks.activeParticipants).toBe(1);
+
+    const allBoard = computeArenaBoard(entries, "all", "tokens", "u2", "2026-12-07");
+    expect(allBoard.rows[0].userUid).toBe("u2");
   });
 });

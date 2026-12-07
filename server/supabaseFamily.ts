@@ -30,6 +30,10 @@ export interface SupabaseFamilyLocalConfig {
   userLabel?: string;
   activeGroupId?: string;
   deviceId?: string;
+  arenaOptIn?: boolean;
+  arenaAlias?: string;
+  arenaAnonymous?: boolean;
+  arenaUrl?: string;
 }
 
 export interface SupabaseFamilyBridgeOptions {
@@ -104,6 +108,7 @@ export function createSupabaseFamilyBridge(
   const budgetPath = path.join(configDir, "family-budget.json");
   const fetchFn = options.fetchImpl || fetch;
   let lastSyncedAtMs = 0;
+  let lastArenaSyncedAtMs = 0;
 
   function loadCfg(): SupabaseFamilyLocalConfig | null {
     try {
@@ -215,6 +220,53 @@ export function createSupabaseFamilyBridge(
     if (r.ok) lastSyncedAtMs = Date.now();
   }
 
+  function resolveArenaDisplayName(cfg: SupabaseFamilyLocalConfig): string {
+    const alias = String(cfg.arenaAlias || "").trim().slice(0, 32);
+    if (alias) return alias;
+    if (cfg.arenaAnonymous) return `匿名极客 #${(cfg.userUid || "0000").replace(/-/g, "").slice(0, 4).toUpperCase()}`;
+    return String(cfg.userLabel || "极客").trim().slice(0, 32) || "极客";
+  }
+
+  function localDateKey(): string {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  }
+
+  async function syncArenaEntry(cfg: SupabaseFamilyLocalConfig, force = false): Promise<boolean> {
+    if (!cfg.userUid || !cfg.arenaOptIn) return false;
+    if (!force && Date.now() - lastArenaSyncedAtMs < SYNC_THROTTLE_MS) return true;
+    const sum7d = provider.getSummary({ source: "all", cycle: "7d" as QuotaCycleMode, nodeLimit: 0 });
+    const sumAll = provider.getSummary({ source: "all", cycle: "all" as QuotaCycleMode, nodeLimit: 0 });
+    const weekTps = Number(sum7d.totals.avgStreamingTps || sum7d.totals.avgOutputTps || 0);
+    const allTps = Number(sumAll.totals.avgStreamingTps || sumAll.totals.avgOutputTps || 0);
+    const row = {
+      user_uid: cfg.userUid,
+      display_name: resolveArenaDisplayName(cfg),
+      is_anonymous: Boolean(cfg.arenaAnonymous),
+      opted_in: true,
+      today_date: localDateKey(),
+      today_tokens: Math.round(Number(sum7d.totals.todayTotalTokens) || 0),
+      today_cost_usd: Math.round((Number(sum7d.totals.todayEstimatedCostUsd) || 0) * 10000) / 10000,
+      week_tokens: Math.round(Number(sum7d.totals.totalTokens) || 0),
+      week_cost_usd: Math.round((Number(sum7d.totals.estimatedCostUsd) || 0) * 10000) / 10000,
+      week_call_count: Math.round(Number(sum7d.totals.callCount) || 0),
+      week_cache_hit_rate: Math.round((Number(sum7d.totals.cacheHitRate) || 0) * 10000) / 10000,
+      week_avg_tps: Math.round(weekTps * 100) / 100,
+      lifetime_tokens: Math.round(Number(sum7d.lifetimeTotalTokens ?? sumAll.totals.totalTokens) || 0),
+      lifetime_cache_hit_rate: Math.round((Number(sumAll.totals.cacheHitRate) || 0) * 10000) / 10000,
+      lifetime_avg_tps: Math.round(allTps * 100) / 100,
+      synced_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+    const r = await pgFetch(cfg, "mitok_arena_entries?on_conflict=user_uid", {
+      method: "POST",
+      prefer: "resolution=merge-duplicates,return=minimal",
+      body: row,
+    });
+    if (r.ok) lastArenaSyncedAtMs = Date.now();
+    return r.ok;
+  }
+
   function clearCloudBudgetSnapshot(): void {
     try {
       if (!fs.existsSync(budgetPath)) return;
@@ -236,6 +288,10 @@ export function createSupabaseFamilyBridge(
       userUid: cfg.userUid,
       userLabel: cfg.userLabel,
       activeGroupId: cfg.activeGroupId,
+      arenaOptIn: Boolean(cfg.arenaOptIn),
+      arenaAlias: cfg.arenaAlias || "",
+      arenaAnonymous: Boolean(cfg.arenaAnonymous),
+      arenaUrl: cfg.arenaUrl || "",
       groups: [],
       ...extras,
     };
@@ -248,6 +304,9 @@ export function createSupabaseFamilyBridge(
     const cfg = await ensureAccessToken(rawCfg);
     if (!cfg || !cfg.userUid) {
       return { active: false, cloud: buildCloudMeta({ ...rawCfg, accessToken: undefined, userUid: undefined }) };
+    }
+    if (cfg.arenaOptIn) {
+      await syncArenaEntry(cfg, Boolean(opts.forceSync));
     }
 
     const gRes = await pgFetch(cfg, "mitok_family_groups?select=id,name,invite_code,seat_count,owner_uid,owner_label,created_at&order=created_at.desc");
@@ -480,6 +539,7 @@ export function createSupabaseFamilyBridge(
         anonKey,
         authProvider: String(body.authProvider ?? prev?.authProvider ?? "").trim(),
         providerLabel: String(body.providerLabel ?? prev?.providerLabel ?? "云端账号").trim() || "云端账号",
+        arenaUrl: String(body.arenaUrl ?? prev?.arenaUrl ?? "").trim(),
       });
       const state = await getDashboard();
       replyJson(200, { ok: true, cloud: state.cloud });
@@ -550,7 +610,7 @@ export function createSupabaseFamilyBridge(
     if (pathname === "/api/family/cloud/logout" && req.method === "POST") {
       const cfg = loadCfg();
       if (cfg) {
-        saveCfg({ url: cfg.url, anonKey: cfg.anonKey, authProvider: cfg.authProvider, providerLabel: cfg.providerLabel, deviceId: cfg.deviceId });
+        saveCfg({ url: cfg.url, anonKey: cfg.anonKey, authProvider: cfg.authProvider, providerLabel: cfg.providerLabel, deviceId: cfg.deviceId, arenaUrl: cfg.arenaUrl });
       }
       clearCloudBudgetSnapshot();
       replyJson(200, { ok: true });
@@ -560,6 +620,25 @@ export function createSupabaseFamilyBridge(
     const rawCfg = loadCfg();
     const cfg = rawCfg ? await ensureAccessToken(rawCfg) : null;
     if (!cfg || !cfg.userUid) { replyJson(401, { error: "请先登录云端账号" }); return true; }
+
+    if (pathname === "/api/family/cloud/arena" && req.method === "POST") {
+      const body = await readJsonBody(req, 4096);
+      const optIn = Boolean(body.optIn);
+      const anonymous = Boolean(body.anonymous);
+      const alias = String(body.alias ?? "").trim().slice(0, 32);
+      const updated: SupabaseFamilyLocalConfig = { ...cfg, arenaOptIn: optIn, arenaAnonymous: anonymous, arenaAlias: alias };
+      saveCfg(updated);
+      if (optIn) {
+        const ok = await syncArenaEntry(updated, true);
+        if (!ok) { replyJson(502, { error: "同步竞技台失败，请确认数据库已执行最新 schema" }); return true; }
+      } else {
+        await pgFetch(updated, `mitok_arena_entries?user_uid=eq.${encodeURIComponent(updated.userUid || "")}`, { method: "DELETE" });
+        lastArenaSyncedAtMs = 0;
+      }
+      const state = await getDashboard();
+      replyJson(200, state.payload || { ok: true, cloud: state.cloud });
+      return true;
+    }
 
     if (pathname === "/api/family/cloud/groups" && req.method === "POST") {
       const body = await readJsonBody(req, 8192);

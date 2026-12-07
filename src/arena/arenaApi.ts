@@ -1,0 +1,430 @@
+/**
+ * Input: 浏览器原生 fetch、localStorage、标准 Supabase GoTrue/PostgREST HTTP 协议及 VITE_SUPABASE_* 环境变量。
+ * Output: 导出线上竞技台与家庭车共用配置读取、OAuth/SSO/邮箱会话管理、榜单聚合与基准均值计算（computeArenaBoard）、及私密家庭车读写接口。
+ * Pos: 独立线上「Token 竞技台 & 家庭车」前端数据与鉴权核心层（src/arena/arenaApi.ts）。
+ * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
+ */
+
+export interface ArenaClientConfig {
+  url: string;
+  anonKey: string;
+  authProvider: string;
+  providerLabel: string;
+}
+
+export interface ArenaSession {
+  accessToken: string;
+  refreshToken: string;
+  expiresAtMs: number;
+  userUid: string;
+  userLabel: string;
+}
+
+export interface ArenaRawEntry {
+  user_uid: string;
+  display_name: string;
+  is_anonymous: boolean;
+  opted_in: boolean;
+  today_date: string;
+  today_tokens: number;
+  today_cost_usd: number;
+  week_tokens: number;
+  week_cost_usd: number;
+  week_call_count: number;
+  week_cache_hit_rate: number;
+  week_avg_tps: number;
+  lifetime_tokens: number;
+  lifetime_cache_hit_rate: number;
+  lifetime_avg_tps: number;
+  synced_at: string;
+}
+
+export type ArenaPeriod = "7d" | "today" | "all";
+export type ArenaSortKey = "tokens" | "cache" | "tps";
+
+export interface ArenaRankedRow {
+  rank: number;
+  userUid: string;
+  displayName: string;
+  isAnonymous: boolean;
+  isSelf: boolean;
+  tokens: number;
+  costUsd: number;
+  callCount: number;
+  cacheHitRate: number;
+  avgTps: number;
+  syncedAt: string;
+  sharePct: number;
+}
+
+export interface ArenaBoardModel {
+  rows: ArenaRankedRow[];
+  selfRow: ArenaRankedRow | null;
+  benchmarks: {
+    totalParticipants: number;
+    activeParticipants: number;
+    totalTokens: number;
+    totalCostUsd: number;
+    avgCacheHitRate: number;
+    avgTps: number;
+  };
+}
+
+export interface OnlineFamilyGroup {
+  id: string;
+  name: string;
+  invite_code: string;
+  seat_count: number;
+  owner_uid: string;
+  owner_label: string;
+}
+
+export interface OnlineFamilyMember {
+  id: string;
+  label: string;
+  isOwner: boolean;
+  isSelf: boolean;
+  action: "normal" | "warn" | "pause";
+  costUsd: number;
+  totalTokens: number;
+  cacheHitRate: number;
+  effectiveSharePct: number;
+  usedPoolPct: number | null;
+  usedPctOfFairShare: number | null;
+  shareOfReportedPct: number;
+  status: "ok" | "warn" | "over" | "paused" | "grace";
+  offlineHours: number | null;
+}
+
+export interface OnlineFamilyDetail {
+  group: OnlineFamilyGroup;
+  isOwner: boolean;
+  officialRemainingPct: number | null;
+  officialResetInHours: number | null;
+  graceActive: boolean;
+  members: OnlineFamilyMember[];
+}
+
+const SESSION_KEY = "mitok_arena_session_v1";
+const CUSTOM_CFG_KEY = "mitok_arena_custom_cfg_v1";
+
+export function loadArenaConfig(): ArenaClientConfig {
+  const envUrl = String(import.meta.env.VITE_SUPABASE_URL || "").trim().replace(/\/+$/, "");
+  const envKey = String(import.meta.env.VITE_SUPABASE_ANON_KEY || "").trim();
+  const envProvider = String(import.meta.env.VITE_SUPABASE_AUTH_PROVIDER || "").trim();
+  const envLabel = String(import.meta.env.VITE_SUPABASE_PROVIDER_LABEL || "云端账号").trim() || "云端账号";
+  if (envUrl && envKey) {
+    return { url: envUrl, anonKey: envKey, authProvider: envProvider, providerLabel: envLabel };
+  }
+  try {
+    const saved = JSON.parse(localStorage.getItem(CUSTOM_CFG_KEY) || "null") as Partial<ArenaClientConfig> | null;
+    if (saved?.url && saved?.anonKey) {
+      return {
+        url: String(saved.url).trim().replace(/\/+$/, ""),
+        anonKey: String(saved.anonKey).trim(),
+        authProvider: String(saved.authProvider || "").trim(),
+        providerLabel: String(saved.providerLabel || "云端账号").trim() || "云端账号",
+      };
+    }
+  } catch { /* ignore */ }
+  return { url: "", anonKey: "", authProvider: "", providerLabel: "云端账号" };
+}
+
+export function saveCustomArenaConfig(cfg: ArenaClientConfig): void {
+  localStorage.setItem(CUSTOM_CFG_KEY, JSON.stringify({ ...cfg, url: cfg.url.trim().replace(/\/+$/, "") }));
+}
+
+function decodeJwt(token: string): Record<string, unknown> | null {
+  try {
+    const parts = token.split(".");
+    if (parts.length < 2) return null;
+    const b64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+    return JSON.parse(atob(b64)) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+function extractUser(user: Record<string, unknown> | null | undefined, token: string): { uid: string; label: string } {
+  const jwt = decodeJwt(token);
+  const meta = ((user?.user_metadata || jwt?.user_metadata || {}) as Record<string, unknown>);
+  const uid = String(user?.id || jwt?.sub || "").trim();
+  const email = String(user?.email || jwt?.email || "").trim();
+  const prefix = email.includes("@") ? email.split("@")[0] : "";
+  const label = String(meta.name || meta.full_name || meta.preferred_username || meta.sso_mis || prefix || uid.slice(0, 8) || "成员").trim().slice(0, 32);
+  return { uid, label };
+}
+
+export function loadStoredSession(): ArenaSession | null {
+  try {
+    const raw = JSON.parse(localStorage.getItem(SESSION_KEY) || "null") as ArenaSession | null;
+    if (raw?.accessToken && raw?.userUid) return raw;
+  } catch { /* ignore */ }
+  return null;
+}
+
+export function clearStoredSession(): void {
+  localStorage.removeItem(SESSION_KEY);
+}
+
+function saveSession(s: ArenaSession): ArenaSession {
+  localStorage.setItem(SESSION_KEY, JSON.stringify(s));
+  return s;
+}
+
+export async function consumeOAuthHashIfPresent(cfg: ArenaClientConfig): Promise<ArenaSession | null> {
+  if (!cfg.url || !cfg.anonKey || typeof window === "undefined") return null;
+  const rawHash = window.location.hash || "";
+  if (!rawHash.includes("access_token=")) return null;
+  const params = new URLSearchParams(rawHash.replace(/^#/, ""));
+  const accessToken = params.get("access_token")?.trim() || "";
+  const refreshToken = params.get("refresh_token")?.trim() || "";
+  window.history.replaceState(null, "", window.location.pathname + window.location.search);
+  if (!accessToken) return null;
+  const res = await fetch(`${cfg.url}/auth/v1/user`, {
+    headers: { apikey: cfg.anonKey, Authorization: `Bearer ${accessToken}` },
+  });
+  if (!res.ok) return null;
+  const userObj = (await res.json()) as Record<string, unknown>;
+  const u = extractUser(userObj, accessToken);
+  const jwt = decodeJwt(accessToken);
+  return saveSession({
+    accessToken,
+    refreshToken,
+    expiresAtMs: typeof jwt?.exp === "number" ? jwt.exp * 1000 : Date.now() + 3600_000,
+    userUid: u.uid,
+    userLabel: u.label,
+  });
+}
+
+export async function ensureFreshSession(cfg: ArenaClientConfig, session: ArenaSession | null): Promise<ArenaSession | null> {
+  if (!session) return null;
+  if (!session.expiresAtMs || session.expiresAtMs - Date.now() > 120_000) return session;
+  if (!session.refreshToken) { clearStoredSession(); return null; }
+  try {
+    const res = await fetch(`${cfg.url}/auth/v1/token?grant_type=refresh_token`, {
+      method: "POST",
+      headers: { apikey: cfg.anonKey, "Content-Type": "application/json" },
+      body: JSON.stringify({ refresh_token: session.refreshToken }),
+    });
+    if (!res.ok) { clearStoredSession(); return null; }
+    const data = (await res.json()) as { access_token?: string; refresh_token?: string; expires_in?: number; user?: Record<string, unknown> };
+    if (!data.access_token) { clearStoredSession(); return null; }
+    const u = extractUser(data.user, data.access_token);
+    return saveSession({
+      accessToken: data.access_token,
+      refreshToken: data.refresh_token || session.refreshToken,
+      expiresAtMs: Date.now() + (Number(data.expires_in) || 3600) * 1000,
+      userUid: u.uid || session.userUid,
+      userLabel: u.label || session.userLabel,
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function emailPasswordAuth(cfg: ArenaClientConfig, email: string, password: string, signup: boolean): Promise<{ session?: ArenaSession; message?: string }> {
+  const endpoint = signup ? `${cfg.url}/auth/v1/signup` : `${cfg.url}/auth/v1/token?grant_type=password`;
+  const res = await fetch(endpoint, {
+    method: "POST",
+    headers: { apikey: cfg.anonKey, "Content-Type": "application/json" },
+    body: JSON.stringify({ email, password }),
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try { const j = JSON.parse(text) as { message?: string; error_description?: string; msg?: string }; msg = j.message || j.error_description || j.msg || msg; } catch { /* ignore */ }
+    throw new Error(msg);
+  }
+  const data = JSON.parse(text) as { access_token?: string; refresh_token?: string; expires_in?: number; user?: Record<string, unknown> };
+  if (!data.access_token) return { message: "注册成功，请查收验证邮件后再登录。" };
+  const u = extractUser(data.user, data.access_token);
+  return {
+    session: saveSession({
+      accessToken: data.access_token,
+      refreshToken: data.refresh_token || "",
+      expiresAtMs: Date.now() + (Number(data.expires_in) || 3600) * 1000,
+      userUid: u.uid,
+      userLabel: u.label,
+    }),
+  };
+}
+
+export async function pgCall<T = unknown>(
+  cfg: ArenaClientConfig,
+  session: ArenaSession,
+  relPath: string,
+  init: { method?: string; body?: unknown; prefer?: string } = {}
+): Promise<T> {
+  const headers: Record<string, string> = {
+    apikey: cfg.anonKey,
+    Authorization: `Bearer ${session.accessToken}`,
+    Accept: "application/json",
+  };
+  if (init.body !== undefined) headers["Content-Type"] = "application/json";
+  if (init.prefer) headers.Prefer = init.prefer;
+  const res = await fetch(`${cfg.url}/rest/v1/${relPath}`, {
+    method: init.method || "GET",
+    headers,
+    body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try { const j = JSON.parse(text) as { message?: string; error?: string }; msg = j.message || j.error || msg; } catch { /* ignore */ }
+    throw new Error(msg);
+  }
+  if (!text.trim()) return null as T;
+  return JSON.parse(text) as T;
+}
+
+export function localTodayDateKey(now = new Date()): string {
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+}
+
+/** 计算指定周期的竞技台排行榜与全员基准均值（平均缓存率、平均 TPS） */
+export function computeArenaBoard(
+  entries: ArenaRawEntry[],
+  period: ArenaPeriod,
+  sortKey: ArenaSortKey,
+  selfUid: string,
+  todayDate = localTodayDateKey()
+): ArenaBoardModel {
+  const opted = entries.filter((e) => e.opted_in);
+  const rawRows = opted.map((e) => {
+    const isTodayFresh = e.today_date === todayDate;
+    const tokens =
+      period === "today" ? (isTodayFresh ? Number(e.today_tokens) || 0 : 0)
+        : period === "all" ? Number(e.lifetime_tokens) || 0
+          : Number(e.week_tokens) || 0;
+    const costUsd =
+      period === "today" ? (isTodayFresh ? Number(e.today_cost_usd) || 0 : 0)
+        : Number(e.week_cost_usd) || 0;
+    const cacheHitRate = period === "all" ? Number(e.lifetime_cache_hit_rate) || 0 : Number(e.week_cache_hit_rate) || 0;
+    const avgTps = period === "all" ? Number(e.lifetime_avg_tps) || 0 : Number(e.week_avg_tps) || 0;
+    return {
+      userUid: e.user_uid,
+      displayName: e.display_name || "匿名极客",
+      isAnonymous: Boolean(e.is_anonymous),
+      isSelf: e.user_uid === selfUid,
+      tokens,
+      costUsd,
+      callCount: Number(e.week_call_count) || 0,
+      cacheHitRate: Math.max(0, Math.min(1, cacheHitRate)),
+      avgTps: Math.max(0, avgTps),
+      syncedAt: e.synced_at || "",
+    };
+  });
+
+  const active = rawRows.filter((r) => r.tokens > 0);
+  const totalTokens = active.reduce((s, r) => s + r.tokens, 0);
+  const totalCostUsd = active.reduce((s, r) => s + r.costUsd, 0);
+  const cachePool = active.length > 0 ? active : rawRows;
+  const avgCacheHitRate = cachePool.length > 0 ? cachePool.reduce((s, r) => s + r.cacheHitRate, 0) / cachePool.length : 0;
+  const tpsPool = cachePool.filter((r) => r.avgTps > 0);
+  const avgTps = tpsPool.length > 0 ? tpsPool.reduce((s, r) => s + r.avgTps, 0) / tpsPool.length : 0;
+
+  rawRows.sort((a, b) => {
+    if (sortKey === "cache") return b.cacheHitRate - a.cacheHitRate || b.tokens - a.tokens;
+    if (sortKey === "tps") return b.avgTps - a.avgTps || b.tokens - a.tokens;
+    return b.tokens - a.tokens || b.cacheHitRate - a.cacheHitRate;
+  });
+
+  const maxTokens = Math.max(1, ...rawRows.map((r) => r.tokens));
+  const rows: ArenaRankedRow[] = rawRows.map((r, i) => ({
+    ...r,
+    rank: i + 1,
+    sharePct: Math.round((r.tokens / maxTokens) * 1000) / 10,
+  }));
+
+  return {
+    rows,
+    selfRow: rows.find((r) => r.isSelf) || null,
+    benchmarks: {
+      totalParticipants: opted.length,
+      activeParticipants: active.length,
+      totalTokens,
+      totalCostUsd,
+      avgCacheHitRate,
+      avgTps: Math.round(avgTps * 10) / 10,
+    },
+  };
+}
+
+/** 查询当前用户所在家庭组的实时百分比分摊明细（与本机算法完全一致） */
+export async function fetchOnlineFamilyDetail(
+  cfg: ArenaClientConfig,
+  session: ArenaSession,
+  group: OnlineFamilyGroup
+): Promise<OnlineFamilyDetail> {
+  const [memberRows, usageRows] = await Promise.all([
+    pgCall<Array<{ user_uid: string; display_name: string; role: "owner" | "member"; weight: number; action: "normal" | "warn" | "pause" }>>(
+      cfg, session, `mitok_family_members?group_id=eq.${encodeURIComponent(group.id)}&select=user_uid,display_name,role,weight,action`
+    ),
+    pgCall<Array<{ user_uid: string; device_id: string; cost_usd: number; total_tokens: number; cache_hit_rate: number; official_remaining_pct: number | null; official_reset_time: string | null; synced_at: string }>>(
+      cfg, session, `mitok_family_usage?group_id=eq.${encodeURIComponent(group.id)}&cycle_key=eq.7d&pool_key=eq.all&select=*`
+    ),
+  ]);
+
+  const nowMs = Date.now();
+  let bestLive: { pct: number; reset: string; ts: number } | null = null;
+  const usageByUid = new Map<string, { costUsd: number; totalTokens: number; weightedHit: number; lastSeenMs: number }>();
+  for (const u of usageRows || []) {
+    const ts = Date.parse(u.synced_at || "") || 0;
+    if (u.official_remaining_pct !== null && Number.isFinite(Number(u.official_remaining_pct)) && nowMs - ts < 7 * 86_400_000) {
+      if (!bestLive || ts > bestLive.ts) bestLive = { pct: Number(u.official_remaining_pct), reset: String(u.official_reset_time || ""), ts };
+    }
+    const cur = usageByUid.get(u.user_uid) || { costUsd: 0, totalTokens: 0, weightedHit: 0, lastSeenMs: 0 };
+    const tok = Number(u.total_tokens) || 0;
+    cur.costUsd += Number(u.cost_usd) || 0;
+    cur.totalTokens += tok;
+    cur.weightedHit += (Number(u.cache_hit_rate) || 0) * Math.max(1, tok);
+    if (ts > cur.lastSeenMs) cur.lastSeenMs = ts;
+    usageByUid.set(u.user_uid, cur);
+  }
+
+  const officialRemainingPct = bestLive ? Math.round(bestLive.pct * 10) / 10 : null;
+  const resetMs = Date.parse(bestLive?.reset || "");
+  const officialResetInHours = Number.isFinite(resetMs) && resetMs > nowMs ? Math.round(((resetMs - nowMs) / 3600_000) * 10) / 10 : null;
+  const officialPoolUsedPct = officialRemainingPct !== null ? Math.max(0, Math.round((100 - officialRemainingPct) * 10) / 10) : null;
+  const graceActive = Boolean(officialResetInHours !== null && officialResetInHours > 0 && officialResetInHours <= 24 && officialRemainingPct !== null && officialRemainingPct >= 40);
+
+  const list = memberRows || [];
+  const totalWeight = list.reduce((a, m) => a + (Number(m.weight) > 0 ? Number(m.weight) : 1), 0) + Math.max(0, group.seat_count - list.length) || 1;
+  const reportedTotalCost = list.reduce((s, m) => s + (usageByUid.get(m.user_uid)?.costUsd || 0), 0);
+
+  const members: OnlineFamilyMember[] = list.map((m) => {
+    const u = usageByUid.get(m.user_uid);
+    const costUsd = Math.round((u?.costUsd || 0) * 10000) / 10000;
+    const totalTokens = u?.totalTokens || 0;
+    const w = Number(m.weight) > 0 ? Number(m.weight) : 1;
+    const effectiveSharePct = Math.round((w / totalWeight) * 1000) / 10;
+    const shareOfReportedPct = reportedTotalCost > 0 ? Math.round((costUsd / reportedTotalCost) * 1000) / 10 : 0;
+    const usedPoolPct = officialPoolUsedPct !== null ? (reportedTotalCost > 0 ? Math.round(officialPoolUsedPct * (costUsd / reportedTotalCost) * 10) / 10 : 0) : null;
+    const usedPctOfFairShare = usedPoolPct !== null ? Math.round((usedPoolPct / effectiveSharePct) * 1000) / 10 : null;
+    let status: OnlineFamilyMember["status"] = "ok";
+    if (m.action === "pause") status = "paused";
+    else if (graceActive) status = "grace";
+    else if (usedPctOfFairShare !== null && usedPctOfFairShare >= 100) status = "over";
+    else if (m.action === "warn" || (usedPctOfFairShare !== null && usedPctOfFairShare >= 80)) status = "warn";
+    return {
+      id: m.user_uid,
+      label: m.display_name,
+      isOwner: m.role === "owner",
+      isSelf: m.user_uid === session.userUid,
+      action: m.action || "normal",
+      costUsd,
+      totalTokens,
+      cacheHitRate: totalTokens > 0 && u ? Math.min(1, u.weightedHit / totalTokens) : 0,
+      effectiveSharePct,
+      usedPoolPct,
+      usedPctOfFairShare,
+      shareOfReportedPct,
+      status,
+      offlineHours: u && u.lastSeenMs > 0 ? Math.max(0, Math.round(((nowMs - u.lastSeenMs) / 3600_000) * 10) / 10) : null,
+    };
+  });
+  members.sort((a, b) => b.costUsd - a.costUsd || a.label.localeCompare(b.label));
+
+  return { group, isOwner: group.owner_uid === session.userUid, officialRemainingPct, officialResetInHours, graceActive, members };
+}

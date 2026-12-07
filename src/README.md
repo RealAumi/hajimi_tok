@@ -3,6 +3,7 @@
 - `main.tsx`｜React 入口与虚拟 Tailwind 样式注入
 - `App.tsx`｜单页主看板（顶栏、四卡、趋势图、主会话表与详情弹窗）
 - `vite-env.ts`｜Vite 与虚拟样式模块类型声明
+- `arena/`｜独立线上「Token 竞技台 & 家庭车」单页应用（全员自愿上榜排行、全员缓存率/TPS 均值与 RLS 家庭车管理）
 - `components/`｜业务组件与 `ui/` 基础组件
 - `lib/`｜格式化、成本重算与缓存 TTL 纯函数
 - `types/`｜前后端共享 TypeScript 类型契约

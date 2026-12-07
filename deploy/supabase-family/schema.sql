@@ -57,6 +57,30 @@ CREATE TABLE IF NOT EXISTS public.mitok_family_usage (
 CREATE INDEX IF NOT EXISTS idx_mitok_family_usage_group_cycle
   ON public.mitok_family_usage (group_id, cycle_key, pool_key);
 
+-- 3b. 自愿上榜 Token 竞技台表（与家庭车物理隔离；默认不上榜，仅存周期脱敏总值、缓存率与 TPS）
+CREATE TABLE IF NOT EXISTS public.mitok_arena_entries (
+  user_uid uuid PRIMARY KEY,
+  display_name text NOT NULL DEFAULT '匿名极客',
+  is_anonymous boolean NOT NULL DEFAULT false,
+  opted_in boolean NOT NULL DEFAULT true,
+  today_date text NOT NULL DEFAULT '',
+  today_tokens bigint NOT NULL DEFAULT 0,
+  today_cost_usd numeric(12,4) NOT NULL DEFAULT 0,
+  week_tokens bigint NOT NULL DEFAULT 0,
+  week_cost_usd numeric(12,4) NOT NULL DEFAULT 0,
+  week_call_count integer NOT NULL DEFAULT 0,
+  week_cache_hit_rate numeric(6,4) NOT NULL DEFAULT 0,
+  week_avg_tps numeric(8,2) NOT NULL DEFAULT 0,
+  lifetime_tokens bigint NOT NULL DEFAULT 0,
+  lifetime_cache_hit_rate numeric(6,4) NOT NULL DEFAULT 0,
+  lifetime_avg_tps numeric(8,2) NOT NULL DEFAULT 0,
+  synced_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_mitok_arena_entries_week
+  ON public.mitok_arena_entries (opted_in, week_tokens DESC);
+
 -- 4. RLS 辅助判定函数（SECURITY DEFINER 避免自引用死循环）
 CREATE OR REPLACE FUNCTION public.mitok_is_group_member(p_group_id uuid)
 RETURNS boolean
@@ -203,6 +227,7 @@ $$;
 ALTER TABLE public.mitok_family_groups ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.mitok_family_members ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.mitok_family_usage ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.mitok_arena_entries ENABLE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS mitok_groups_select ON public.mitok_family_groups;
 CREATE POLICY mitok_groups_select ON public.mitok_family_groups
@@ -251,11 +276,33 @@ CREATE POLICY mitok_usage_delete_self ON public.mitok_family_usage
   FOR DELETE TO authenticated
   USING (user_uid = auth.uid() OR public.mitok_is_group_owner(group_id));
 
+DROP POLICY IF EXISTS mitok_arena_select ON public.mitok_arena_entries;
+CREATE POLICY mitok_arena_select ON public.mitok_arena_entries
+  FOR SELECT TO authenticated
+  USING (opted_in = true OR user_uid = auth.uid());
+
+DROP POLICY IF EXISTS mitok_arena_insert_self ON public.mitok_arena_entries;
+CREATE POLICY mitok_arena_insert_self ON public.mitok_arena_entries
+  FOR INSERT TO authenticated
+  WITH CHECK (user_uid = auth.uid());
+
+DROP POLICY IF EXISTS mitok_arena_update_self ON public.mitok_arena_entries;
+CREATE POLICY mitok_arena_update_self ON public.mitok_arena_entries
+  FOR UPDATE TO authenticated
+  USING (user_uid = auth.uid())
+  WITH CHECK (user_uid = auth.uid());
+
+DROP POLICY IF EXISTS mitok_arena_delete_self ON public.mitok_arena_entries;
+CREATE POLICY mitok_arena_delete_self ON public.mitok_arena_entries
+  FOR DELETE TO authenticated
+  USING (user_uid = auth.uid());
+
 -- 9. 授权（标准 Supabase 角色；兼容平台如使用带实例后缀的角色名，部署时替换角色后缀即可）
 GRANT SELECT, UPDATE, DELETE ON public.mitok_family_groups TO authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.mitok_family_members TO authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.mitok_family_usage TO authenticated;
-GRANT ALL ON public.mitok_family_groups, public.mitok_family_members, public.mitok_family_usage TO service_role;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.mitok_arena_entries TO authenticated;
+GRANT ALL ON public.mitok_family_groups, public.mitok_family_members, public.mitok_family_usage, public.mitok_arena_entries TO service_role;
 GRANT EXECUTE ON FUNCTION
   public.mitok_is_group_member(uuid),
   public.mitok_is_group_owner(uuid),

@@ -11,6 +11,7 @@
     "dev": "NODE_OPTIONS='--no-warnings' node scripts/dev.mjs",
     "start": "NODE_OPTIONS='--no-warnings' tsx server/index.ts",
     "build": "tsc --noEmit && vite build && node scripts/build-server.mjs",
+    "build:arena": "vite build --config vite.arena.config.ts",
     "typecheck": "tsc --noEmit",
     "test": "NODE_OPTIONS='--no-warnings' vitest run",
     "check:rules": "node scripts/check-rules.mjs",

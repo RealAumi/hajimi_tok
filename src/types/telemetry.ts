@@ -535,6 +535,10 @@ export interface FamilyCloudState {
   inviteCode?: string; // 当前家庭组 8 位邀请码（同组成员可见，供拉人入车）
   seatCount?: number; // 家庭组设定总人数（用于平分总池百分比）
   isGroupOwner?: boolean; // 当前用户是否为该家庭组车主
+  arenaOptIn?: boolean; // 是否已开启自愿同步至线上 Token 榜单竞技台（默认 false）
+  arenaAlias?: string; // 榜单竞技台显示花名（留空默认用 SSO 姓名或匿名代号）
+  arenaAnonymous?: boolean; // 是否以匿名花名身份展示在榜单竞技台
+  arenaUrl?: string; // 可选：统一线上竞技台与家庭车看板网址
   error?: string; // 最近一次云端请求错误提示
   groups: Array<{ id: string; name: string; seatCount: number; inviteCode: string; isOwner: boolean }>;
 }

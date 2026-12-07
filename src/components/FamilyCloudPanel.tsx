@@ -1,14 +1,15 @@
 /**
- * Input: FamilyCloudState、FamilyDashboardPayload 类型与 Radix Button/Input 原语。
- * Output: 导出 FamilyCloudSetupForm 与 FamilyCloudPanel，承载通用 Supabase/BaaS 服务连接、OAuth/SSO/邮箱登录、8 位邀请码建组/入组与组内席位管理。
+ * Input: FamilyCloudState、FamilyDashboardPayload 类型与 Radix Button/Input/Switch 原语。
+ * Output: 导出 FamilyCloudSetupForm 与 FamilyCloudPanel，承载通用 Supabase/BaaS 服务连接、OAuth/SSO/邮箱登录、8 位邀请码建组/入组、组内席位管理与自愿上榜「Token 榜单竞技台」开关。
  * Pos: 家庭拼车弹窗云端同步面板子组件（src/components/FamilyCloudPanel.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { useState } from "react";
-import { Check, Cloud, Copy, LogIn, LogOut, RefreshCw } from "lucide-react";
+import { Check, Cloud, Copy, ExternalLink, LogIn, LogOut, RefreshCw, Trophy } from "lucide-react";
 import type { FamilyCloudState, FamilyDashboardPayload } from "@/types/telemetry";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
 
 export interface FamilyCloudSetupFormProps {
   cloud?: FamilyCloudState;
@@ -83,6 +84,72 @@ export function FamilyCloudPanel({ cloud, data, busy, onCall, onClose }: FamilyC
   const [copied, setCopied] = useState(false);
   const [confirmLeave, setConfirmLeave] = useState(false);
   const [showSetup, setShowSetup] = useState(false);
+  const [arenaAnon, setArenaAnon] = useState(Boolean(cloud.arenaAnonymous));
+  const [arenaAlias, setArenaAlias] = useState(cloud.arenaAlias || "");
+
+  const renderArenaOptInCard = () => {
+    const optIn = Boolean(cloud.arenaOptIn);
+    const submitArena = (nextOptIn: boolean, nextAnon = arenaAnon, nextAlias = arenaAlias) =>
+      void onCall(
+        "/api/family/cloud/arena",
+        { optIn: nextOptIn, anonymous: nextAnon, alias: nextAlias.trim() },
+        nextOptIn ? "已开启并同步周期汇总至 Token 榜单竞技台。" : "已关闭并从榜单竞技台撤下记录。"
+      );
+
+    return (
+      <div className="space-y-2 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-surface-elevated)]/35 p-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--theme-text)]">
+            <Trophy className="size-3.5 text-amber-500" />
+            <span>同步到 Token 榜单竞技台</span>
+            {cloud.arenaUrl && (
+              <a href={cloud.arenaUrl} target="_blank" rel="noreferrer" className="ml-1 inline-flex items-center gap-0.5 text-[11px] font-normal text-[var(--theme-accent)] hover:underline">
+                打开榜单
+                <ExternalLink className="size-2.5" />
+              </a>
+            )}
+          </div>
+          <Switch disabled={busy} checked={optIn} onCheckedChange={(checked) => submitArena(checked)} aria-label="同步到 Token 榜单竞技台" />
+        </div>
+        <p className="text-[11px] text-[var(--theme-text-muted)]">
+          默认不上榜；开启后仅上传脱敏周期总值（Token、缓存率、TPS），与家庭车数据隔离。
+        </p>
+        {optIn && (
+          <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+            <div className="inline-flex rounded-lg border border-[var(--theme-border)] bg-[var(--theme-surface)] p-0.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => { setArenaAnon(false); setArenaAlias(""); submitArena(true, false, ""); }}
+                className={`cursor-pointer rounded-md px-2 py-0.5 ${!arenaAnon ? "bg-[var(--theme-accent)] text-white" : "text-[var(--theme-text-secondary)]"}`}
+              >
+                SSO 实名
+              </button>
+              <button
+                type="button"
+                onClick={() => { setArenaAnon(true); }}
+                className={`cursor-pointer rounded-md px-2 py-0.5 ${arenaAnon ? "bg-[var(--theme-accent)] text-white" : "text-[var(--theme-text-secondary)]"}`}
+              >
+                匿名/花名
+              </button>
+            </div>
+            {arenaAnon && (
+              <>
+                <Input
+                  value={arenaAlias}
+                  onChange={(e) => setArenaAlias(e.target.value)}
+                  placeholder="留空自动分配匿名代号"
+                  className="h-7 min-w-0 flex-1 text-xs"
+                />
+                <Button type="button" size="xs" disabled={busy} onClick={() => submitArena(true, true, arenaAlias)} className="h-7 px-2.5 text-xs">
+                  保存
+                </Button>
+              </>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
 
   const handleOAuthLogin = () => {
     if (!cloud.url || !cloud.authProvider || typeof window === "undefined") return;
@@ -184,6 +251,8 @@ export function FamilyCloudPanel({ cloud, data, busy, onCall, onClose }: FamilyC
             </Button>
           </div>
         </div>
+
+        {renderArenaOptInCard()}
       </div>
     );
   }
@@ -258,6 +327,8 @@ export function FamilyCloudPanel({ cloud, data, busy, onCall, onClose }: FamilyC
           <p className="pt-1 text-[11px] text-[var(--theme-text-muted)]">尚有 {emptySeats} 个空席位，成员复制上方邀请码即可加入。</p>
         )}
       </div>
+
+      {renderArenaOptInCard()}
 
       <div className="flex items-center justify-between pt-1">
         <button
