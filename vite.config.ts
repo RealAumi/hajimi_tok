@@ -41,6 +41,7 @@ function virtualTailwindPlugin(): Plugin {
 }
 
 export default defineConfig({
+  base: process.env.PUBLIC_PATH || "/",
   plugins: [virtualTailwindPlugin(), tailwindcss(), react()],
   resolve: {
     alias: {
