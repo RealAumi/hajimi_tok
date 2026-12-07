@@ -146,11 +146,12 @@ export function createTelemetryService(
       const cycleMode: QuotaCycleMode = options.cycle ?? "all";
       const q = options.search?.trim().toLowerCase() || "";
       const modelQuery = options.model?.trim() || "";
+      const peerFilter = options.peer?.trim() || "";
       const liveQuotaSig = syncLiveResets(nowMs, allDetails);
       const registeredResets = resetStore ? resetStore.list() : [];
       const resetsSig = registeredResets.map((r) => `${r.timestamp}:${r.pool}`).join(",");
       const cacheKey = JSON.stringify([
-        cycleMode, options.days ?? 0, options.workspace ?? "", modelQuery, q, includeArchived,
+        cycleMode, options.days ?? 0, options.workspace ?? "", modelQuery, peerFilter, q, includeArchived,
         options.nodeLimit ?? -1, options.nowMs ?? 0, resetsSig, liveQuotaSig,
         options.poolWindowsOverride ?? null, options.perSourceWindowOverride ?? null,
       ]);
@@ -183,6 +184,8 @@ export function createTelemetryService(
 
       const baseFiltered = allDetails.filter((c) => {
         if (!includeArchived && c.archived) return false;
+        if (peerFilter === "local" && c.peerId) return false;
+        if (peerFilter && peerFilter !== "local" && c.peerId !== peerFilter) return false;
         if (options.workspace && c.workspaceName !== options.workspace && c.workspacePath !== options.workspace) return false;
         if (q) {
           const hay = `${c.title} ${c.firstPromptPreview} ${c.conversationId} ${c.workspaceName}`.toLowerCase();
@@ -405,7 +408,7 @@ export function createTelemetryService(
       const avgOutputTps = timedLatMs > 0 ? Number((timedOut / (timedLatMs / 1000)).toFixed(1)) : 0;
       const avgStreamingTps =
         streamMs > 0 ? Number((streamOut / (streamMs / 1000)).toFixed(1)) : avgOutputTps;
-      const hasAnyPeer = peerTotalTokens > 0 || allDetails.some((c) => Boolean(c.peerId));
+      const hasAnyPeer = !peerFilter && (peerTotalTokens > 0 || allDetails.some((c) => Boolean(c.peerId)));
       const totals: GlobalKpiTotals = {
         conversationCount: filtered.length, subagentCount, callCount,
         inputTokens, cacheReadTokens, outputTokens, thinkingTokens, responseTokens, totalTokens,
@@ -574,13 +577,37 @@ export function createTelemetryService(
         quotaWindow.windowEnd
           ? computePrevCycleComparison(baseFiltered, modelQuery, totals, quotaWindow.windowStart, quotaWindow.windowEnd)
           : undefined;
+      let finalQuotaWindow = quotaWindow;
+      if (peerFilter && quotaWindow) {
+        const a7End = quotaWindow.active7dResetsAt ? Date.parse(quotaWindow.active7dResetsAt) : NaN;
+        const a7Start = Number.isFinite(a7End) ? a7End - 7 * 86_400_000 : NaN;
+        const a5End = quotaWindow.active5hResetsAt ? Date.parse(quotaWindow.active5hResetsAt) : NaN;
+        const a5Start = Number.isFinite(a5End) ? a5End - 5 * 3_600_000 : NaN;
+        let p7 = 0;
+        let p5 = 0;
+        for (const c of baseFiltered) {
+          const tsList = getStepsTimestampMs(c.steps);
+          for (let i = 0; i < c.steps.length; i++) {
+            const st = c.steps[i];
+            if (modelQuery && !matchesModelQuery(st.modelName, st.modelId, modelQuery)) continue;
+            const t = tsList[i];
+            if (Number.isFinite(a7Start) && t >= a7Start && t < a7End) p7 += st.totalTokens;
+            if (Number.isFinite(a5Start) && t >= a5Start && t < a5End) p5 += st.totalTokens;
+          }
+        }
+        finalQuotaWindow = {
+          ...quotaWindow,
+          ...(Number.isFinite(a7Start) ? { active7dTokens: p7 } : {}),
+          ...(Number.isFinite(a5Start) ? { active5hTokens: p5 } : {}),
+        };
+      }
       const payload: DashboardSummaryPayload = {
         health,
         totals,
         ...(prevCycleComparison ? { prevCycleComparison } : {}),
         lifetimeTotalTokens: allTotalTok,
         ...(allPeerTok > 0 ? { lifetimeBreakdown: { localTokens: Math.max(0, allTotalTok - allPeerTok), peerTokens: allPeerTok } } : {}),
-        quotaWindow,
+        quotaWindow: finalQuotaWindow,
         callTimeline,
         dailyTrend: [...dayMap.values()]
           .map((b) => ({
@@ -594,7 +621,7 @@ export function createTelemetryService(
         availableWorkspaces: [...wsSet].sort(),
         availableModels: [...modelSet].sort(),
         cacheTtl: aggregateCacheTtlObservations(allTtlObs, true),
-        ...(Object.keys(liveQuota).length > 0 ? { liveQuota } : {}),
+        ...(!peerFilter && Object.keys(liveQuota).length > 0 ? { liveQuota } : {}),
       };
       if (summaryCache.size >= SUMMARY_CACHE_MAX) {
         const oldestKey = summaryCache.keys().next().value;

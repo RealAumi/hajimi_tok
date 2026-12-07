@@ -12,6 +12,8 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import zlib from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
+import { createTelemetryService } from "../server/aggregator";
+import { parseSummaryQuery } from "../server/app";
 import {
   buildSummaryQueryString,
   clearPersistentSummaryCache,
@@ -465,5 +467,189 @@ describe("frontend summaryCache persistent storage and prefetch coalescing", () 
     // 401 cleanup wipes persisted history cache
     await clearPersistentSummaryCache();
     expect(stores.has(HISTORY_CACHE_NAME)).toBe(false);
+  });
+});
+
+describe("per-peer isolated view (local aggregator + remote-board server)", () => {
+  const procs: ChildProcess[] = [];
+  const tmpDirs: string[] = [];
+
+  afterEach(() => {
+    for (const p of procs.splice(0)) p.kill("SIGTERM");
+    for (const d of tmpDirs.splice(0)) fs.rmSync(d, { recursive: true, force: true });
+  });
+
+  it("filters local summary by peerId without mutating cycle window or leaking redundant split", () => {
+    expect(parseSummaryQuery(new URL("http://127.0.0.1:4318/api/summary?cycle=7d&peer=office-mac")).peer).toBe("office-mac");
+    expect(parseSummaryQuery(new URL("http://127.0.0.1:4318/api/summary?cycle=7d&peer=all")).peer).toBeUndefined();
+
+    const nowMs = Date.parse("2026-12-07T15:00:00.000Z");
+    const mkStep = (ts: string, tok: number, out: number) => ({
+      callIndex: 0, stepIndex: 1, timestamp: ts, modelName: "Gemini 4 Neon", modelId: "MODEL_PLACEHOLDER_M26",
+      inputTokens: tok - out, cacheReadTokens: 0, outputTokens: out, thinkingTokens: 0, responseTokens: out,
+      totalTokens: tok, contextUsed: tok - out, contextLimit: 1_000_000, cacheHitRate: 0,
+      estimatedCostUsd: tok / 1e6, cacheSavedUsd: 0, latencyMs: 2000, ttftMs: 200, outputTps: out / 2, streamingTps: out / 2,
+      dataSource: "hybrid" as const, toolNames: [],
+    });
+    const mkConv = (id: string, ts: string, tok: number, peerId?: string) => ({
+      conversationId: id, title: id, firstPromptPreview: "", workspaceUri: "", workspaceName: peerId || "local",
+      workspacePath: "", parentConversationId: "", nestingDepth: 0, agentName: "", archived: false, status: "IDLE",
+      createdAt: ts, lastModifiedAt: ts, models: ["Gemini 4 Neon"], primaryModel: "Gemini 4 Neon",
+      callCount: 1, stepCount: 1, subagentCount: 0, inputTokens: tok - 100, cacheReadTokens: 0, outputTokens: 100, thinkingTokens: 0,
+      responseTokens: 100, totalTokens: tok, cacheHitRate: 0, peakContextUsed: tok - 100, latestContextUsed: tok - 100,
+      contextLimit: 1_000_000, totalLatencyMs: 2000, estimatedCostUsd: tok / 1e6, cacheSavedUsd: 0,
+      steps: [mkStep(ts, tok, 100)], toolUsageCounts: {}, ...(peerId ? { peerId } : {}),
+    });
+
+    const svc = createTelemetryService(undefined, undefined, {
+      isolated: true,
+      scanner: {
+        scan: () => ({
+          version: 1,
+          health: {
+            dataDir: "test", exists: true, summaryDbAvailable: true, conversationDbCount: 3, transcriptCount: 3,
+            scanDurationMs: 1, scannedAt: "2026-12-07T15:00:00.000Z", sqliteReadMode: "wal-readonly" as const, warnings: [],
+          },
+          conversations: [
+            mkConv("c-local", "2026-12-07T10:30:00.000Z", 10_000),
+            mkConv("c-mac", "2026-12-07T11:00:00.000Z", 20_000, "office-mac"),
+            mkConv("c-win", "2026-12-07T12:00:00.000Z", 5_000, "peer-2"),
+          ],
+        }),
+      },
+    });
+
+    const all = svc.getSummary({ cycle: "7d", nowMs });
+    expect(all.totals.totalTokens).toBe(35_000);
+    expect(all.totals.peerTotalTokens).toBe(25_000);
+
+    const macOnly = svc.getSummary({ cycle: "7d", peer: "office-mac", nowMs });
+    expect(macOnly.totals.totalTokens).toBe(20_000);
+    expect(macOnly.conversations.map((c) => c.conversationId)).toEqual(["c-mac"]);
+    expect(macOnly.totals.peerTotalTokens).toBeUndefined();
+    expect(macOnly.quotaWindow?.active7dTokens).toBe(20_000);
+    expect(macOnly.quotaWindow?.active5hTokens).toBe(20_000);
+
+    const winOnly = svc.getSummary({ cycle: "7d", peer: "peer-2", nowMs });
+    expect(winOnly.totals.totalTokens).toBe(5_000);
+    expect(winOnly.conversations.map((c) => c.conversationId)).toEqual(["c-win"]);
+  });
+
+  it("isolates a single peer on remote-board server with exact TPS, totals, and full peerStatuses preserved", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mitok-peer-scope-"));
+    tmpDirs.push(dir);
+    const distDir = path.join(dir, "dist");
+    fs.mkdirSync(distDir, { recursive: true });
+    fs.writeFileSync(path.join(distDir, "index.html"), "<!doctype html><title>MiTok</title><body></body>");
+    const port = await getFreePort();
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const child = spawn(process.execPath, [path.resolve("deploy/remote-board/server.mjs")], {
+      env: {
+        ...process.env,
+        PORT: String(port),
+        HOST: "127.0.0.1",
+        VIEW_PASSWORD: "peer-scope-pass",
+        PUSH_TOKEN: "peer-scope-push",
+        DIST_DIR: distDir,
+        SNAPSHOT_FILE: path.join(dir, "snapshot.json.gz"),
+      },
+      stdio: "ignore",
+    });
+    procs.push(child);
+    await waitHealthz(baseUrl);
+
+    const fullPayload = {
+      mode: "full",
+      schemaVersion: 2,
+      revision: "rev-p1",
+      syncedAt: "2026-12-07T15:00:00.000Z",
+      sources: [{ id: "t3:minyi_anti", label: "Main", kind: "t3", accountKey: "acct-shared" }],
+      sourcesByFilter: {},
+      resets: { all: { resets: [] } },
+      calibrations: { all: { calibrations: {}, initialized: true } },
+      health: { all: { dataDir: "", exists: true } },
+      summaries: {
+        "all|7d|": {
+          ...makeMinimalSummary("7d", 100_000, "2026-12-06T00:46:14.000Z", "2026-12-13T00:46:14.000Z"),
+          availableModels: ["Gemini 4 Neon", "Claude Opus 4.6"],
+          sources: [{ id: "t3:minyi_anti", label: "Main", kind: "t3", accountKey: "acct-shared" }],
+        },
+      },
+    };
+    const pSnap = await fetch(`${baseUrl}/api/push`, {
+      method: "POST",
+      headers: { "X-Push-Token": "peer-scope-push", "Content-Type": "application/json", "Content-Encoding": "gzip" },
+      body: zlib.gzipSync(JSON.stringify(fullPayload)),
+    });
+    expect(pSnap.status).toBe(200);
+
+    const pushPeer = async (peerId: string, label: string, convId: string, tok: number, out: number, latMs: number) => {
+      const res = await fetch(`${baseUrl}/api/peer-ledger`, {
+        method: "POST",
+        headers: { "X-Push-Token": "peer-scope-push", "Content-Type": "application/json" },
+        body: JSON.stringify({
+          peerId,
+          label,
+          revision: `r-${peerId}`,
+          syncedAt: "2026-12-07T15:00:00.000Z",
+          accounts: [
+            {
+              sourceId: "native",
+              label,
+              accountKey: "acct-shared",
+              conversations: [
+                {
+                  conversationId: convId,
+                  title: `${label} 会话`,
+                  primaryModel: "Gemini 4 Neon",
+                  lastModifiedAt: "2026-12-07T12:00:00.000Z",
+                  steps: [
+                    {
+                      callIndex: 0,
+                      timestamp: "2026-12-07T12:00:00.000Z",
+                      modelName: "Gemini 4 Neon",
+                      inputTokens: tok - out,
+                      cacheReadTokens: 0,
+                      outputTokens: out,
+                      totalTokens: tok,
+                      estimatedCostUsd: 1.5,
+                      latencyMs: latMs,
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        }),
+      });
+      expect(res.status).toBe(200);
+    };
+    await pushPeer("office-mac", "公司 Mac", "conv-mac", 60_000, 300, 3000);
+    await pushPeer("peer-2", "副机 windows", "conv-win", 15_000, 120, 2000);
+
+    const login = await fetch(`${baseUrl}/api/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password: "peer-scope-pass" }),
+    });
+    const cookie = (login.headers.get("set-cookie") || "").split(";")[0];
+
+    const rMac = await fetch(`${baseUrl}/api/summary?source=t3%3Aminyi_anti&cycle=7d&peer=office-mac`, { headers: { Cookie: cookie } });
+    expect(rMac.status).toBe(200);
+    const macBody = (await rMac.json()) as DashboardSummaryPayload;
+    expect(macBody.totals.totalTokens).toBe(60_000);
+    expect(macBody.totals.avgOutputTps).toBe(100);
+    expect(macBody.totals.peerTotalTokens).toBeUndefined();
+    expect(macBody.conversations.map((c) => c.conversationId)).toEqual(["conv-mac"]);
+    expect(macBody.peerStatuses?.map((p) => p.peerId)).toEqual(["office-mac", "peer-2"]);
+    expect(macBody.availableModels).toContain("Claude Opus 4.6");
+
+    const rWin = await fetch(`${baseUrl}/api/summary?source=t3%3Aminyi_anti&cycle=7d&peer=peer-2`, { headers: { Cookie: cookie } });
+    expect(rWin.status).toBe(200);
+    const winBody = (await rWin.json()) as DashboardSummaryPayload;
+    expect(winBody.totals.totalTokens).toBe(15_000);
+    expect(winBody.totals.avgOutputTps).toBe(60);
+    expect(winBody.conversations.map((c) => c.conversationId)).toEqual(["conv-win"]);
+    expect(rWin.headers.get("etag")).not.toBe(rMac.headers.get("etag"));
   });
 });

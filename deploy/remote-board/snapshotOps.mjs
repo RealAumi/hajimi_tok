@@ -1,7 +1,7 @@
 /**
  * Input: Node 22 内置 crypto、主快照视图对象、增量补丁 payload、副机账本状态、筛选参数与目标会话 ID。
- * Output: 导出 formatBeijingTime、applyViewPatch、applyDeltaSnapshot、applySyncLabel、stampFullViewRevs、parseSealedWindowBounds、resolveSummaryViewKey、getPeerConvIndex、filterSummaryInMemory、buildRemotePeerSyncStatuses 与 buildSyntheticConversationDetail。
- * Pos: 远程只读镜像的纯函数快照增量合并、单视图指纹、副机步时间戳预索引、内存筛选、副机健康状态汇总与合成详情模块（deploy/remote-board/snapshotOps.mjs）。
+ * Output: 导出 formatBeijingTime、applyViewPatch、applyDeltaSnapshot、applySyncLabel、stampFullViewRevs、parseSealedWindowBounds、resolveSummaryViewKey、getPeerConvIndex、buildPeerScopedViewShell、finalizePeerScopedView、filterSummaryInMemory、buildRemotePeerSyncStatuses 与 buildSyntheticConversationDetail。
+ * Pos: 远程只读镜像的纯函数快照增量合并、单视图指纹、副机步时间戳预索引、单副机视图壳构造、内存筛选、副机健康状态汇总与合成详情模块（deploy/remote-board/snapshotOps.mjs）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import crypto from "node:crypto";
@@ -77,6 +77,58 @@ export function getPeerConvIndex(conv) {
   const idx = { minTs, maxTs, steps };
   peerConvIndexCache.set(conv, idx);
   return idx;
+}
+
+/** 构造单台副机独立视角空壳：保留宿主权威周期边界、可用模型池与全机成就累计，清零统计数组等待单副机账本直合 */
+export function buildPeerScopedViewShell(templateView, filterSources, syncLabel) {
+  const qw = templateView?.quotaWindow
+    ? { ...templateView.quotaWindow, active5hTokens: 0, active7dTokens: 0 }
+    : undefined;
+  const out = {
+    ...templateView,
+    health: { ...(templateView?.health || {}), dataDir: syncLabel },
+    ...(qw ? { quotaWindow: qw } : {}),
+    totals: {
+      conversationCount: 0, subagentCount: 0, callCount: 0,
+      inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, thinkingTokens: 0, responseTokens: 0, totalTokens: 0,
+      cacheHitRate: 0, avgLatencyMs: 0, avgTtftMs: 0, avgOutputTps: 0, avgStreamingTps: 0,
+      estimatedCostUsd: 0, cacheSavedUsd: 0, todayTotalTokens: 0, todayEstimatedCostUsd: 0,
+    },
+    callTimeline: [], dailyTrend: [], byModel: [], byWorkspace: [], conversations: [],
+    availableWorkspaces: [],
+    availableModels: Array.isArray(templateView?.availableModels) ? [...templateView.availableModels] : [],
+    sources: Array.isArray(filterSources) ? filterSources : (templateView?.sources || []),
+  };
+  delete out.liveQuota;
+  delete out.prevCycleComparison;
+  delete out.cacheTtl;
+  return out;
+}
+
+/** 收尾单台副机直合视图：按会话与时间线回填平均耗时/输出 TPS，并剥离单机冗余的本机/远端拆分与整池 liveQuota */
+export function finalizePeerScopedView(merged) {
+  if (!merged || typeof merged !== "object") return merged;
+  let latSum = 0;
+  let outSum = 0;
+  let callSum = 0;
+  for (const c of merged.conversations || []) {
+    const lat = Number(c?.totalLatencyMs) || 0;
+    const out = Number(c?.outputTokens) || 0;
+    const calls = Number(c?.callCount) || 0;
+    if (lat > 0 && out > 0) {
+      latSum += lat;
+      outSum += out;
+    }
+    callSum += calls;
+  }
+  const avgOutputTps = latSum > 0 ? Number((outSum / (latSum / 1000)).toFixed(1)) : 0;
+  const avgLatencyMs = callSum > 0 && latSum > 0 ? Math.round(latSum / callSum) : 0;
+  const nextTotals = { ...(merged.totals || {}), avgLatencyMs, avgOutputTps, avgStreamingTps: avgOutputTps };
+  delete nextTotals.localTotalTokens;
+  delete nextTotals.peerTotalTokens;
+  const out = { ...merged, totals: nextTotals };
+  delete out.liveQuota;
+  return out;
 }
 
 /** 将 ISO 时间格式化为北京时间 HH:mm:ss */

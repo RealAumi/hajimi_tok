@@ -21,7 +21,7 @@ import {
 import { buildModelShortcuts, type ModelShortcutItem } from "@/lib/models";
 export { buildModelShortcuts, type ModelShortcutItem };
 import { bindPageResumeLifecycle, fetchWithRetry, isSilentFetchAbort } from "@/lib/resilientFetch";
-import { buildSummaryQueryString, clearPersistentSummaryCache, createSummaryViewCache, isSealedHistoricalCycle, pickPrefetchHistoryCycles, writePersistentSummary } from "@/lib/summaryCache";
+import { buildSummaryQueryString, clearPersistentSummaryCache, createSummaryViewCache, isSealedHistoricalCycle, pickPrefetchHistoryCycles, resolveCycleSelectLabels, writePersistentSummary } from "@/lib/summaryCache";
 import { useDashboardAvatarMilestone } from "@/lib/avatarMilestones";
 import { useThemeState } from "@/lib/theme";
 import { BrandLogo } from "@/components/BrandLogo";
@@ -125,6 +125,8 @@ export function App() {
   );
   const [selectedSource, setSelectedSource] = useState<string>(initViewPrefs.selectedSource ?? "all");
   const [appliedSource, setAppliedSource] = useState<string>(initViewPrefs.selectedSource ?? "all");
+  const [selectedPeer, setSelectedPeer] = useState<string>("");
+  const [appliedPeer, setAppliedPeer] = useState<string>("");
   const [cycle, setCycle] = useState<QuotaCycleMode>(resolveInitialCycle);
   const [selectedWorkspace, setSelectedWorkspace] = useState<string>(initViewPrefs.selectedWorkspace ?? "");
   const [appliedWorkspace, setAppliedWorkspace] = useState<string>(initViewPrefs.selectedWorkspace ?? "");
@@ -189,18 +191,19 @@ export function App() {
   const applyViewData = useCallback(
     (data: DashboardSummaryPayload, syncSource = false) => {
       const resolvedSource = data.activeSource ?? selectedSource;
+      const peerMissing = Boolean(selectedPeer && (!data.peerStatuses || !data.peerStatuses.some((p) => p.peerId === selectedPeer)));
       startTransition(() => {
         setSummary(data);
         setAppliedSource(resolvedSource);
-        if (syncSource && data.activeSource && data.activeSource !== selectedSource) {
-          setSelectedSource(data.activeSource);
-        }
+        if (syncSource && data.activeSource && data.activeSource !== selectedSource) setSelectedSource(data.activeSource);
+        if (syncSource && peerMissing) setSelectedPeer("");
+        setAppliedPeer(peerMissing ? "" : selectedPeer);
         setAppliedModel(selectedModel);
         setAppliedWorkspace(selectedWorkspace);
       });
       return resolvedSource;
     },
-    [selectedSource, selectedModel, selectedWorkspace]
+    [selectedSource, selectedPeer, selectedModel, selectedWorkspace]
   );
 
   /**
@@ -210,8 +213,8 @@ export function App() {
   const fetchSummary = useCallback(
     async (forceRefresh = false) => {
       const cache = viewCacheRef.current!;
-      const cacheKey = `${selectedSource}|${cycle}|${selectedWorkspace}|${selectedModel}|${nodeLimitParam}`;
-      const sealed = isSealedHistoricalCycle(cycle);
+      const cacheKey = `${selectedSource}|${selectedPeer}|${cycle}|${selectedWorkspace}|${selectedModel}|${nodeLimitParam}`;
+      const sealed = !selectedPeer && isSealedHistoricalCycle(cycle);
       let hit = !forceRefresh ? cache.get(cacheKey) : null;
       if (hit) {
         setIsSwitching(false);
@@ -250,6 +253,7 @@ export function App() {
 
         const qs = buildSummaryQueryString({
           source: selectedSource,
+          peer: selectedPeer,
           cycle,
           workspace: selectedWorkspace,
           model: selectedModel,
@@ -292,11 +296,13 @@ export function App() {
         cache.put(cacheKey, data, nextEtag);
         if (sealed) void writePersistentSummary(cacheKey, data, nextEtag);
         const resolvedSource = applyViewData(data, true);
-        const bootKeep = chartWindowRef.current === "60" ? 60 : chartWindowRef.current === "150" ? 150 : 300;
-        writeStoredJson("agy_dashboard_boot_snap_v1", {
-          key: `${resolvedSource}|${cycle}|${selectedWorkspace}|${selectedModel}`,
-          data: { ...data, callTimeline: data.callTimeline.slice(-bootKeep), conversations: data.conversations.slice(0, 30) },
-        });
+        if (!selectedPeer) {
+          const bootKeep = chartWindowRef.current === "60" ? 60 : chartWindowRef.current === "150" ? 150 : 300;
+          writeStoredJson("agy_dashboard_boot_snap_v1", {
+            key: `${resolvedSource}|${cycle}|${selectedWorkspace}|${selectedModel}`,
+            data: { ...data, callTimeline: data.callTimeline.slice(-bootKeep), conversations: data.conversations.slice(0, 30) },
+          });
+        }
         setError(null);
       } catch (err) {
         if (isSilentFetchAbort(err, controller.signal)) return;
@@ -309,7 +315,7 @@ export function App() {
         }
       }
     },
-    [selectedSource, cycle, selectedWorkspace, selectedModel, nodeLimitParam, applyViewData]
+    [selectedSource, selectedPeer, cycle, selectedWorkspace, selectedModel, nodeLimitParam, applyViewData]
   );
 
   // 打开周期下拉瞬间并发预热近期 2 个历史周期（移动端/桌面端均生效，利用选周停顿隐藏跨洋 RTT）
@@ -319,11 +325,11 @@ export function App() {
       const cache = viewCacheRef.current!;
       const saveData = Boolean((navigator as { connection?: { saveData?: boolean } }).connection?.saveData);
       for (const targetCycle of pickPrefetchHistoryCycles(summaryRef.current?.quotaWindow?.available7dCycles, cycle, 2)) {
-        const key = `${selectedSource}|${targetCycle}|${selectedWorkspace}|${selectedModel}|${nodeLimitParam}`;
-        cache.prefetch(key, { source: selectedSource, cycle: targetCycle, workspace: selectedWorkspace, model: selectedModel, nodeLimit: nodeLimitParam }, !saveData);
+        const key = `${selectedSource}|${selectedPeer}|${targetCycle}|${selectedWorkspace}|${selectedModel}|${nodeLimitParam}`;
+        cache.prefetch(key, { source: selectedSource, peer: selectedPeer, cycle: targetCycle, workspace: selectedWorkspace, model: selectedModel, nodeLimit: nodeLimitParam }, !saveData);
       }
     },
-    [selectedSource, cycle, selectedWorkspace, selectedModel, nodeLimitParam]
+    [selectedSource, selectedPeer, cycle, selectedWorkspace, selectedModel, nodeLimitParam]
   );
 
   // live-quota.json 已纳入服务端 summaryCache 指纹键，刷新配额无需 refresh=1 清空 500+ 历史会话缓存
@@ -351,22 +357,22 @@ export function App() {
     const saveData = Boolean((navigator as { connection?: { saveData?: boolean } }).connection?.saveData);
     if (isCalendarRoute || !hasSummary || window.innerWidth < 640 || saveData) return;
     const targets = ["", "pool:claude", "pool:gemini"].filter(
-      (m) => m !== selectedModel && !cache.has(`${selectedSource}|${cycle}|${selectedWorkspace}|${m}|${nodeLimitParam}`)
+      (m) => m !== selectedModel && !cache.has(`${selectedSource}|${selectedPeer}|${cycle}|${selectedWorkspace}|${m}|${nodeLimitParam}`)
     );
     if (targets.length === 0) return;
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
       if (document.visibilityState !== "visible") return;
       for (const m of targets) {
-        const key = `${selectedSource}|${cycle}|${selectedWorkspace}|${m}|${nodeLimitParam}`;
-        cache.prefetch(key, { source: selectedSource, cycle, workspace: selectedWorkspace, model: m, nodeLimit: nodeLimitParam }, true, controller.signal);
+        const key = `${selectedSource}|${selectedPeer}|${cycle}|${selectedWorkspace}|${m}|${nodeLimitParam}`;
+        cache.prefetch(key, { source: selectedSource, peer: selectedPeer, cycle, workspace: selectedWorkspace, model: m, nodeLimit: nodeLimitParam }, true, controller.signal);
       }
     }, 450);
     return () => {
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [isCalendarRoute, hasSummary, selectedSource, cycle, selectedWorkspace, selectedModel, nodeLimitParam]);
+  }, [isCalendarRoute, hasSummary, selectedSource, selectedPeer, cycle, selectedWorkspace, selectedModel, nodeLimitParam]);
 
   // 1.3. 根据本机已扫描到的全部模型动态生成顶栏快捷切换按钮（新用 Sonnet 5.5 等会自动长出新按钮）
   const modelShortcuts = useMemo(
@@ -424,6 +430,12 @@ export function App() {
 
   const handleSelectSource = useCallback((nextSource: string) => {
     setSelectedSource(nextSource);
+    setSelectedPeer("");
+    setSelectedWorkspace("");
+  }, []);
+
+  const handleSelectPeer = useCallback((nextPeer: string) => {
+    setSelectedPeer(nextPeer);
     setSelectedWorkspace("");
   }, []);
 
@@ -490,34 +502,8 @@ export function App() {
                 const availableCycles = summary?.quotaWindow?.available7dCycles ?? [];
                 const cycleInOptions =
                   cycle === "all" ||
-                  (availableCycles.length > 0
-                    ? availableCycles.some((opt) => opt.key === cycle)
-                    : cycle === "7d" || cycle === "prev-7d");
-                let fallbackCycleLabel = summary?.quotaWindow?.label || "当前 7d 周周期";
-                if (cycle.startsWith("window:")) {
-                  const [, sStr, eStr] = cycle.split(":");
-                  const sMs = Number(sStr);
-                  const eMs = Number(eStr);
-                  if (Number.isFinite(sMs) && Number.isFinite(eMs)) {
-                    fallbackCycleLabel = `${formatDateTime(new Date(sMs).toISOString()).slice(0, 11)} ~ ${formatDateTime(new Date(eMs).toISOString()).slice(0, 11)}`;
-                  }
-                }
-                let compactCycleLabel =
-                  cycle === "all"
-                    ? "全部周期"
-                    : cycle === "prev-7d"
-                      ? "上一 7d"
-                      : cycle === "7d"
-                        ? "当前 7d"
-                        : fallbackCycleLabel;
-                if (cycle.startsWith("window:")) {
-                  const [, sStr, eStr] = cycle.split(":");
-                  const sMs = Number(sStr);
-                  const eMs = Number(eStr);
-                  if (Number.isFinite(sMs) && Number.isFinite(eMs)) {
-                    compactCycleLabel = `${formatDateTime(new Date(sMs).toISOString()).slice(0, 5)}~${formatDateTime(new Date(eMs).toISOString()).slice(0, 5)}`;
-                  }
-                }
+                  (availableCycles.length > 0 ? availableCycles.some((opt) => opt.key === cycle) : cycle === "7d" || cycle === "prev-7d");
+                const { fallbackCycleLabel, compactCycleLabel } = resolveCycleSelectLabels(cycle, summary?.quotaWindow?.label, formatDateTime);
                 return (
                   <Select value={cycle} onValueChange={(v) => setCycle(v as QuotaCycleMode)} onOpenChange={handleCycleMenuOpenChange}>
                     <SelectTrigger
@@ -682,6 +668,8 @@ export function App() {
                   activeSource={selectedSource}
                   onSelectSource={handleSelectSource}
                   peerStatuses={summary.peerStatuses}
+                  activePeer={selectedPeer}
+                  onSelectPeer={handleSelectPeer}
                 />
               )}
               <FamilyPoolSection family={family} />
@@ -705,7 +693,7 @@ export function App() {
                     : undefined
                 }
                 isWorkspaceFiltered={
-                  Boolean(selectedWorkspace || appliedWorkspace) ||
+                  Boolean(selectedWorkspace || appliedWorkspace || selectedPeer || appliedPeer) ||
                   selectedModel !== appliedModel ||
                   selectedSource !== appliedSource ||
                   Boolean(summary.sources && summary.sources.length > 1 && appliedSource === "all") ||

@@ -1,6 +1,6 @@
 /**
  * Input: DashboardSummaryPayload / QuotaCycleOption 类型与浏览器原生 CacheStorage API。
- * Output: 导出 isSealedHistoricalCycle、buildSummaryQueryString、pickPrefetchHistoryCycles、readPersistentSummary、writePersistentSummary、clearPersistentSummaryCache 与 createSummaryViewCache（内存 LRU + CacheStorage + 预热在途请求合并）。
+ * Output: 导出 isSealedHistoricalCycle、buildSummaryQueryString、resolveCycleSelectLabels、pickPrefetchHistoryCycles、readPersistentSummary、writePersistentSummary、clearPersistentSummaryCache 与 createSummaryViewCache（内存 LRU + CacheStorage + 预热在途请求合并）。
  * Pos: 前端历史周期持久化缓存（Cache API）、查询串构建与下拉预热调度模块（src/lib/summaryCache.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -28,6 +28,7 @@ export function isSealedHistoricalCycle(cycle: string, nowMs = Date.now()): bool
 /** 统一构造 /api/summary 查询串，供主拉取、配额池预热与历史下拉预热共用 */
 export function buildSummaryQueryString(opts: {
   source: string;
+  peer?: string;
   cycle: string;
   workspace: string;
   model: string;
@@ -36,12 +37,36 @@ export function buildSummaryQueryString(opts: {
 }): string {
   const params = new URLSearchParams();
   if (opts.source) params.set("source", opts.source);
+  if (opts.peer) params.set("peer", opts.peer);
   params.set("cycle", opts.cycle);
   if (opts.workspace) params.set("workspace", opts.workspace);
   if (opts.model) params.set("model", opts.model);
   if (opts.nodeLimit) params.set("nodeLimit", opts.nodeLimit);
   if (opts.refresh) params.set("refresh", "1");
   return params.toString();
+}
+
+/** 计算周期下拉框的完整回退文案与移动端紧凑文案 */
+export function resolveCycleSelectLabels(
+  cycle: string,
+  quotaLabel: string | undefined,
+  formatDateTimeFn: (iso: string) => string
+): { fallbackCycleLabel: string; compactCycleLabel: string } {
+  let fallbackCycleLabel = quotaLabel || "当前 7d 周周期";
+  let compactCycleLabel =
+    cycle === "all" ? "全部周期" : cycle === "prev-7d" ? "上一 7d" : cycle === "7d" ? "当前 7d" : fallbackCycleLabel;
+  if (cycle.startsWith("window:")) {
+    const [, sStr, eStr] = cycle.split(":");
+    const sMs = Number(sStr);
+    const eMs = Number(eStr);
+    if (Number.isFinite(sMs) && Number.isFinite(eMs)) {
+      const sFmt = formatDateTimeFn(new Date(sMs).toISOString());
+      const eFmt = formatDateTimeFn(new Date(eMs).toISOString());
+      fallbackCycleLabel = `${sFmt.slice(0, 11)} ~ ${eFmt.slice(0, 11)}`;
+      compactCycleLabel = `${sFmt.slice(0, 5)}~${eFmt.slice(0, 5)}`;
+    }
+  }
+  return { fallbackCycleLabel, compactCycleLabel };
 }
 
 /** 从当前可用 7d 周期列表中挑选最常访问的近期历史周期用于下拉打开时静默预热 */
@@ -177,7 +202,7 @@ export function createSummaryViewCache(maxEntries = 32) {
 
   const prefetch = (
     key: string,
-    opts: { source: string; cycle: string; workspace: string; model: string; nodeLimit: string },
+    opts: { source: string; peer?: string; cycle: string; workspace: string; model: string; nodeLimit: string },
     allowNetwork = true,
     signal?: AbortSignal,
     fetchImpl: typeof fetch = fetch

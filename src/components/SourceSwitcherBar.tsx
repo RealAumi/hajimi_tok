@@ -5,7 +5,7 @@
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { memo } from "react";
-import { CloudDownload, Layers, Monitor, Users } from "lucide-react";
+import { CloudDownload, Layers, Monitor, Users, X } from "lucide-react";
 import type { DataSourceInfo, PeerSyncStatus, SourcePoolQuotaBadge } from "@/types/telemetry";
 import { formatDateTime, formatPercent, formatTokens, formatUsd } from "@/lib/format";
 import { formatPeerAgeShort } from "@/lib/quotaForecast";
@@ -17,6 +17,8 @@ export interface SourceSwitcherBarProps {
   activeSource: string; // 当前选中源 ID（"all" 或具体 sourceId）
   onSelectSource: (sourceId: string) => void; // 切换数据源回调
   peerStatuses?: PeerSyncStatus[]; // 可选：远端副机实时同步健康状态清单
+  activePeer?: string; // 可选：当前单独聚焦查看的远端副机 peerId（空串表示全部设备汇总）
+  onSelectPeer?: (peerId: string) => void; // 可选：点击副机徽标切换单机视角或再次点击返回全部汇总
 }
 
 /** 将周剩余百分比格式化为紧凑文本（整数去 .0，小数保留 1 位） */
@@ -99,8 +101,16 @@ function InlineQuotaBadge({
   );
 }
 
-/** 单个远端副机实时同步健康指示徽标（状态点 + 设备名 + 滞后时长，详情收进 Tooltip） */
-function PeerStatusChip({ peer }: { peer: PeerSyncStatus }) {
+/** 单个远端副机同步健康与单机视角切换徽标（常态线性图标、选中态加粗高亮，再次点击退出单机视角） */
+function PeerStatusChip({
+  peer,
+  active = false,
+  onToggle,
+}: {
+  peer: PeerSyncStatus;
+  active?: boolean;
+  onToggle?: () => void;
+}) {
   const dotCls =
     peer.status === "online"
       ? "bg-emerald-500"
@@ -109,19 +119,43 @@ function PeerStatusChip({ peer }: { peer: PeerSyncStatus }) {
         : "bg-slate-400 dark:bg-slate-500";
   const statusText =
     peer.status === "online" ? "在线" : peer.status === "stale" ? "同步滞后" : "离线";
+  const chipCls = active
+    ? "border-[var(--theme-accent-border)] bg-[var(--theme-accent-soft)] text-[var(--theme-text)] shadow-[0_1px_2px_rgba(0,0,0,0.04)]"
+    : "border-[var(--theme-border)] bg-[var(--theme-surface-solid)] text-[var(--theme-text-secondary)] hover:border-[var(--theme-border-strong)] hover:bg-[var(--theme-surface-elevated)]";
+  const content = (
+    <>
+      <span className={`size-1.5 shrink-0 rounded-full ${dotCls}`} />
+      <CloudDownload
+        className={`size-3 shrink-0 ${active ? "text-[var(--theme-accent-ink)]" : "text-[var(--theme-text-muted)]"}`}
+        strokeWidth={active ? 2.3 : 1.75}
+      />
+      <span className={`max-w-[96px] truncate font-sans text-[11px] ${active ? "font-semibold" : "font-medium"} text-[var(--theme-text)]`}>
+        {peer.label}
+      </span>
+      <span className="shrink-0 text-[10px] text-[var(--theme-text-muted)]">
+        {formatPeerAgeShort(peer.ageMs)}
+      </span>
+      {active && <X className="size-2.5 shrink-0 text-[var(--theme-accent-ink)] opacity-75" strokeWidth={2.2} />}
+    </>
+  );
   return (
     <Tooltip>
       <TooltipTrigger asChild>
-        <span className="inline-flex h-7 max-w-full cursor-default items-center gap-1.5 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-surface-solid)] px-2 font-mono text-[10.5px] text-[var(--theme-text-secondary)] tabular-nums">
-          <span className={`size-1.5 shrink-0 rounded-full ${dotCls}`} />
-          <CloudDownload className="size-3 shrink-0 text-[var(--theme-text-muted)]" strokeWidth={1.8} />
-          <span className="max-w-[96px] truncate font-sans text-[11px] font-medium text-[var(--theme-text)]">
-            {peer.label}
+        {onToggle ? (
+          <button
+            type="button"
+            aria-pressed={active}
+            aria-label={active ? `退出 ${peer.label} 独立视图` : `查看 ${peer.label} 独立数据`}
+            onClick={onToggle}
+            className={`inline-flex h-7 max-w-full cursor-pointer items-center gap-1.5 rounded-lg border px-2 font-mono text-[10.5px] transition-colors tabular-nums ${chipCls}`}
+          >
+            {content}
+          </button>
+        ) : (
+          <span className={`inline-flex h-7 max-w-full cursor-default items-center gap-1.5 rounded-lg border px-2 font-mono text-[10.5px] tabular-nums ${chipCls}`}>
+            {content}
           </span>
-          <span className="shrink-0 text-[10px] text-[var(--theme-text-muted)]">
-            {formatPeerAgeShort(peer.ageMs)}
-          </span>
-        </span>
+        )}
       </TooltipTrigger>
       <TooltipContent className="space-y-1 p-2.5 text-[11px] tabular-nums">
         <div className="flex items-center justify-between gap-4 font-semibold">
@@ -135,6 +169,11 @@ function PeerStatusChip({ peer }: { peer: PeerSyncStatus }) {
           在窗会话 {peer.conversationCount} 条 ·{" "}
           {peer.hasLifetimeBaseline ? "已同步全历史基线" : "待补充全历史基线（副机拉最新代码推一次即可）"}
         </div>
+        {onToggle && (
+          <div className="border-t border-white/15 pt-1 text-[10px] opacity-80">
+            {active ? "当前仅显示该设备 · 再次点击返回全部汇总" : "点击单独查看该设备数据"}
+          </div>
+        )}
       </TooltipContent>
     </Tooltip>
   );
@@ -142,7 +181,7 @@ function PeerStatusChip({ peer }: { peer: PeerSyncStatus }) {
 
 /**
  * 职责：渲染单行高密度的多账号分段切换指令条与副机健康指示器，释放首屏垂直空间。
- * 参数：props — sources 数据源清单、activeSource 当前选中项、onSelectSource 切换回调与可选 peerStatuses 副机状态。
+ * 参数：props — sources 数据源清单、activeSource 当前选中项、onSelectSource 切换回调、可选 peerStatuses 副机状态与 activePeer/onSelectPeer 单机切换回调。
  * 返回值：紧凑单行账号/副机状态条节点（单源且无副机时返回 null）。
  */
 export const SourceSwitcherBar = memo(function SourceSwitcherBar({
@@ -150,10 +189,24 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
   activeSource,
   onSelectSource,
   peerStatuses = [],
+  activePeer = "",
+  onSelectPeer,
 }: SourceSwitcherBarProps) {
   const hasMultiSources = Boolean(sources && sources.length > 1);
   const hasPeers = peerStatuses.length > 0;
   if (!hasMultiSources && !hasPeers) return null;
+  const renderPeerChips = () =>
+    peerStatuses.map((p) => {
+      const isActive = Boolean(activePeer && activePeer === p.peerId);
+      return (
+        <PeerStatusChip
+          key={p.peerId}
+          peer={p}
+          active={isActive}
+          onToggle={onSelectPeer ? () => onSelectPeer(isActive ? "" : p.peerId) : undefined}
+        />
+      );
+    });
 
   if (!hasMultiSources) {
     return (
@@ -161,9 +214,7 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
         aria-label="远端副机同步状态"
         className="flex flex-wrap items-center justify-end gap-1.5"
       >
-        {peerStatuses.map((p) => (
-          <PeerStatusChip key={p.peerId} peer={p} />
-        ))}
+        {renderPeerChips()}
       </section>
     );
   }
@@ -320,9 +371,7 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
       </div>
       {hasPeers && (
         <div className="flex flex-wrap items-center gap-1.5 sm:justify-end">
-          {peerStatuses.map((p) => (
-            <PeerStatusChip key={p.peerId} peer={p} />
-          ))}
+          {renderPeerChips()}
         </div>
       )}
     </section>

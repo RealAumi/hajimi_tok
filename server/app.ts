@@ -267,6 +267,9 @@ export function parseSummaryQuery(url: URL): TelemetryFilterOptions {
   const rawSource = url.searchParams.get("source")?.trim();
   const source = rawSource ? rawSource : undefined;
 
+  const rawPeer = url.searchParams.get("peer")?.trim();
+  const peer = rawPeer && rawPeer.toLowerCase() !== "all" ? rawPeer : undefined;
+
   // 1.2. 解析归档会话开关（默认 true）与强制刷新标志
   const includeArchived = url.searchParams.get("includeArchived") !== "false";
   const rawRefresh = url.searchParams.get("refresh");
@@ -277,6 +280,7 @@ export function parseSummaryQuery(url: URL): TelemetryFilterOptions {
 
   return {
     ...(source ? { source } : {}),
+    ...(peer ? { peer } : {}),
     ...(cycle ? { cycle } : {}),
     days,
     workspace,
@@ -434,7 +438,7 @@ export function createTelemetryHttpServer(
       return fresh;
     }
     const key = JSON.stringify([
-      filters.source || "all", filters.cycle ?? "", filters.days ?? 0, filters.workspace ?? "",
+      filters.source || "all", filters.peer ?? "", filters.cycle ?? "", filters.days ?? 0, filters.workspace ?? "",
       filters.model ?? "", filters.search ?? "", filters.includeArchived !== false, filters.nodeLimit ?? -1,
     ]);
     const now = Date.now();

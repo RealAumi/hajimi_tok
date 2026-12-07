@@ -1,7 +1,7 @@
 若本文件夹结构或内容变化，请更新本文件。
 
 - `modelPools.mjs` / `modelPools.d.mts`｜本地 TS 服务端、Vite 前端与远程零依赖 MJS 合并引擎共用的配额池分类单一真源（含 `orchestrator` 归入 Gemini 池，消除双端漂移）
-- `snapshotOps.mjs`｜纯函数远程快照增量补丁应用、逐视图独立内容指纹（`stampFullViewRevs`）、已封板历史窗口判定与键解析（`parseSealedWindowBounds`/`resolveSummaryViewKey`）、副机步时间戳 WeakMap 预索引（`getPeerConvIndex`）、同步时间标注、副机同步健康状态提取（`buildRemotePeerSyncStatuses`）、内存筛选裁剪与合成单会话详情构造模块
+- `snapshotOps.mjs`｜纯函数远程快照增量补丁应用、逐视图独立内容指纹（`stampFullViewRevs`）、已封板历史窗口判定与键解析（`parseSealedWindowBounds`/`resolveSummaryViewKey`）、副机步时间戳 WeakMap 预索引（`getPeerConvIndex`）、单副机独立视角壳构造与收尾（`buildPeerScopedViewShell`/`finalizePeerScopedView`）、同步时间标注、副机同步健康状态提取（`buildRemotePeerSyncStatuses`）、内存筛选裁剪与合成单会话详情构造模块
 - `server.mjs`｜零外部依赖的 MiTok 远程看板服务端（支持口令门禁、可选 `COOKIE_NAME` / `ADMIN_PASSWORD` 定制与失败退避、静态资源内存 brotli/gzip 预压缩缓存与 `HEAD` 响应、GCS `ifGenerationNotMatch` 304 轻校验续期与已封板历史热复用、解压上限护栏、SW App Shell 秒开、按单视图独立 `viewRev` 生成 ETag 与 LRU 128 槽 `/api/summary` JSON/gzip 缓存、增量快照接收、无凭证远程配额刷新指令队列 `/api/quota/refresh` + `refresh-ack`、多机副机账本云端直合、1~N 人家庭拼车分摊与成员令牌管控及带并发队列与乐观锁的 GCS / 磁盘持久化；直连默认按 socket IP 限流，Caddy/Nginx 反向代理部署需在 `.env.remote` 设置 `TRUST_PROXY=1` 以从 `X-Forwarded-For` 识别真实客户端 IP）
 - `familyCore.mjs`｜家庭拼车共享配额池纯百分比平分与配置校验核心层（成员令牌生成、脱敏、总池百分比自动平分、已校准黑洞反推与重置前余量宽限判定，供远程与本地看板复用）
 - `familyStore.mjs`｜家庭拼车持久化存储（GCS 乐观锁 / VPS 原子落盘）、车主管理口令解锁与成员专属 `mtk_` 令牌隔离拦截层

@@ -527,6 +527,8 @@ describe("core UI components SSR smoke render", () => {
           activeSource="native"
           onSelectSource={() => {}}
           peerStatuses={peerStatuses}
+          activePeer="office-mac"
+          onSelectPeer={() => {}}
         />
         <KpiCards
           totals={sampleTotals()}

@@ -1,7 +1,7 @@
 若本文件夹结构或内容变化，请更新本文件。
 
 - `BrandLogo.tsx`｜MiTok 2D 像素少女明暗双态与全机累计用量 12 档里程碑徽标（日夜装扮自动切换）及 1/2/3 连击极简隐藏彩蛋组件（移动端单行胶囊 30 句短祝福、2 秒自动关闭）
-- `SourceSwitcherBar.tsx`｜紧凑单行分段式多账号切换指令条、悬浮明细、Google / Claude 品牌图标 7d 周剩余配额徽标及远端副机实时同步健康指示器
+- `SourceSwitcherBar.tsx`｜紧凑单行分段式多账号切换指令条、悬浮明细、Google / Claude 品牌图标 7d 周剩余配额徽标及可一键切换单机独立视角的远端副机同步健康指示器
 - `FamilyPoolCard.tsx`｜家庭拼车状态钩子（含 OAuth/SSO `#access_token=` 回调接管）、顶栏入口按钮与纯 7d 总池百分比平分卡片（每人已用总池 `%`、邀请码一键复制、缓存效率、心跳、车主快捷停手及乘客本机单行视图）
 - `FamilyConfigDialog.tsx`｜极简家庭拼车设置弹窗（统一承载云端同步面板与传统 2~6 人均分 7d 总池百分比及远程口令解锁）
 - `FamilyCloudPanel.tsx`｜家庭拼车云端同步子组件（通用 Supabase/BaaS 服务配置、OAuth/SSO/邮箱登录、8 位邀请码建组/入组、组内席位管理与自愿上榜「Token 榜单竞技台」开关）

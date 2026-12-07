@@ -12,7 +12,7 @@ import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { buildEmptyPeerViewShell, createPeerLedgerStore, findPeerConversationDetail, handlePeerLedgerRoute, mergePeerLedgersIntoSources, mergePeerLedgersIntoSummary } from "./peerMerge.mjs";
 import { createAuthLimiter, createWriteQueue, decodeJsonBody, encodeStorageJson, fetchGcsGeneration, gunzipSafe, parseCookies, readBody, readGcsObject, safeDecodeSegment, writeDiskAtomic, writeGcsObject } from "./peerStore.mjs";
-import { applyDeltaSnapshot, applySyncLabel, buildRemotePeerSyncStatuses, buildSyntheticConversationDetail, filterSummaryInMemory, formatBeijingTime, parseSealedWindowBounds, resolveSummaryViewKey, stampFullViewRevs } from "./snapshotOps.mjs";
+import { applyDeltaSnapshot, applySyncLabel, buildPeerScopedViewShell, buildRemotePeerSyncStatuses, buildSyntheticConversationDetail, filterSummaryInMemory, finalizePeerScopedView, formatBeijingTime, parseSealedWindowBounds, resolveSummaryViewKey, stampFullViewRevs } from "./snapshotOps.mjs";
 import { createFamilyStore, handleFamilyRoute } from "./familyStore.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -563,6 +563,8 @@ const server = http.createServer(async (req, res) => {
     if (pathname === "/api/summary" && req.method === "GET") {
       const cycle = (url.searchParams.get("cycle") || "7d").trim() || "7d";
       const model = (url.searchParams.get("model") || "").trim();
+      const rawPeer = (url.searchParams.get("peer") || "").trim();
+      const peerParam = rawPeer && rawPeer.toLowerCase() !== "all" ? rawPeer : "";
       const workspace = (url.searchParams.get("workspace") || "").trim();
       const search = (url.searchParams.get("search") || "").trim();
       const includeArchived = url.searchParams.get("includeArchived") !== "false";
@@ -590,7 +592,7 @@ const server = http.createServer(async (req, res) => {
       const templateBase = snap.summaries[matchedKey];
       const viewRev = snap.viewRevs?.[matchedKey] || snap.revision || snap.syncedAt || "";
       const dayBucket = isSealedHistory ? "sealed" : String(Math.floor((Date.now() + 28_800_000) / 86_400_000));
-      const etagKey = `${matchedKey}|${viewRev}|${snap.sourcesRev || ""}|${peerState?.revision || ""}|${dayBucket}|${sourceParam}|${cycle}|${model}|${workspace}|${search}|${includeArchived}|${rawLimit || ""}`;
+      const etagKey = `${matchedKey}|${viewRev}|${snap.sourcesRev || ""}|${peerState?.revision || ""}|${dayBucket}|${sourceParam}|${peerParam}|${cycle}|${model}|${workspace}|${search}|${includeArchived}|${rawLimit || ""}`;
       const etag = `W/"${crypto.createHash("sha1").update(etagKey).digest("hex").slice(0, 16)}"`;
       if (!forceRefresh && req.headers["if-none-match"] === etag) {
         res.writeHead(304, { ETag: etag, "Cache-Control": "no-store", "X-Hamiji-Build": BUILD_ID });
@@ -604,9 +606,6 @@ const server = http.createServer(async (req, res) => {
         const filterSources =
           (effSource !== "all" ? snap.sourcesByFilter?.[`single|${cycle}|${model}`] || snap.sourcesByFilter?.[`single|${cycle}|`] : null) ||
           snap.sourcesByFilter?.[`${cycle}|${model}`] || snap.sourcesByFilter?.[`${cycle}|`] || snap.sources || templateBase.sources || [];
-        const hydrated = effSource.startsWith("peer:")
-          ? buildEmptyPeerViewShell(templateBase, filterSources, syncLabel, cycle)
-          : { ...templateBase, sources: filterSources, health: { ...(snap.health?.[effSource] || templateBase.health || {}), dataDir: syncLabel } };
         const sourceWindows = {};
         if (effSource === "all" && (cycle === "7d" || cycle === "prev-7d")) {
           for (const s of filterSources) {
@@ -614,7 +613,18 @@ const server = http.createServer(async (req, res) => {
             if (qw?.windowStart && qw?.windowEnd) sourceWindows[s.id] = { startMs: Date.parse(qw.windowStart), endMs: Date.parse(qw.windowEnd) };
           }
         }
-        const merged = mergePeerLedgersIntoSummary(hydrated, peerState, { sourceParam: effSource, model, sourceWindows });
+        let merged;
+        if (peerParam) {
+          const singlePeer = peerState?.peers?.[peerParam];
+          const scopedPeerState = { ...(peerState || {}), peers: singlePeer ? { [peerParam]: singlePeer } : {} };
+          const shell = buildPeerScopedViewShell(templateBase, filterSources, syncLabel);
+          merged = finalizePeerScopedView(mergePeerLedgersIntoSummary(shell, scopedPeerState, { sourceParam: effSource, model, sourceWindows }));
+        } else {
+          const hydrated = effSource.startsWith("peer:")
+            ? buildEmptyPeerViewShell(templateBase, filterSources, syncLabel, cycle)
+            : { ...templateBase, sources: filterSources, health: { ...(snap.health?.[effSource] || templateBase.health || {}), dataDir: syncLabel } };
+          merged = mergePeerLedgersIntoSummary(hydrated, peerState, { sourceParam: effSource, model, sourceWindows });
+        }
         const peerStatuses = buildRemotePeerSyncStatuses(peerState);
         const withPeers = peerStatuses.length > 0 ? { ...merged, peerStatuses } : merged;
         return filterSummaryInMemory(withPeers, workspace, search, includeArchived, nodeLimit);

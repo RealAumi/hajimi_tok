@@ -329,6 +329,7 @@ export interface TelemetryFilterOptions {
   days?: number; // 最近 N 天（CLI 兼容参数，不传或 0 表示全部时间）
   workspace?: string; // 按项目名或路径过滤
   model?: string; // 按模型名或配额池过滤
+  peer?: string; // 可选：仅查看指定远端副机（peerId）或本机（"local"）的独立统计
   search?: string; // 按标题/提示词/会话 ID 模糊搜索
   includeArchived?: boolean; // 是否包含归档会话（默认 true）
   forceRefresh?: boolean; // 是否跳过文件缓存强制重扫
