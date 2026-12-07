@@ -1,7 +1,7 @@
 /**
  * Input: FamilyDashboardPayload、FamilyMemberAction、FamilyMemberSummary 类型、@/lib/format 格式化函数与现有 Radix UI 原语。
- * Output: 导出 buildMemberJoinCommand、useFamilyPoolState、FamilyHeaderButton 与 FamilyPoolCard 紧凑家庭拼车分摊卡片组件（兼容 1 人自用、多人共享总池与乘客本机单行进度视图）。
- * Pos: 主看板顶部家庭拼车 / 共享配额池状态钩子、顶栏按钮与实时分摊卡片（src/components/FamilyPoolCard.tsx）。
+ * Output: 导出 buildMemberJoinCommand、useFamilyPoolState、FamilyHeaderButton、FamilyPoolCard 与 FamilyPoolSection，以纯 7d 总池百分比平分为核心展示家庭拼车分摊进度。
+ * Pos: 主看板顶部家庭拼车状态钩子、顶栏入口按钮与极简百分比分摊卡片（src/components/FamilyPoolCard.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { lazy, memo, Suspense, useCallback, useEffect, useState } from "react";
@@ -12,7 +12,6 @@ import {
   ExternalLink,
   PauseCircle,
   PlayCircle,
-  PlusCircle,
   Settings2,
   ShieldAlert,
   Sparkles,
@@ -28,17 +27,17 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
+const FamilyConfigDialog = lazy(() =>
+  import("@/components/FamilyConfigDialog").then((m) => ({ default: m.FamilyConfigDialog }))
+);
+
 export interface FamilyPoolCardProps {
   data: FamilyDashboardPayload | null;
   onOpenConfig: () => void;
   onQuickAction: (memberId: string, patch: { action?: FamilyMemberAction; bonusPct?: number }) => Promise<void>;
 }
 
-const FamilyConfigDialog = lazy(() =>
-  import("@/components/FamilyConfigDialog").then((m) => ({ default: m.FamilyConfigDialog }))
-);
-
-/** 托管家庭拼车数据拉取、定时同步与快捷操作，保持 App.tsx 精简 */
+/** 托管家庭拼车数据拉取、定时同步与快捷操作 */
 export function useFamilyPoolState(cycle: string, selectedModel: string, active: boolean) {
   const [data, setData] = useState<FamilyDashboardPayload | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
@@ -87,7 +86,7 @@ export const FamilyHeaderButton = memo(function FamilyHeaderButton({
           variant="outline"
           size="xs"
           onClick={onClick}
-          aria-label="家庭拼车与共享配额池设置"
+          aria-label="家庭拼车设置"
           className={`h-7 shrink-0 gap-1 rounded-lg px-2 text-[11px] font-medium tabular-nums sm:h-8 ${
             data.configured
               ? "border-[var(--theme-accent-border)] bg-[var(--theme-accent-soft)] text-[var(--theme-text)]"
@@ -96,23 +95,19 @@ export const FamilyHeaderButton = memo(function FamilyHeaderButton({
         >
           <Users className="size-3.5 shrink-0" />
           <span className="hidden sm:inline">
-            {data.configured ? (data.pool.memberCount === 1 ? "预算" : `家庭车 ${data.pool.memberCount}人`) : "家庭车"}
+            {data.configured ? `家庭车 ${data.pool.memberCount}人` : "家庭车"}
           </span>
         </Button>
       </TooltipTrigger>
       <TooltipContent>
-        {data.configured ? `${data.config.rules.poolName}（点击调整成员与份额）` : "开启 1~N 人家庭拼车分摊与预算提醒"}
+        {data.configured ? `家庭拼车（${data.pool.memberCount} 人共享，点击管理）` : "开启家庭拼车平分 7d 总池"}
       </TooltipContent>
     </Tooltip>
   );
 });
 
-/** 一站式渲染家庭车分摊卡片与按需懒加载配置弹窗，减少 App.tsx 样板 */
-export function FamilyPoolSection({
-  family,
-}: {
-  family: ReturnType<typeof useFamilyPoolState>;
-}) {
+/** 一站式渲染家庭车分摊卡片与按需懒加载配置弹窗 */
+export function FamilyPoolSection({ family }: { family: ReturnType<typeof useFamilyPoolState> }) {
   return (
     <>
       <FamilyPoolCard data={family.data} onOpenConfig={() => family.setDialogOpen(true)} onQuickAction={family.quickAction} />
@@ -150,9 +145,7 @@ function progressTone(status: FamilyMemberSummary["status"], pct: number | null,
   if (status === "paused" || status === "over" || (pct !== null && pct >= limitPct)) {
     return { bar: "bg-rose-500", text: "text-rose-600 dark:text-rose-400" };
   }
-  if (status === "grace") {
-    return { bar: "bg-sky-500", text: "text-sky-600 dark:text-sky-400" };
-  }
+  if (status === "grace") return { bar: "bg-sky-500", text: "text-sky-600 dark:text-sky-400" };
   if (status === "warn" || (pct !== null && pct >= warnPct)) {
     return { bar: "bg-amber-500", text: "text-amber-600 dark:text-amber-400" };
   }
@@ -160,35 +153,14 @@ function progressTone(status: FamilyMemberSummary["status"], pct: number | null,
 }
 
 function statusBadge(status: FamilyMemberSummary["status"]) {
-  if (status === "paused") {
-    return (
-      <Badge variant="outline" className="h-4 border-rose-500/40 bg-rose-500/10 px-1.5 text-[10px] text-rose-700 dark:text-rose-300">
-        已暂停
-      </Badge>
-    );
-  }
-  if (status === "over") {
-    return (
-      <Badge variant="outline" className="h-4 border-rose-500/40 bg-rose-500/10 px-1.5 text-[10px] text-rose-700 dark:text-rose-300">
-        超红线
-      </Badge>
-    );
-  }
-  if (status === "warn") {
-    return (
-      <Badge variant="outline" className="h-4 border-amber-500/40 bg-amber-500/10 px-1.5 text-[10px] text-amber-700 dark:text-amber-300">
-        预警
-      </Badge>
-    );
-  }
-  if (status === "grace") {
-    return (
-      <Badge variant="outline" className="h-4 border-sky-500/40 bg-sky-500/10 px-1.5 text-[10px] text-sky-700 dark:text-sky-300">
-        宽限放开
-      </Badge>
-    );
-  }
-  return null;
+  const map: Record<string, { label: string; cls: string }> = {
+    paused: { label: "已暂停", cls: "border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300" },
+    over: { label: "已超份额", cls: "border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300" },
+    warn: { label: "接近份额", cls: "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300" },
+    grace: { label: "余量放开", cls: "border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300" },
+  };
+  const hit = map[status];
+  return hit ? <Badge variant="outline" className={`h-4 px-1.5 text-[10px] ${hit.cls}`}>{hit.label}</Badge> : null;
 }
 
 export const FamilyPoolCard = memo(function FamilyPoolCard({
@@ -201,18 +173,17 @@ export const FamilyPoolCard = memo(function FamilyPoolCard({
 
   if (!data) return null;
 
-  // 场景 1：本机未配置家庭车，但作为拼车成员拉回了个人预算快照 → 展示紧凑单行个人进度条
+  // 乘客本机视图：展示本人占总池百分比进度条
   if (!data.configured && data.localMemberBudget) {
     const b = data.localMemberBudget;
-    const pct = b.usedPctOfShare;
-    const tone = progressTone(b.status, pct, b.warnPct, b.limitPct);
-    const barWidth = Math.min(100, Math.max(0, pct ?? b.shareOfReportedPct));
+    const tone = progressTone(b.status, b.usedPctOfShare, b.warnPct, b.limitPct);
+    const barWidth = Math.min(100, Math.max(0, b.usedPctOfShare ?? b.shareOfReportedPct));
     const resetHint = formatResetShort(b.resetInHours);
     return (
       <section aria-label="我的家庭拼车配额" className="theme-card rounded-2xl border px-3.5 py-2.5 sm:px-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
-            <Users className="size-3.5 shrink-0 text-[var(--theme-accent)]" />
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <Users className="size-3.5 text-[var(--theme-accent)]" />
             <span className="font-semibold text-[var(--theme-text)]">{b.poolName}</span>
             <span className="text-[var(--theme-text-muted)]">· {b.memberLabel}</span>
             {statusBadge(b.status)}
@@ -223,9 +194,8 @@ export const FamilyPoolCard = memo(function FamilyPoolCard({
             )}
           </div>
           <div className="flex items-center gap-2">
-            <span className={`font-mono text-xs font-semibold tabular-nums ${tone.text}`}>
-              {formatUsd(b.usedCostUsd)}
-              {b.budgetUsd ? ` / ${formatUsd(b.budgetUsd)} (${pct ?? 0}%)` : ` (占已报 ${b.shareOfReportedPct}%)`}
+            <span className={`font-mono font-semibold tabular-nums ${tone.text}`}>
+              {b.usedPoolPct !== null ? `已用总池 ${b.usedPoolPct}% / ${b.fairSharePct}%` : `占全车 ${b.shareOfReportedPct}% · 应得 ${b.fairSharePct}%`}
             </span>
             {b.remoteUrl && (
               <Button variant="outline" size="xs" asChild className="h-6 gap-1 rounded-md px-2 text-[11px]">
@@ -264,18 +234,12 @@ export const FamilyPoolCard = memo(function FamilyPoolCard({
       await navigator.clipboard.writeText(buildMemberJoinCommand(shareUrl, tok, member.label));
       setCopiedId(member.id);
       setTimeout(() => setCopiedId((prev) => (prev === member.id ? null : prev)), 2000);
-    } catch {
-      /* 剪贴板不可用时静默 */
-    }
+    } catch { /* ignore */ }
   };
 
-  const handleAction = async (memberId: string, patch: { action?: FamilyMemberAction; bonusPct?: number }) => {
+  const handleAction = async (memberId: string, patch: { action?: FamilyMemberAction }) => {
     setBusyId(memberId);
-    try {
-      await onQuickAction(memberId, patch);
-    } finally {
-      setBusyId(null);
-    }
+    try { await onQuickAction(memberId, patch); } finally { setBusyId(null); }
   };
 
   const gridCols =
@@ -292,7 +256,7 @@ export const FamilyPoolCard = memo(function FamilyPoolCard({
           <Users className="size-4 shrink-0 text-[var(--theme-accent)]" />
           <h2 className="truncate text-sm font-semibold text-[var(--theme-text)]">{rules.poolName}</h2>
           <Badge variant="secondary" className="h-5 rounded-md px-1.5 font-mono text-[10.5px] tabular-nums">
-            {members.length === 1 ? "个人预算" : `${members.length} 人共享`}
+            {members.length} 人共享
           </Badge>
           {pool.officialRemainingPct !== null && (
             <Badge
@@ -300,12 +264,12 @@ export const FamilyPoolCard = memo(function FamilyPoolCard({
               className={`h-5 rounded-md px-1.5 font-mono text-[10.5px] tabular-nums ${
                 pool.officialRemainingPct <= 20
                   ? "border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300"
-                  : pool.officialRemainingPct <= rules.poolTightPct
+                  : pool.officialRemainingPct <= 40
                     ? "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
                     : "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
               }`}
             >
-              总池剩 {pool.officialRemainingPct}%{resetHint ? ` · ${resetHint}` : ""}
+              7d 总池剩 {pool.officialRemainingPct}%{resetHint ? ` · ${resetHint}` : ""}
             </Badge>
           )}
           {pool.graceActive && (
@@ -316,40 +280,16 @@ export const FamilyPoolCard = memo(function FamilyPoolCard({
           )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 text-xs tabular-nums">
-          <span className="font-mono text-[11.5px] text-[var(--theme-text-secondary)]">
-            已报 <strong className="text-[var(--theme-text)]">{formatUsd(pool.reportedTotalCostUsd)}</strong>
-            {pool.estimatedPoolCapUsd ? (
-              <>
-                {" / "}
-                <span>{formatUsd(pool.estimatedPoolCapUsd)}</span>
-                <span className="ml-1 text-[10px] text-[var(--theme-text-muted)]">
-                  ({pool.capSource === "manual" ? "设定上限" : "反算上限"})
-                </span>
-              </>
-            ) : (
-              <span className="ml-1 text-[10px] text-[var(--theme-text-muted)]">（未定总池上限，按占比对账）</span>
-            )}
-          </span>
-          <Button variant="outline" size="xs" onClick={onOpenConfig} className="h-7 gap-1 rounded-lg px-2 text-xs">
-            <Settings2 className="size-3.5" />
-            <span>{canManage ? "管理" : "配置/解锁"}</span>
-          </Button>
-        </div>
+        <Button variant="outline" size="xs" onClick={onOpenConfig} className="h-7 gap-1 rounded-lg px-2 text-xs">
+          <Settings2 className="size-3.5" />
+          <span>{canManage ? "设置" : "解锁管理"}</span>
+        </Button>
       </div>
 
       {showHoleAlert && (
-        <div
-          role="status"
-          className="mt-2.5 flex flex-wrap items-center gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200"
-        >
+        <div role="status" className="mt-2.5 flex items-center gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-800 dark:text-amber-200">
           <ShieldAlert className="size-4 shrink-0" />
-          <span>
-            检测到约 <strong className="font-mono">{formatUsd(pool.unattributedCostUsd!)}</strong>（占总池掉血{" "}
-            <strong className="font-mono">{pool.unattributedPct}%</strong>）未归因消耗：官方总池估算已用{" "}
-            <span className="font-mono">{formatUsd(pool.impliedPoolUsedUsd || 0)}</span>，全员合计上报{" "}
-            <span className="font-mono">{formatUsd(pool.reportedTotalCostUsd)}</span>，请核对下方长时间未同步的成员。
-          </span>
+          <span>检测到约 <strong className="font-mono">{pool.unattributedPct}%</strong> 未归因消耗，请核对下方未同步成员。</span>
         </div>
       )}
 
@@ -358,22 +298,12 @@ export const FamilyPoolCard = memo(function FamilyPoolCard({
           const pct = m.usedPctOfFairShare;
           const tone = progressTone(m.status, pct, rules.warnPct, rules.limitPct);
           const barWidth = Math.min(100, Math.max(0, pct ?? m.shareOfReportedPct));
-          const dotColor =
-            m.offlineHours === null
-              ? "bg-zinc-400"
-              : m.offlineHours <= 1
-                ? "bg-emerald-500"
-                : m.offlineHours <= 24
-                  ? "bg-amber-400"
-                  : "bg-zinc-400";
-          const hasToken = Boolean(tokenMap.get(m.id));
+          const dotColor = m.offlineHours === null ? "bg-zinc-400" : m.offlineHours <= 1 ? "bg-emerald-500" : m.offlineHours <= 24 ? "bg-amber-400" : "bg-zinc-400";
+          const hasToken = !m.isOwner && Boolean(tokenMap.get(m.id));
           const busy = busyId === m.id;
 
           return (
-            <div
-              key={m.id}
-              className="flex flex-col justify-between gap-2 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-surface-elevated)]/45 p-2.5"
-            >
+            <div key={m.id} className="flex flex-col justify-between gap-2 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-surface-elevated)]/45 p-2.5">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex min-w-0 items-center gap-1.5">
                   <Tooltip>
@@ -381,37 +311,27 @@ export const FamilyPoolCard = memo(function FamilyPoolCard({
                       <span className={`size-2 shrink-0 rounded-full ${dotColor}`} aria-label={formatHoursShort(m.offlineHours)} />
                     </TooltipTrigger>
                     <TooltipContent className="text-[11px]">
-                      心跳：{formatHoursShort(m.offlineHours)}
-                      {m.deviceCount > 0 ? ` · ${m.deviceCount} 台设备` : ""}
+                      心跳：{formatHoursShort(m.offlineHours)}{m.deviceCount > 0 ? ` · ${m.deviceCount} 台设备` : ""}
                     </TooltipContent>
                   </Tooltip>
                   <span className="truncate text-xs font-semibold text-[var(--theme-text)]">{m.label}</span>
-                  {m.isOwner && m.label !== "车主" && (
-                    <span className="rounded bg-[var(--theme-accent-soft)] px-1 py-0.5 text-[9.5px] font-medium text-[var(--theme-accent)]">
-                      车主
-                    </span>
-                  )}
                   {statusBadge(m.status)}
                 </div>
-
-                <div className="flex shrink-0 items-center gap-1 font-mono text-[11px] tabular-nums">
-                  <span className="text-[var(--theme-text-muted)]">
-                    份 {m.baseSharePct}%{m.bonusPct !== 0 ? (m.bonusPct > 0 ? `+${m.bonusPct}%` : `${m.bonusPct}%`) : ""}
-                  </span>
-                </div>
+                <span className="shrink-0 font-mono text-[11px] text-[var(--theme-text-muted)] tabular-nums">
+                  {formatUsd(m.costUsd)}
+                </span>
               </div>
 
               <div>
                 <div className="mb-1 flex items-baseline justify-between gap-2 font-mono text-xs tabular-nums">
                   <span className={`font-semibold ${tone.text}`}>
-                    {formatUsd(m.costUsd)}
-                    {m.budgetUsd !== null ? (
-                      <span className="font-normal text-[var(--theme-text-muted)]"> / {formatUsd(m.budgetUsd)}</span>
-                    ) : null}
+                    {m.usedPoolPct !== null ? (
+                      <>已用 {m.usedPoolPct}% <span className="font-normal text-[var(--theme-text-muted)]">/ {m.effectiveSharePct}%</span></>
+                    ) : (
+                      <>占全车 {m.shareOfReportedPct}% <span className="font-normal text-[var(--theme-text-muted)]">· 应得 {m.effectiveSharePct}%</span></>
+                    )}
                   </span>
-                  <span className={`text-[11px] font-medium ${tone.text}`}>
-                    {pct !== null ? `${pct}% 份额` : `占已报 ${m.shareOfReportedPct}%`}
-                  </span>
+                  {pct !== null && <span className={`text-[11px] font-medium ${tone.text}`}>{pct}%</span>}
                 </div>
                 <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--theme-border)]/70">
                   <div className={`h-full rounded-full transition-all ${tone.bar}`} style={{ width: `${barWidth}%` }} />
@@ -419,65 +339,41 @@ export const FamilyPoolCard = memo(function FamilyPoolCard({
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-1.5 text-[10.5px] text-[var(--theme-text-muted)] tabular-nums">
-                <span className="flex flex-wrap items-center gap-1.5 font-mono">
+                <span className="flex items-center gap-1.5 font-mono">
                   <span>{formatTokens(m.totalTokens)}</span>
                   <span>· 缓存 {formatPercent(m.cacheHitRate)}</span>
                   {m.highContextCalls > 0 && (
-                    <span className="inline-flex items-center gap-0.5 text-amber-600 dark:text-amber-400" title="单步超过 400K 上下文的调用次数，建议提醒开启 /compact">
+                    <span className="inline-flex items-center gap-0.5 text-amber-600 dark:text-amber-400" title="单步超 400K 次数">
                       <AlertTriangle className="size-3" />
                       400K×{m.highContextCalls}
                     </span>
                   )}
                 </span>
 
-                {canManage && (
+                {canManage && !m.isOwner && (
                   <div className="flex items-center gap-1">
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => void handleAction(m.id, { bonusPct: m.bonusPct >= 30 ? 0 : m.bonusPct + 10 })}
-                          className="inline-flex h-5 cursor-pointer items-center gap-0.5 rounded border border-[var(--theme-border)] px-1.5 text-[10px] text-[var(--theme-text-secondary)] hover:bg-[var(--theme-surface-elevated)] disabled:opacity-50"
-                        >
-                          <PlusCircle className="size-2.5" />
-                          {m.bonusPct >= 30 ? "归零" : "+10%"}
-                        </button>
-                      </TooltipTrigger>
-                      <TooltipContent>{m.bonusPct >= 30 ? "取消临时借用额度" : "为该成员本周期临时加额 +10%"}</TooltipContent>
-                    </Tooltip>
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => void handleAction(m.id, { action: m.action === "pause" ? "normal" : "pause" })}
-                          className={`inline-flex h-5 cursor-pointer items-center gap-0.5 rounded border px-1.5 text-[10px] disabled:opacity-50 ${
-                            m.action === "pause"
-                              ? "border-emerald-500/40 text-emerald-700 hover:bg-emerald-500/10 dark:text-emerald-300"
-                              : "border-rose-500/35 text-rose-700 hover:bg-rose-500/10 dark:text-rose-300"
-                          }`}
-                        >
-                          {m.action === "pause" ? <PlayCircle className="size-2.5" /> : <PauseCircle className="size-2.5" />}
-                          {m.action === "pause" ? "恢复" : "停手"}
-                        </button>
-                      </TooltipTrigger>
-                      <TooltipContent>{m.action === "pause" ? "取消暂停标记，恢复正常使用" : "向该成员本机下发暂停提醒"}</TooltipContent>
-                    </Tooltip>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleAction(m.id, { action: m.action === "pause" ? "normal" : "pause" })}
+                      className={`inline-flex h-5 cursor-pointer items-center gap-0.5 rounded border px-1.5 text-[10px] disabled:opacity-50 ${
+                        m.action === "pause"
+                          ? "border-emerald-500/40 text-emerald-700 hover:bg-emerald-500/10 dark:text-emerald-300"
+                          : "border-rose-500/35 text-rose-700 hover:bg-rose-500/10 dark:text-rose-300"
+                      }`}
+                    >
+                      {m.action === "pause" ? <PlayCircle className="size-2.5" /> : <PauseCircle className="size-2.5" />}
+                      {m.action === "pause" ? "恢复" : "停手"}
+                    </button>
                     {hasToken && (
-                      <Tooltip>
-                        <TooltipTrigger asChild>
-                          <button
-                            type="button"
-                            onClick={() => void handleCopy(m)}
-                            className="inline-flex h-5 cursor-pointer items-center gap-0.5 rounded border border-[var(--theme-border)] px-1.5 text-[10px] text-[var(--theme-text-secondary)] hover:bg-[var(--theme-surface-elevated)]"
-                          >
-                            {copiedId === m.id ? <Check className="size-2.5 text-emerald-500" /> : <Copy className="size-2.5" />}
-                            {copiedId === m.id ? "已复制" : "上车码"}
-                          </button>
-                        </TooltipTrigger>
-                        <TooltipContent>复制该成员专属一键匿名上报命令</TooltipContent>
-                      </Tooltip>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopy(m)}
+                        className="inline-flex h-5 cursor-pointer items-center gap-0.5 rounded border border-[var(--theme-border)] px-1.5 text-[10px] text-[var(--theme-text-secondary)] hover:bg-[var(--theme-surface-elevated)]"
+                      >
+                        {copiedId === m.id ? <Check className="size-2.5 text-emerald-500" /> : <Copy className="size-2.5" />}
+                        {copiedId === m.id ? "已复制" : "上车码"}
+                      </button>
                     )}
                   </div>
                 )}

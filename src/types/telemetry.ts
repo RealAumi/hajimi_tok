@@ -462,18 +462,13 @@ export interface FamilyMemberConfig {
   createdAt?: string; // 加入时间 ISO-8601
 }
 
-/** 家庭拼车总池规则与提醒策略配置 */
+/** 家庭拼车总池规则配置（默认内置 80%/100% 提醒与重置前宽限，无需手动繁琐填写） */
 export interface FamilyRulesConfig {
-  poolName: string; // 车队/共享池可读名称（如 Google 20X 家庭车）
-  poolWeeklyCapUsd?: number | null; // 可选：手动设定的 7d 总池基准美元上限（留空则优先结合官方剩%反算）
+  poolName: string; // 车队/共享池可读名称（如 Google 5 人家庭车）
   warnPct: number; // 个人份额预警线（%，默认 80）
   limitPct: number; // 个人份额红线（%，默认 100）
-  poolTightPct: number; // 总池吃紧线（%，默认 30；高于此值且未超红线时不打扰）
   graceHoursBeforeReset: number; // 重置前宽限小时数（默认 24）
   graceMinPoolRemainingPct: number; // 重置前触发宽限放开的最低总池剩余（%，默认 40）
-  webhookUrl?: string; // 可选群通知 Webhook 地址（仅管理员解锁态可见）
-  webhookConfigured?: boolean; // 只读视图用：是否已配置群通知
-  dailyReportEnabled?: boolean; // 是否开启每日车队脱敏简报
 }
 
 /** 单个家庭成员在当前筛选周期下的实时分摊统计行 */
@@ -483,8 +478,8 @@ export interface FamilyMemberSummary {
   isOwner?: boolean; // 是否为车主本机绑定席位
   weight: number; // 基准份额权重
   bonusPct: number; // 临时加额百分比
-  baseSharePct: number; // 基准应得占比（0 ~ 100）
-  effectiveSharePct: number; // 含临时加额后的有效预算占比（0 ~ 200）
+  baseSharePct: number; // 基准应得总池占比（0 ~ 100，如 5 人均分为 20）
+  effectiveSharePct: number; // 含临时加额后的有效占比（0 ~ 200）
   action: FamilyMemberAction; // 车主下发管控动作
   costUsd: number; // 本周期累计等效 API 成本（USD）
   todayCostUsd: number; // 今日等效成本（USD）
@@ -493,8 +488,9 @@ export interface FamilyMemberSummary {
   cacheHitRate: number; // 本周期 Prompt 缓存命中率（0 ~ 1）
   highContextCalls: number; // 单步 Prompt ≥400K 的重上下文调用次数
   shareOfReportedPct: number; // 占全车已上报总消耗的百分比（0 ~ 100）
-  usedPctOfFairShare: number | null; // 占个人应得预算的百分比（无有效总池上限且零消耗时为 null）
-  budgetUsd: number | null; // 本周期个人参考美元上限（有总池上限时返回）
+  usedPoolPct: number | null; // 占官方总池的百分比（结合官方总池已用%自动平分折算，无需填美元上限）
+  usedPctOfFairShare: number | null; // 占个人应得份额的百分比（如已用 18% / 应得 20% = 90%）
+  budgetUsd: number | null; // 可选：已校准总池时的个人参考美元上限
   status: "ok" | "warn" | "over" | "paused" | "grace"; // 当前公平状态
   deviceCount: number; // 已归集到此成员名下的设备数
   lastSeenAt: string; // 最近上报/活跃时间 ISO-8601
@@ -508,7 +504,8 @@ export interface FamilyBudgetStatus {
   memberLabel: string; // 当前成员名称
   cycle: string; // 统计周期（默认 7d）
   usedCostUsd: number; // 本人本周期已用等效美元
-  budgetUsd: number | null; // 本人本周期参考上限美元
+  usedPoolPct: number | null; // 本人已占官方总池百分比
+  fairSharePct: number; // 本人应得总池百分比（如 20）
   usedPctOfShare: number | null; // 本人已用占个人份额百分比
   shareOfReportedPct: number; // 本人占全车已报总消耗百分比
   poolRemainingPct: number | null; // 官方总池剩余百分比
@@ -516,7 +513,6 @@ export interface FamilyBudgetStatus {
   resetInHours: number | null; // 距重置剩余小时数
   warnPct: number; // 预警阈值 %
   limitPct: number; // 红线阈值 %
-  poolTightPct: number; // 总池吃紧线 %
   graceActive: boolean; // 当前是否处于重置前余量宽限期
   ownerAction: FamilyMemberAction; // 车主管控动作
   bonusPct: number; // 车主临时加额 %

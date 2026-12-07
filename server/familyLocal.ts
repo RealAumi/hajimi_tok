@@ -17,9 +17,9 @@ import type {
   TelemetryProvider,
 } from "../src/types/telemetry";
 import { resolvePeersDir, type PeerLedgerPayload } from "./peerLedger";
-// 复用远程看板零依赖分摊与校验引擎，保证本地与云端规则/状态机唯一事实源
+// 复用远程看板零依赖百分比平分引擎，保证本地与云端规则/状态机唯一事实源
 // @ts-expect-error 无 .d.ts 的纯 ESM 模板模块，由 Vitest 与 Node 22 原生执行
-import { buildMemberBudgetStatus, computeFamilyDashboard, defaultFamilyConfig, dispatchFamilyWebhook, generateMemberToken, isAllowedWebhookUrl, normalizeFamilyConfig } from "../deploy/remote-board/familyStore.mjs";
+import { buildMemberBudgetStatus, computeFamilyDashboard, defaultFamilyConfig, generateMemberToken, normalizeFamilyConfig } from "../deploy/remote-board/familyStore.mjs";
 
 export interface LocalFamilyControllerOptions {
   stateRootDir?: string;
@@ -31,7 +31,6 @@ export interface LocalFamilyController {
   saveConfig: (body: Record<string, unknown>) => { ok: boolean; status: number; payload: unknown };
   rotateMemberToken: (memberId: string) => { ok: boolean; status: number; payload: unknown };
   updateMemberAction: (memberId: string, body: Record<string, unknown>) => { ok: boolean; status: number; payload: unknown };
-  testWebhook: (webhookUrl?: string) => Promise<{ ok: boolean; status: number; payload: unknown }>;
 }
 
 function writeJsonAtomic(filePath: string, data: unknown): void {
@@ -219,22 +218,6 @@ export function createLocalFamilyController(
       writeJsonAtomic(configPath, { ...cur, updatedAt: new Date().toISOString(), members });
       return { ok: true, status: 200, payload: buildDashboard("7d", "") };
     },
-    async testWebhook(webhookUrl) {
-      const cfg = loadConfig();
-      const target =
-        typeof webhookUrl === "string" && webhookUrl.trim() && webhookUrl.trim() !== "__KEEP__"
-          ? webhookUrl.trim()
-          : cfg?.rules?.webhookUrl || "";
-      if (!isAllowedWebhookUrl(target)) {
-        return { ok: false, status: 400, payload: { ok: false, error: "请先填写合法的 HTTPS Webhook 地址" } };
-      }
-      const res = await dispatchFamilyWebhook(
-        target,
-        `【MiTok · ${cfg?.rules?.poolName || "家庭拼车"}】群播报连通测试成功！`,
-        "test"
-      );
-      return { ok: res.ok, status: res.ok ? 200 : 502, payload: res };
-    },
   };
 }
 
@@ -254,12 +237,6 @@ export async function handleLocalFamilyHttpRoute(
   }
   if (pathname === "/api/family/config" && (req.method === "PUT" || req.method === "POST")) {
     const out = fc.saveConfig(await readJsonBody(req, 256 * 1024));
-    replyJson(out.status, out.payload);
-    return true;
-  }
-  if (pathname === "/api/family/webhook/test" && req.method === "POST") {
-    const body = await readJsonBody(req, 8192);
-    const out = await fc.testWebhook(typeof body.webhookUrl === "string" ? body.webhookUrl : undefined);
     replyJson(out.status, out.payload);
     return true;
   }

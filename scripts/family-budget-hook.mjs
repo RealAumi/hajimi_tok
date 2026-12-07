@@ -105,29 +105,29 @@ export function evaluateFamilyBudgetReminder(options = {}) {
 
   const poolName = String(snap.poolName || "家庭拼车").trim();
   const memberLabel = String(snap.memberLabel || "当前成员").trim();
-  const usedUsd = Number(snap.usedCostUsd || 0).toFixed(2);
-  const budgetPart = Number(snap.budgetUsd) > 0 ? ` / $${Number(snap.budgetUsd).toFixed(2)}` : "";
-  const pctPart = Number.isFinite(Number(snap.usedPctOfShare)) ? `（已用个人份额 ${snap.usedPctOfShare}%）` : "";
-  const poolPart = Number.isFinite(Number(snap.poolRemainingPct)) ? `，全车总池剩余 ${snap.poolRemainingPct}%` : "";
+  const usedPool = Number.isFinite(Number(snap.usedPoolPct)) ? `${snap.usedPoolPct}%` : `占已报 ${snap.shareOfReportedPct ?? 0}%`;
+  const sharePart = Number.isFinite(Number(snap.fairSharePct)) ? ` / 个人份额 ${snap.fairSharePct}%` : "";
+  const pctPart = Number.isFinite(Number(snap.usedPctOfShare)) ? `（已用 ${snap.usedPctOfShare}%）` : "";
+  const poolPart = Number.isFinite(Number(snap.poolRemainingPct)) ? `，总池剩 ${snap.poolRemainingPct}%` : "";
   const resetPart = formatResetHint(snap.resetInHours);
 
   if (level === "paused") {
     return (
-      `${FAMILY_BUDGET_MARKER} 车主已对「${memberLabel}」标记暂停使用（${poolName}：已用 $${usedUsd}${budgetPart}${pctPart}${poolPart}${resetPart}）。` +
+      `${FAMILY_BUDGET_MARKER} 车主已对「${memberLabel}」标记暂停使用（${poolName}：总池已用 ${usedPool}${sharePart}${pctPart}${poolPart}${resetPart}）。` +
       `请正常简短回复当前消息，并在回复末尾原样附上一行醒目提示：\n\n` +
-      `> ⛔ **${poolName} · 暂停提醒**：车主已临时标记暂停使用（已用 $${usedUsd}${budgetPart}${pctPart}${poolPart}${resetPart}），请先与车主确认或等待放行。`
+      `> ⛔ **${poolName} · 暂停提醒**：车主已临时标记暂停使用（已用 ${usedPool}${sharePart}${pctPart}${poolPart}${resetPart}），请先与车主确认或等待放行。`
     );
   }
   if (level === "over") {
     return (
-      `${FAMILY_BUDGET_MARKER} 「${memberLabel}」已达本周共享份额红线（${poolName}：已用 $${usedUsd}${budgetPart}${pctPart}${poolPart}${resetPart}，非阻断提醒，勿停工）。` +
+      `${FAMILY_BUDGET_MARKER} 「${memberLabel}」已达本周共享份额红线（${poolName}：已用 ${usedPool}${sharePart}${pctPart}${poolPart}${resetPart}，非阻断提醒，勿停工）。` +
       `请正常完成本轮回复，并在最终回复末尾附上一行精简提示：\n\n` +
-      `> 🔴 **${poolName} · 份额已达红线**：本周已用 $${usedUsd}${budgetPart}${pctPart}${poolPart}${resetPart}，建议切轻模型或联系车主临时加额。`
+      `> 🔴 **${poolName} · 已达个人份额**：本周已用 ${usedPool}${sharePart}${pctPart}${poolPart}${resetPart}，建议切轻模型或联系车主临时放宽。`
     );
   }
   return (
-    `${FAMILY_BUDGET_MARKER} 「${memberLabel}」本周共享份额已达预警线（${poolName}：已用 $${usedUsd}${budgetPart}${pctPart}${poolPart}${resetPart}，非阻断提醒，勿停工）。` +
+    `${FAMILY_BUDGET_MARKER} 「${memberLabel}」本周共享份额已达预警线（${poolName}：已用 ${usedPool}${sharePart}${pctPart}${poolPart}${resetPart}，非阻断提醒，勿停工）。` +
     `请正常完成本轮回复，并在最终回复末尾附上一行精简提示：\n\n` +
-    `> 🟡 **${poolName} · 份额预警**：本周已用 $${usedUsd}${budgetPart}${pctPart}${poolPart}${resetPart}，注意合理分配节奏或开启 \`/compact\` 省额度。`
+    `> 🟡 **${poolName} · 份额预警**：本周已用 ${usedPool}${sharePart}${pctPart}${poolPart}${resetPart}，注意合理分配节奏或使用 \`/compact\` 省额度。`
   );
 }

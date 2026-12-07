@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import { buildEmptyPeerViewShell, createPeerLedgerStore, findPeerConversationDetail, handlePeerLedgerRoute, mergePeerLedgersIntoSources, mergePeerLedgersIntoSummary } from "./peerMerge.mjs";
 import { createAuthLimiter, createWriteQueue, decodeJsonBody, encodeStorageJson, fetchGcsGeneration, gunzipSafe, parseCookies, readBody, readGcsObject, safeDecodeSegment, writeDiskAtomic, writeGcsObject } from "./peerStore.mjs";
 import { applyDeltaSnapshot, applySyncLabel, buildRemotePeerSyncStatuses, buildSyntheticConversationDetail, filterSummaryInMemory, formatBeijingTime, parseSealedWindowBounds, resolveSummaryViewKey, stampFullViewRevs } from "./snapshotOps.mjs";
-import { computeFamilyDashboard, createFamilyNotifier, createFamilyStore, handleFamilyRoute } from "./familyStore.mjs";
+import { createFamilyStore, handleFamilyRoute } from "./familyStore.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 8080);
@@ -162,7 +162,6 @@ const familyStore = createFamilyStore({
   gcsBucket: GCS_BUCKET, gcsObject: String(process.env.GCS_FAMILY_OBJECT || "family-config.json.gz").trim(),
   diskFile: path.join(path.dirname(SNAPSHOT_FILE), "family-config.json.gz"), getGcpToken: getGcpAccessToken,
 });
-const familyNotifier = createFamilyNotifier();
 
 function refreshSnapshotFromStorage(bypassInFlight = false, useIfNotMatch = false) {
   if (!bypassInFlight && storageLoadingPromise) return storageLoadingPromise;
@@ -370,7 +369,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (await handleFamilyRoute(req, res, pathname, url, {
-      familyStore, peerStore, getSnapshot, notifier: familyNotifier,
+      familyStore, peerStore, getSnapshot,
       extractPushToken, pushToken: PUSH_TOKEN, adminPassword: ADMIN_PASSWORD, cookieSecret: COOKIE_SECRET, cookieName: COOKIE_NAME,
       authLimiter, isAuthed, readBody, sendJson, maxBodyBytes: MAX_BODY_BYTES,
     })) return;
@@ -456,11 +455,6 @@ const server = http.createServer(async (req, res) => {
         }
         return { status: 503, body: { ok: false, persisted: false, error: "Storage write failed" } };
       });
-      if (pushRes.status === 200) {
-        void Promise.all([familyStore.get(false), peerStore.get(false)]).then(([cfg, ps]) => {
-          if (cfg?.enabled) return familyNotifier(cfg, computeFamilyDashboard({ config: cfg, snap: snapshotCache, peerState: ps, cycle: "7d", model: "", canManage: false }));
-        }).catch(() => {});
-      }
       sendJson(res, pushRes.status, pushRes.body);
       return;
     }

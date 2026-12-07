@@ -1,7 +1,7 @@
 /**
  * Input: Node 22 内置 crypto 模块、./peerStore.mjs 的 sanitizePeerId、./modelPools.mjs 的 matchesModelQuery、主快照与副机/成员账本。
- * Output: 导出 generateMemberToken、sanitizeMemberId、defaultFamilyConfig、isAllowedWebhookUrl、normalizeFamilyConfig、redactFamilyConfig、sanitizeMemberPeerPayload、resolvePeerMemberId、computeFamilyDashboard、buildMemberBudgetStatus 与 safeEqual/clampNum/toBjDayKey 辅助原语。
- * Pos: 1~N 人家庭拼车 / 共享配额池纯算法与配置校验核心层（deploy/remote-board/familyCore.mjs），由远程看板与本地看板共享为唯一事实源。
+ * Output: 导出 generateMemberToken、sanitizeMemberId、defaultFamilyConfig、normalizeFamilyConfig、redactFamilyConfig、sanitizeMemberPeerPayload、resolvePeerMemberId、computeFamilyDashboard、buildMemberBudgetStatus 与 safeEqual/clampNum/toBjDayKey 辅助原语。
+ * Pos: 家庭拼车共享配额池纯百分比平分与配置校验核心层（deploy/remote-board/familyCore.mjs），由远程与本地看板共享为唯一事实源。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import crypto from "node:crypto";
@@ -52,37 +52,14 @@ export function defaultFamilyConfig() {
     enabled: false,
     updatedAt: "",
     rules: {
-      poolName: "家庭拼车共享池",
-      poolWeeklyCapUsd: null,
+      poolName: "家庭拼车",
       warnPct: 80,
       limitPct: 100,
-      poolTightPct: 30,
       graceHoursBeforeReset: 24,
       graceMinPoolRemainingPct: 40,
-      webhookUrl: "",
-      dailyReportEnabled: false,
     },
     members: [],
   };
-}
-
-export function isAllowedWebhookUrl(rawUrl) {
-  const text = String(rawUrl || "").trim();
-  if (!text) return false;
-  try {
-    const parsed = new URL(text);
-    if (parsed.protocol === "https:") {
-      const h = parsed.hostname.toLowerCase();
-      if (h === "localhost" || h === "127.0.0.1" || h === "::1" || h.endsWith(".local")) return false;
-      return true;
-    }
-    if (parsed.protocol === "http:" && process.env.MITOK_ALLOW_LOCAL_WEBHOOK === "1") {
-      return parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost";
-    }
-    return false;
-  } catch {
-    return false;
-  }
 }
 
 export function normalizeFamilyConfig(input, prevConfig = null) {
@@ -90,32 +67,14 @@ export function normalizeFamilyConfig(input, prevConfig = null) {
   const prevMembers = new Map((Array.isArray(prevConfig?.members) ? prevConfig.members : []).map((m) => [m.id, m]));
   const rawRules = input?.rules && typeof input.rules === "object" ? input.rules : {};
   const prevRules = prevConfig?.rules || base.rules;
-  const rawCap = rawRules.poolWeeklyCapUsd;
-  const capNum = rawCap === null || rawCap === "" || rawCap === undefined ? null : Number(rawCap);
-  const poolWeeklyCapUsd = capNum !== null && Number.isFinite(capNum) && capNum > 0 ? Math.round(capNum * 100) / 100 : null;
-
-  let webhookUrl = prevRules.webhookUrl || "";
-  if (typeof rawRules.webhookUrl === "string") {
-    const trimmed = rawRules.webhookUrl.trim();
-    if (trimmed === "") webhookUrl = "";
-    else if (trimmed !== "__KEEP__") {
-      if (!isAllowedWebhookUrl(trimmed)) throw new Error("Webhook 地址必须为合法的 HTTPS 链接");
-      webhookUrl = trimmed;
-    }
-  }
-
   const warnPct = Math.round(clampNum(rawRules.warnPct, 10, 150, prevRules.warnPct ?? 80));
   const limitPct = Math.round(clampNum(rawRules.limitPct, Math.max(warnPct, 20), 200, prevRules.limitPct ?? 100));
   const rules = {
     poolName: String(rawRules.poolName ?? prevRules.poolName ?? base.rules.poolName).trim().slice(0, 48) || base.rules.poolName,
-    poolWeeklyCapUsd,
     warnPct,
     limitPct,
-    poolTightPct: Math.round(clampNum(rawRules.poolTightPct, 0, 100, prevRules.poolTightPct ?? 30)),
     graceHoursBeforeReset: Math.round(clampNum(rawRules.graceHoursBeforeReset, 0, 72, prevRules.graceHoursBeforeReset ?? 24)),
     graceMinPoolRemainingPct: Math.round(clampNum(rawRules.graceMinPoolRemainingPct, 0, 100, prevRules.graceMinPoolRemainingPct ?? 40)),
-    webhookUrl,
-    dailyReportEnabled: Boolean(rawRules.dailyReportEnabled ?? prevRules.dailyReportEnabled ?? false),
   };
 
   const rawMembers = Array.isArray(input?.members) ? input.members : [];
@@ -162,22 +121,17 @@ export function normalizeFamilyConfig(input, prevConfig = null) {
   };
 }
 
-/** 构造面向前端的配置视图：非管理员严禁下发成员 Token 与 Webhook 明文 */
+/** 构造面向前端的配置视图：非管理员严禁下发成员 Token 明文 */
 export function redactFamilyConfig(cfg, canManage) {
   const safeCfg = cfg || defaultFamilyConfig();
   return {
     enabled: Boolean(safeCfg.enabled),
     rules: {
       poolName: safeCfg.rules.poolName,
-      poolWeeklyCapUsd: safeCfg.rules.poolWeeklyCapUsd ?? null,
       warnPct: safeCfg.rules.warnPct,
       limitPct: safeCfg.rules.limitPct,
-      poolTightPct: safeCfg.rules.poolTightPct,
       graceHoursBeforeReset: safeCfg.rules.graceHoursBeforeReset,
       graceMinPoolRemainingPct: safeCfg.rules.graceMinPoolRemainingPct,
-      webhookConfigured: Boolean(safeCfg.rules.webhookUrl),
-      ...(canManage ? { webhookUrl: safeCfg.rules.webhookUrl || "" } : {}),
-      dailyReportEnabled: Boolean(safeCfg.rules.dailyReportEnabled),
     },
     members: (safeCfg.members || []).map((m) => ({
       id: m.id,
@@ -486,33 +440,22 @@ export function computeFamilyDashboard({
 
   let estimatedPoolCapUsd = null;
   let capSource = "none";
-  if (Number(rules.poolWeeklyCapUsd) > 0) {
-    estimatedPoolCapUsd = Number(rules.poolWeeklyCapUsd);
-    capSource = "manual";
-  } else {
-    const calCap = resolveCalibratedCapUsd(snap, model);
-    if (calCap && calCap > 0) {
-      estimatedPoolCapUsd = calCap;
-      capSource = "calibrated";
-    } else if (official.remainingPct !== null && official.remainingPct <= 95 && reportedTotalCostUsd > 0) {
-      const usedFrac = (100 - official.remainingPct) / 100;
-      if (usedFrac >= 0.05) {
-        estimatedPoolCapUsd = Math.round((reportedTotalCostUsd / usedFrac) * 100) / 100;
-        capSource = "official";
-      }
+  const calCap = resolveCalibratedCapUsd(snap, model);
+  if (calCap && calCap > 0) {
+    estimatedPoolCapUsd = calCap;
+    capSource = "calibrated";
+  } else if (official.remainingPct !== null && official.remainingPct <= 95 && reportedTotalCostUsd > 0) {
+    const usedFrac = (100 - official.remainingPct) / 100;
+    if (usedFrac >= 0.05) {
+      estimatedPoolCapUsd = Math.round((reportedTotalCostUsd / usedFrac) * 100) / 100;
+      capSource = "official";
     }
   }
 
   let impliedPoolUsedUsd = null;
   let unattributedCostUsd = null;
   let unattributedPct = null;
-  if (
-    (capSource === "manual" || capSource === "calibrated") &&
-    estimatedPoolCapUsd &&
-    official.remainingPct !== null &&
-    official.remainingPct < 98 &&
-    cycle === "7d"
-  ) {
+  if (capSource === "calibrated" && estimatedPoolCapUsd && official.remainingPct !== null && official.remainingPct < 98 && cycle === "7d") {
     impliedPoolUsedUsd = Math.round(estimatedPoolCapUsd * ((100 - official.remainingPct) / 100) * 100) / 100;
     const diff = Math.max(0, impliedPoolUsedUsd - reportedTotalCostUsd);
     unattributedCostUsd = Math.round(diff * 100) / 100;
@@ -528,6 +471,7 @@ export function computeFamilyDashboard({
       official.remainingPct !== null &&
       official.remainingPct >= rules.graceMinPoolRemainingPct
   );
+  const officialPoolUsedPct = official.remainingPct !== null ? Math.max(0, Math.round((100 - official.remainingPct) * 10) / 10) : null;
 
   const memberSummaries = rawRows.map((row) => {
     const m = row.member;
@@ -537,15 +481,23 @@ export function computeFamilyDashboard({
     const effectiveSharePct = Math.max(1, Math.round(baseSharePct * (1 + bonusPct / 100) * 10) / 10);
     const shareOfReportedPct = reportedTotalCostUsd > 0 ? Math.round((row.costUsd / reportedTotalCostUsd) * 1000) / 10 : 0;
     const budgetUsd = estimatedPoolCapUsd ? Math.round(estimatedPoolCapUsd * (effectiveSharePct / 100) * 100) / 100 : null;
-    const usedPctOfFairShare = budgetUsd && budgetUsd > 0 ? Math.round((row.costUsd / budgetUsd) * 1000) / 10 : null;
+    // 纯百分比自动平分总池：优先用已校准总池算真实占比，无校准时直接用官方总池已用% × 个人占全车已报比例
+    let usedPoolPct = null;
+    if (capSource === "calibrated" && estimatedPoolCapUsd > 0) {
+      usedPoolPct = Math.round((row.costUsd / estimatedPoolCapUsd) * 1000) / 10;
+    } else if (officialPoolUsedPct !== null && reportedTotalCostUsd > 0) {
+      usedPoolPct = Math.round(officialPoolUsedPct * (row.costUsd / reportedTotalCostUsd) * 10) / 10;
+    } else if (officialPoolUsedPct !== null && row.costUsd === 0) {
+      usedPoolPct = 0;
+    }
+    const usedPctOfFairShare = usedPoolPct !== null ? Math.round((usedPoolPct / effectiveSharePct) * 1000) / 10 : null;
     const action = m.action === "pause" || m.action === "warn" ? m.action : "normal";
-    const poolTight = official.remainingPct === null || official.remainingPct <= rules.poolTightPct;
 
     let status = "ok";
     if (action === "pause") status = "paused";
     else if (graceActive) status = "grace";
     else if (usedPctOfFairShare !== null && usedPctOfFairShare >= rules.limitPct) status = "over";
-    else if (action === "warn" || (usedPctOfFairShare !== null && usedPctOfFairShare >= rules.warnPct && poolTight)) status = "warn";
+    else if (action === "warn" || (usedPctOfFairShare !== null && usedPctOfFairShare >= rules.warnPct)) status = "warn";
 
     return {
       id: m.id,
@@ -563,6 +515,7 @@ export function computeFamilyDashboard({
       cacheHitRate: row.cacheHitRate,
       highContextCalls: row.highContextCalls,
       shareOfReportedPct,
+      usedPoolPct,
       usedPctOfFairShare,
       budgetUsd,
       status,
@@ -617,7 +570,8 @@ export function buildMemberBudgetStatus(dashboard, memberId, remoteUrl = "") {
     memberLabel: row.label,
     cycle: dashboard.pool.cycle,
     usedCostUsd: row.costUsd,
-    budgetUsd: row.budgetUsd,
+    usedPoolPct: row.usedPoolPct,
+    fairSharePct: row.effectiveSharePct,
     usedPctOfShare: row.usedPctOfFairShare,
     shareOfReportedPct: row.shareOfReportedPct,
     poolRemainingPct: dashboard.pool.officialRemainingPct,
@@ -625,7 +579,6 @@ export function buildMemberBudgetStatus(dashboard, memberId, remoteUrl = "") {
     resetInHours: dashboard.pool.officialResetInHours,
     warnPct: rules.warnPct,
     limitPct: rules.limitPct,
-    poolTightPct: rules.poolTightPct,
     graceActive: dashboard.pool.graceActive,
     ownerAction: row.action,
     bonusPct: row.bonusPct,
