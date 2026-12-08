@@ -124,6 +124,15 @@ export interface ArenaSession {
   userLabel: string;
 }
 
+export interface ArenaModelStat {
+  m: string;
+  t: number;
+  c: number;
+  n: number;
+  h: number;
+  tps: number;
+}
+
 export interface ArenaRawEntry {
   user_uid: string;
   display_name: string;
@@ -140,6 +149,9 @@ export interface ArenaRawEntry {
   lifetime_tokens: number;
   lifetime_cache_hit_rate: number;
   lifetime_avg_tps: number;
+  today_models?: ArenaModelStat[];
+  week_models?: ArenaModelStat[];
+  lifetime_models?: ArenaModelStat[];
   synced_at: string;
 }
 
@@ -159,18 +171,31 @@ export interface ArenaRankedRow {
   avgTps: number;
   syncedAt: string;
   sharePct: number;
+  primaryModel: string;
+  primaryModelShare: number;
+  modelStats: ArenaModelStat[];
+}
+
+export interface ArenaModelOption {
+  modelName: string;
+  totalTokens: number;
+  userCount: number;
 }
 
 export interface ArenaBoardModel {
   rows: ArenaRankedRow[];
   selfRow: ArenaRankedRow | null;
+  availableModels: ArenaModelOption[];
+  activeModel: string;
   benchmarks: {
     totalParticipants: number;
     activeParticipants: number;
     totalTokens: number;
     totalCostUsd: number;
     avgCacheHitRate: number;
+    medianCacheHitRate: number;
     avgTps: number;
+    medianTps: number;
   };
 }
 
@@ -309,7 +334,7 @@ export async function consumeOAuthHashIfPresent(cfg: ArenaClientConfig): Promise
 }
 
 export const ARENA_ENTRIES_QUERY =
-  "mitok_arena_entries?select=user_uid,display_name,is_anonymous,opted_in,today_date,today_tokens,today_cost_usd,week_tokens,week_cost_usd,week_call_count,week_cache_hit_rate,week_avg_tps,lifetime_tokens,lifetime_cache_hit_rate,lifetime_avg_tps,synced_at&opted_in=eq.true&order=week_tokens.desc&limit=200";
+  "mitok_arena_entries?select=user_uid,display_name,is_anonymous,opted_in,today_date,today_tokens,today_cost_usd,week_tokens,week_cost_usd,week_call_count,week_cache_hit_rate,week_avg_tps,lifetime_tokens,lifetime_cache_hit_rate,lifetime_avg_tps,today_models,week_models,lifetime_models,synced_at&opted_in=eq.true&order=week_tokens.desc&limit=200";
 
 let inFlightSessionRefresh: Promise<ArenaSession | null> | null = null;
 
@@ -414,47 +439,137 @@ export function localTodayDateKey(now = new Date()): string {
   return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
 }
 
-/** 计算指定周期的竞技台排行榜与全员基准均值（平均缓存率、平均 TPS） */
+function computeMedian(values: number[]): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+function normalizeArenaModels(raw: unknown): ArenaModelStat[] {
+  if (!Array.isArray(raw)) return [];
+  const merged = new Map<string, { t: number; c: number; n: number; hw: number; tpsW: number; tpsDen: number }>();
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item as Partial<ArenaModelStat>;
+    const m = String(obj.m || "").replace(/\s*\([^)]*\)\s*$/g, "").trim();
+    const t = Math.max(0, Number(obj.t) || 0);
+    if (!m || t <= 0) continue;
+    const cur = merged.get(m) || { t: 0, c: 0, n: 0, hw: 0, tpsW: 0, tpsDen: 0 };
+    const h = Math.max(0, Math.min(1, Number(obj.h) || 0));
+    const tps = Math.max(0, Number(obj.tps) || 0);
+    cur.t += t; cur.c += Math.max(0, Number(obj.c) || 0); cur.n += Math.max(0, Number(obj.n) || 0);
+    cur.hw += h * t;
+    if (tps > 0) { cur.tpsW += tps * t; cur.tpsDen += t; }
+    merged.set(m, cur);
+  }
+  return [...merged.entries()]
+    .sort((a, b) => b[1].t - a[1].t)
+    .map(([m, v]) => ({
+      m, t: Math.round(v.t), c: Math.round(v.c * 10000) / 10000, n: Math.round(v.n),
+      h: v.t > 0 ? Math.round((v.hw / v.t) * 10000) / 10000 : 0,
+      tps: v.tpsDen > 0 ? Math.round((v.tpsW / v.tpsDen) * 100) / 100 : 0,
+    }));
+}
+
+/** 计算指定周期与可选模型筛选下的竞技台排行榜与全员基准（按消耗量加权均值 + 按人头中位数） */
 export function computeArenaBoard(
   entries: ArenaRawEntry[],
   period: ArenaPeriod,
   sortKey: ArenaSortKey,
   selfUid: string,
-  todayDate = localTodayDateKey()
+  todayDate = localTodayDateKey(),
+  modelFilter = ""
 ): ArenaBoardModel {
   const opted = entries.filter((e) => e.opted_in !== false);
-  const rawRows = opted.map((e) => {
+  const activeModel = modelFilter.trim();
+  const modelTotals = new Map<string, { totalTokens: number; userCount: number }>();
+
+  const prepared = opted.map((e) => {
     const isTodayFresh = e.today_date === todayDate;
-    const tokens =
+    const baseTokens =
       period === "today" ? (isTodayFresh ? Number(e.today_tokens) || 0 : 0)
         : period === "all" ? Number(e.lifetime_tokens) || 0
           : Number(e.week_tokens) || 0;
-    const costUsd =
+    const baseCostUsd =
       period === "today" ? (isTodayFresh ? Number(e.today_cost_usd) || 0 : 0)
         : Number(e.week_cost_usd) || 0;
-    const cacheHitRate = period === "all" ? Number(e.lifetime_cache_hit_rate) || 0 : Number(e.week_cache_hit_rate) || 0;
-    const avgTps = period === "all" ? Number(e.lifetime_avg_tps) || 0 : Number(e.week_avg_tps) || 0;
-    return {
+    const baseCacheHitRate = period === "all" ? Number(e.lifetime_cache_hit_rate) || 0 : Number(e.week_cache_hit_rate) || 0;
+    const baseAvgTps = period === "all" ? Number(e.lifetime_avg_tps) || 0 : Number(e.week_avg_tps) || 0;
+    const modelStats = normalizeArenaModels(
+      period === "today" ? (isTodayFresh ? e.today_models : [])
+        : period === "all" ? e.lifetime_models
+          : e.week_models
+    );
+    for (const ms of modelStats) {
+      if (ms.m.toLowerCase() === "unknown model") continue;
+      const agg = modelTotals.get(ms.m) || { totalTokens: 0, userCount: 0 };
+      agg.totalTokens += ms.t;
+      agg.userCount += 1;
+      modelTotals.set(ms.m, agg);
+    }
+    const modelSumTokens = modelStats.reduce((s, x) => s + x.t, 0);
+    const shareBase = Math.max(baseTokens, modelSumTokens);
+    return { e, baseTokens, baseCostUsd, baseCacheHitRate, baseAvgTps, modelStats, shareBase };
+  });
+
+  const availableModels: ArenaModelOption[] = [...modelTotals.entries()]
+    .map(([modelName, v]) => ({ modelName, totalTokens: v.totalTokens, userCount: v.userCount }))
+    .sort((a, b) => b.totalTokens - a.totalTokens);
+
+  const rawRows = prepared.flatMap(({ e, baseTokens, baseCostUsd, baseCacheHitRate, baseAvgTps, modelStats, shareBase }) => {
+    if (activeModel) {
+      const hit = modelStats.find((ms) => ms.m === activeModel);
+      if (!hit || hit.t <= 0) return [];
+      return [{
+        userUid: e.user_uid,
+        displayName: e.display_name || "匿名极客",
+        isAnonymous: Boolean(e.is_anonymous),
+        isSelf: e.user_uid === selfUid,
+        tokens: hit.t,
+        costUsd: hit.c,
+        callCount: hit.n,
+        cacheHitRate: Math.max(0, Math.min(1, hit.h)),
+        avgTps: Math.max(0, hit.tps),
+        syncedAt: e.synced_at || "",
+        primaryModel: hit.m,
+        primaryModelShare: shareBase > 0 ? Math.min(1, hit.t / shareBase) : 1,
+        modelStats,
+      }];
+    }
+    const top = modelStats[0];
+    return [{
       userUid: e.user_uid,
       displayName: e.display_name || "匿名极客",
       isAnonymous: Boolean(e.is_anonymous),
       isSelf: e.user_uid === selfUid,
-      tokens,
-      costUsd,
+      tokens: baseTokens,
+      costUsd: baseCostUsd,
       callCount: Number(e.week_call_count) || 0,
-      cacheHitRate: Math.max(0, Math.min(1, cacheHitRate)),
-      avgTps: Math.max(0, avgTps),
+      cacheHitRate: Math.max(0, Math.min(1, baseCacheHitRate)),
+      avgTps: Math.max(0, baseAvgTps),
       syncedAt: e.synced_at || "",
-    };
+      primaryModel: top?.m || "",
+      primaryModelShare: top && shareBase > 0 ? Math.min(1, top.t / shareBase) : 0,
+      modelStats,
+    }];
   });
 
   const active = rawRows.filter((r) => r.tokens > 0);
   const totalTokens = active.reduce((s, r) => s + r.tokens, 0);
   const totalCostUsd = active.reduce((s, r) => s + r.costUsd, 0);
   const cachePool = active.length > 0 ? active : rawRows;
-  const avgCacheHitRate = cachePool.length > 0 ? cachePool.reduce((s, r) => s + r.cacheHitRate, 0) / cachePool.length : 0;
+  const cacheWeightSum = cachePool.reduce((s, r) => s + (r.tokens > 0 ? r.tokens : 1), 0);
+  const avgCacheHitRate = cacheWeightSum > 0
+    ? cachePool.reduce((s, r) => s + r.cacheHitRate * (r.tokens > 0 ? r.tokens : 1), 0) / cacheWeightSum
+    : 0;
+  const medianCacheHitRate = computeMedian(cachePool.map((r) => r.cacheHitRate));
   const tpsPool = cachePool.filter((r) => r.avgTps > 0);
-  const avgTps = tpsPool.length > 0 ? tpsPool.reduce((s, r) => s + r.avgTps, 0) / tpsPool.length : 0;
+  const tpsWeightSum = tpsPool.reduce((s, r) => s + (r.tokens > 0 ? r.tokens : 1), 0);
+  const avgTps = tpsWeightSum > 0
+    ? tpsPool.reduce((s, r) => s + r.avgTps * (r.tokens > 0 ? r.tokens : 1), 0) / tpsWeightSum
+    : 0;
+  const medianTps = computeMedian(tpsPool.map((r) => r.avgTps));
 
   rawRows.sort((a, b) => {
     if (sortKey === "cache") return b.cacheHitRate - a.cacheHitRate || b.tokens - a.tokens;
@@ -472,13 +587,17 @@ export function computeArenaBoard(
   return {
     rows,
     selfRow: rows.find((r) => r.isSelf) || null,
+    availableModels,
+    activeModel,
     benchmarks: {
-      totalParticipants: opted.length,
+      totalParticipants: activeModel ? rows.length : opted.length,
       activeParticipants: active.length,
       totalTokens,
       totalCostUsd,
       avgCacheHitRate,
+      medianCacheHitRate,
       avgTps: Math.round(avgTps * 10) / 10,
+      medianTps: Math.round(medianTps * 10) / 10,
     },
   };
 }

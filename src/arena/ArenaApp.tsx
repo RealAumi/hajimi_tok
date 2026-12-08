@@ -92,6 +92,7 @@ export function ArenaApp() {
   tabRef.current = tab;
   const [period, setPeriod] = useState<ArenaPeriod>("7d");
   const [sortKey, setSortKey] = useState<ArenaSortKey>("tokens");
+  const [modelFilter, setModelFilter] = useState<string>("");
   const [entries, setEntries] = useState<ArenaRawEntry[]>(() => readStoredArenaEntries(cfg.url));
   const [groups, setGroups] = useState<OnlineFamilyGroup[]>([]);
   const selectedGroupIdRef = useRef("");
@@ -237,8 +238,8 @@ export function ArenaApp() {
   }, [joinOpen]);
 
   const board = useMemo(
-    () => computeArenaBoard(entries, period, sortKey, session?.userUid || ""),
-    [entries, period, sortKey, session?.userUid]
+    () => computeArenaBoard(entries, period, sortKey, session?.userUid || "", undefined, modelFilter),
+    [entries, period, sortKey, session?.userUid, modelFilter]
   );
 
   const connectLocalUrl = useMemo(() => {
@@ -419,14 +420,16 @@ export function ArenaApp() {
             board={board}
             period={period}
             sortKey={sortKey}
+            modelFilter={modelFilter}
             userLabel={session?.userLabel || ""}
             isLoggedIn={Boolean(session)}
             providerLabel={cfg.providerLabel}
             podiumAvatars={PODIUM_AVATARS}
             isDark={dark}
             busy={busy}
-            onPeriodChange={setPeriod}
+            onPeriodChange={(next) => { setPeriod(next); setModelFilter(""); }}
             onSortChange={setSortKey}
+            onModelFilterChange={setModelFilter}
             onOpenJoinGuide={() => { setPromptCopied(false); setJoinOpen(true); }}
             onLoginClick={() => { if (cfg.authProvider) handleOAuthLogin(); else setTab("family"); }}
             onUpdateProfile={(displayName, isAnonymous) =>

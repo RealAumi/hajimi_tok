@@ -6,8 +6,9 @@
  */
 import { useState } from "react";
 import { Award, Check, Flame, Gauge, Pencil, Plus, ShieldCheck, Trophy, Users, Zap } from "lucide-react";
-import type { ArenaBoardModel, ArenaPeriod, ArenaSortKey } from "@/arena/arenaApi";
+import type { ArenaBoardModel, ArenaModelStat, ArenaPeriod, ArenaSortKey } from "@/arena/arenaApi";
 import { formatPercent, formatTokens, formatUsd } from "@/lib/format";
+import { formatCompactModelName } from "@/lib/models";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -63,6 +64,7 @@ export interface ArenaLeaderboardTabProps {
   board: ArenaBoardModel;
   period: ArenaPeriod;
   sortKey: ArenaSortKey;
+  modelFilter?: string;
   userLabel: string;
   isLoggedIn: boolean;
   providerLabel: string;
@@ -71,6 +73,7 @@ export interface ArenaLeaderboardTabProps {
   busy: boolean;
   onPeriodChange: (p: ArenaPeriod) => void;
   onSortChange: (k: ArenaSortKey) => void;
+  onModelFilterChange?: (modelName: string) => void;
   onOpenJoinGuide: () => void;
   onLoginClick: () => void;
   onUpdateProfile: (displayName: string, isAnonymous: boolean) => Promise<void>;
@@ -88,10 +91,20 @@ function formatAgo(iso: string): string {
   return `${Math.round(hrs / 24)} 天前`;
 }
 
+function formatModelMixTitle(stats: ArenaModelStat[], totalTokens: number): string {
+  if (!stats.length) return "";
+  const denom = Math.max(totalTokens, stats.reduce((s, x) => s + x.t, 0)) || 1;
+  return stats
+    .slice(0, 5)
+    .map((x) => `${x.m} · ${Math.round((x.t / denom) * 100)}% (${formatTokens(x.t)}, 缓存 ${formatPercent(x.h)}${x.tps > 0 ? `, ${x.tps.toFixed(1)} tok/s` : ""})`)
+    .join("\n");
+}
+
 export function ArenaLeaderboardTab({
   board,
   period,
   sortKey,
+  modelFilter = "",
   userLabel,
   isLoggedIn,
   providerLabel,
@@ -100,12 +113,14 @@ export function ArenaLeaderboardTab({
   busy,
   onPeriodChange,
   onSortChange,
+  onModelFilterChange,
   onOpenJoinGuide,
   onLoginClick,
   onUpdateProfile,
   onLeaveArena,
 }: ArenaLeaderboardTabProps) {
-  const { rows, selfRow, benchmarks } = board;
+  const { rows, selfRow, benchmarks, availableModels = [] } = board;
+  const activeModelShort = modelFilter ? formatCompactModelName(modelFilter) : "";
   const podiumByRank: Record<1 | 2 | 3, ArenaBoardModel["rows"][number] | null> = {
     1: rows[0] ?? null,
     2: rows[1] ?? null,
@@ -165,6 +180,42 @@ export function ArenaLeaderboardTab({
         </div>
       </div>
 
+      {/* 模型筛选条（上报分模型明细后自动出现，切换即按该模型重算榜单、按量加权均值与中位数） */}
+      {availableModels.length > 0 && onModelFilterChange && (
+        <div className="flex flex-wrap items-center gap-1.5 text-xs" aria-label="按模型筛选榜单">
+          <span className="text-[11px] text-[var(--theme-text-muted)]">模型：</span>
+          <button
+            type="button"
+            onClick={() => onModelFilterChange("")}
+            className={`cursor-pointer rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+              !modelFilter
+                ? "border-[var(--theme-accent)] bg-[var(--theme-accent-soft)] text-[var(--theme-accent)]"
+                : "border-[var(--theme-border)] bg-[var(--theme-surface)] text-[var(--theme-text-secondary)] hover:text-[var(--theme-text)]"
+            }`}
+          >
+            全部模型
+          </button>
+          {availableModels.slice(0, 6).map((opt) => {
+            const selected = modelFilter === opt.modelName;
+            return (
+              <button
+                key={opt.modelName}
+                type="button"
+                title={`${opt.modelName} · 全员 ${formatTokens(opt.totalTokens)}（${opt.userCount} 人使用）`}
+                onClick={() => onModelFilterChange(selected ? "" : opt.modelName)}
+                className={`cursor-pointer rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                  selected
+                    ? "border-[var(--theme-accent)] bg-[var(--theme-accent-soft)] text-[var(--theme-accent)]"
+                    : "border-[var(--theme-border)] bg-[var(--theme-surface)] text-[var(--theme-text-secondary)] hover:text-[var(--theme-text)]"
+                }`}
+              >
+                {formatCompactModelName(opt.modelName)}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
       {/* 全员基准均值 4 列 KPI */}
       <section aria-label="全员竞技台基准均值" className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
         <div className="theme-card rounded-2xl border p-3.5">
@@ -198,11 +249,18 @@ export function ArenaLeaderboardTab({
             <Zap className="size-3.5 text-emerald-500" />
             全员平均缓存率
           </div>
-          <div className="mt-1 font-mono text-xl font-bold text-emerald-600 dark:text-emerald-400 tabular-nums">
-            {formatPercent(benchmarks.avgCacheHitRate)}
+          <div className="mt-1 flex flex-wrap items-baseline gap-x-2 gap-y-0.5 font-mono tabular-nums">
+            <span className="text-xl font-bold text-emerald-600 dark:text-emerald-400">
+              {formatPercent(benchmarks.avgCacheHitRate)}
+            </span>
+            {benchmarks.totalParticipants > 0 && (
+              <span className="text-[11px] font-medium text-[var(--theme-text-muted)]">
+                中位 {formatPercent(benchmarks.medianCacheHitRate)}
+              </span>
+            )}
           </div>
           <div className="mt-0.5 text-[11px] text-[var(--theme-text-muted)]">
-            在榜用户算术均值
+            {activeModelShort ? `${activeModelShort} · ` : ""}按量加权均值 · 按人头中位数
           </div>
         </div>
 
@@ -211,11 +269,19 @@ export function ArenaLeaderboardTab({
             <Gauge className="size-3.5 text-sky-500" />
             全员平均输出速度
           </div>
-          <div className="mt-1 font-mono text-xl font-bold text-sky-600 dark:text-sky-400 tabular-nums">
-            {benchmarks.avgTps > 0 ? `${benchmarks.avgTps}` : "--"} <span className="text-xs font-normal text-[var(--theme-text-muted)]">tok/s</span>
+          <div className="mt-1 flex flex-wrap items-baseline gap-x-2 gap-y-0.5 font-mono tabular-nums">
+            <span className="text-xl font-bold text-sky-600 dark:text-sky-400">
+              {benchmarks.avgTps > 0 ? `${benchmarks.avgTps}` : "--"}{" "}
+              <span className="text-xs font-normal text-[var(--theme-text-muted)]">tok/s</span>
+            </span>
+            {benchmarks.medianTps > 0 && (
+              <span className="text-[11px] font-medium text-[var(--theme-text-muted)]">
+                中位 {benchmarks.medianTps}
+              </span>
+            )}
           </div>
           <div className="mt-0.5 text-[11px] text-[var(--theme-text-muted)]">
-            端到端有效 TPS 基准
+            {activeModelShort ? `${activeModelShort} · ` : ""}端到端 TPS 量加权 · 中位数
           </div>
         </div>
       </section>
@@ -405,12 +471,27 @@ export function ArenaLeaderboardTab({
                             {slot.rank}
                           </span>
                           {row ? (
-                            <div className="flex max-w-full flex-wrap items-center justify-center gap-1">
-                              <span className="max-w-[160px] truncate text-sm font-bold text-[var(--theme-text)]">
-                                {row.displayName}
-                              </span>
-                              {row.isSelf && <Badge variant="secondary" className="h-4 px-1.5 text-[10px]">我</Badge>}
-                              {row.isAnonymous && <Badge variant="outline" className="h-4 px-1.5 text-[10px]">匿名</Badge>}
+                            <div className="flex max-w-full flex-col items-center gap-1">
+                              <div className="flex max-w-full flex-wrap items-center justify-center gap-1">
+                                <span className="max-w-[160px] truncate text-sm font-bold text-[var(--theme-text)]">
+                                  {row.displayName}
+                                </span>
+                                {row.isSelf && <Badge variant="secondary" className="h-4 px-1.5 text-[10px]">我</Badge>}
+                                {row.isAnonymous && <Badge variant="outline" className="h-4 px-1.5 text-[10px]">匿名</Badge>}
+                              </div>
+                              {row.primaryModel && (
+                                <span
+                                  title={formatModelMixTitle(row.modelStats, row.tokens) || row.primaryModel}
+                                  className="inline-flex max-w-full items-center gap-1 truncate rounded-full border border-[var(--theme-border)] bg-[var(--theme-surface-elevated)]/80 px-2 py-0.5 font-mono text-[10px] text-[var(--theme-text-secondary)] tabular-nums"
+                                >
+                                  <span className="truncate">{formatCompactModelName(row.primaryModel)}</span>
+                                  {row.primaryModelShare > 0 && (
+                                    <span className="text-[var(--theme-text-muted)]">
+                                      {modelFilter ? `占${Math.round(row.primaryModelShare * 100)}%` : `${Math.round(row.primaryModelShare * 100)}%`}
+                                    </span>
+                                  )}
+                                </span>
+                              )}
                             </div>
                           ) : (
                             <span className="text-xs font-medium text-[var(--theme-text-muted)]">
@@ -506,6 +587,14 @@ export function ArenaLeaderboardTab({
                       <span className="truncate text-xs font-semibold text-[var(--theme-text)]">{r.displayName}</span>
                       {r.isSelf && <Badge variant="secondary" className="h-4 shrink-0 px-1.5 text-[10px]">我</Badge>}
                       {r.isAnonymous && <Badge variant="outline" className="h-4 shrink-0 px-1.5 text-[10px]">匿名</Badge>}
+                      {r.primaryModel && (
+                        <span
+                          title={formatModelMixTitle(r.modelStats, r.tokens) || r.primaryModel}
+                          className="shrink-0 rounded-full border border-[var(--theme-border)] bg-[var(--theme-surface-elevated)]/70 px-1.5 py-0.5 font-mono text-[10px] text-[var(--theme-text-muted)] tabular-nums"
+                        >
+                          {formatCompactModelName(r.primaryModel)} {Math.round(r.primaryModelShare * 100)}%
+                        </span>
+                      )}
                     </div>
 
                     <div className="space-y-1">

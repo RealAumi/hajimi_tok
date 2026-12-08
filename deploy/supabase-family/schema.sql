@@ -74,9 +74,16 @@ CREATE TABLE IF NOT EXISTS public.mitok_arena_entries (
   lifetime_tokens bigint NOT NULL DEFAULT 0,
   lifetime_cache_hit_rate numeric(6,4) NOT NULL DEFAULT 0,
   lifetime_avg_tps numeric(8,2) NOT NULL DEFAULT 0,
+  today_models jsonb NOT NULL DEFAULT '[]'::jsonb,
+  week_models jsonb NOT NULL DEFAULT '[]'::jsonb,
+  lifetime_models jsonb NOT NULL DEFAULT '[]'::jsonb,
   synced_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now()
 );
+
+ALTER TABLE public.mitok_arena_entries ADD COLUMN IF NOT EXISTS today_models jsonb NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE public.mitok_arena_entries ADD COLUMN IF NOT EXISTS week_models jsonb NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE public.mitok_arena_entries ADD COLUMN IF NOT EXISTS lifetime_models jsonb NOT NULL DEFAULT '[]'::jsonb;
 
 CREATE INDEX IF NOT EXISTS idx_mitok_arena_entries_week
   ON public.mitok_arena_entries (opted_in, week_tokens DESC);
@@ -96,9 +103,16 @@ CREATE TABLE IF NOT EXISTS public.mitok_arena_devices (
   lifetime_tokens bigint NOT NULL DEFAULT 0,
   lifetime_cache_hit_rate numeric(6,4) NOT NULL DEFAULT 0,
   lifetime_avg_tps numeric(8,2) NOT NULL DEFAULT 0,
+  today_models jsonb NOT NULL DEFAULT '[]'::jsonb,
+  week_models jsonb NOT NULL DEFAULT '[]'::jsonb,
+  lifetime_models jsonb NOT NULL DEFAULT '[]'::jsonb,
   synced_at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (user_uid, device_id)
 );
+
+ALTER TABLE public.mitok_arena_devices ADD COLUMN IF NOT EXISTS today_models jsonb NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE public.mitok_arena_devices ADD COLUMN IF NOT EXISTS week_models jsonb NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE public.mitok_arena_devices ADD COLUMN IF NOT EXISTS lifetime_models jsonb NOT NULL DEFAULT '[]'::jsonb;
 
 -- 4. RLS 辅助判定函数（SECURITY DEFINER 避免自引用死循环）
 CREATE OR REPLACE FUNCTION public.mitok_is_group_member(p_group_id uuid)
@@ -242,7 +256,45 @@ BEGIN
 END;
 $$;
 
--- 7b. 安全 RPC：多机原子汇总上报榜单（保留线上改花名/匿名，退榜后绝不复活；前端继续只读单表 mitok_arena_entries）
+-- 7a. 辅助函数：将多台设备的分模型明细 JSONB 数组按模型名合并（Token/成本/轮数求和，缓存率与 TPS 按 Token 量加权，取 Top 12）
+CREATE OR REPLACE FUNCTION public.mitok_merge_model_stats(p_arrays jsonb)
+RETURNS jsonb
+LANGUAGE sql
+IMMUTABLE
+SET search_path = public
+AS $$
+  SELECT COALESCE(jsonb_agg(obj ORDER BY (obj->>'t')::bigint DESC), '[]'::jsonb)
+  FROM (
+    SELECT jsonb_build_object(
+      'm', m,
+      't', SUM(t)::bigint,
+      'c', ROUND(SUM(c)::numeric, 4),
+      'n', SUM(n)::integer,
+      'h', COALESCE(ROUND((SUM(h * t) / NULLIF(SUM(t), 0))::numeric, 4), 0),
+      'tps', COALESCE(ROUND((SUM(CASE WHEN tps > 0 THEN tps * t ELSE 0 END) / NULLIF(SUM(CASE WHEN tps > 0 THEN t ELSE 0 END), 0))::numeric, 2), 0)
+    ) AS obj
+    FROM (
+      SELECT
+        left(trim(elem->>'m'), 64) AS m,
+        GREATEST(0, COALESCE((elem->>'t')::bigint, 0)) AS t,
+        GREATEST(0, COALESCE((elem->>'c')::numeric, 0)) AS c,
+        GREATEST(0, COALESCE((elem->>'n')::integer, 0)) AS n,
+        LEAST(1, GREATEST(0, COALESCE((elem->>'h')::numeric, 0))) AS h,
+        GREATEST(0, COALESCE((elem->>'tps')::numeric, 0)) AS tps
+      FROM jsonb_array_elements(CASE WHEN jsonb_typeof(p_arrays) = 'array' THEN p_arrays ELSE '[]'::jsonb END) arr,
+           LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(arr) = 'array' THEN arr ELSE '[]'::jsonb END) elem
+      WHERE jsonb_typeof(elem) = 'object'
+        AND COALESCE(trim(elem->>'m'), '') <> ''
+        AND COALESCE((elem->>'t')::bigint, 0) > 0
+    ) flat
+    GROUP BY m
+    ORDER BY SUM(t) DESC
+    LIMIT 12
+  ) grouped;
+$$;
+
+-- 7b. 安全 RPC：多机原子汇总上报榜单（含分模型明细合并；保留线上改花名/匿名，退榜后绝不复活；前端继续只读单表 mitok_arena_entries）
+DROP FUNCTION IF EXISTS public.mitok_sync_arena_device(text, text, bigint, numeric, bigint, numeric, integer, numeric, numeric, bigint, numeric, numeric, boolean, text, boolean);
 CREATE OR REPLACE FUNCTION public.mitok_sync_arena_device(
   p_device_id text,
   p_today_date text,
@@ -258,7 +310,10 @@ CREATE OR REPLACE FUNCTION public.mitok_sync_arena_device(
   p_lifetime_avg_tps numeric,
   p_upsert_entry boolean DEFAULT false,
   p_display_name text DEFAULT NULL,
-  p_is_anonymous boolean DEFAULT NULL
+  p_is_anonymous boolean DEFAULT NULL,
+  p_today_models jsonb DEFAULT '[]'::jsonb,
+  p_week_models jsonb DEFAULT '[]'::jsonb,
+  p_lifetime_models jsonb DEFAULT '[]'::jsonb
 )
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -280,6 +335,9 @@ DECLARE
   v_life_tokens bigint := 0;
   v_life_hit numeric(6,4) := 0;
   v_life_tps numeric(8,2) := 0;
+  v_today_models jsonb := '[]'::jsonb;
+  v_week_models jsonb := '[]'::jsonb;
+  v_life_models jsonb := '[]'::jsonb;
 BEGIN
   IF v_uid IS NULL THEN
     RAISE EXCEPTION 'Unauthorized';
@@ -310,14 +368,19 @@ BEGIN
   INSERT INTO public.mitok_arena_devices (
     user_uid, device_id, today_date, today_tokens, today_cost_usd,
     week_tokens, week_cost_usd, week_call_count, week_cache_hit_rate, week_avg_tps,
-    lifetime_tokens, lifetime_cache_hit_rate, lifetime_avg_tps, synced_at
+    lifetime_tokens, lifetime_cache_hit_rate, lifetime_avg_tps,
+    today_models, week_models, lifetime_models, synced_at
   )
   VALUES (
     v_uid, v_dev, COALESCE(p_today_date, ''), GREATEST(0, COALESCE(p_today_tokens, 0)), GREATEST(0, COALESCE(p_today_cost_usd, 0)),
     GREATEST(0, COALESCE(p_week_tokens, 0)), GREATEST(0, COALESCE(p_week_cost_usd, 0)), GREATEST(0, COALESCE(p_week_call_count, 0)),
     LEAST(1, GREATEST(0, COALESCE(p_week_cache_hit_rate, 0))), GREATEST(0, COALESCE(p_week_avg_tps, 0)),
     GREATEST(0, COALESCE(p_lifetime_tokens, 0)), LEAST(1, GREATEST(0, COALESCE(p_lifetime_cache_hit_rate, 0))),
-    GREATEST(0, COALESCE(p_lifetime_avg_tps, 0)), now()
+    GREATEST(0, COALESCE(p_lifetime_avg_tps, 0)),
+    CASE WHEN jsonb_typeof(p_today_models) = 'array' THEN p_today_models ELSE '[]'::jsonb END,
+    CASE WHEN jsonb_typeof(p_week_models) = 'array' THEN p_week_models ELSE '[]'::jsonb END,
+    CASE WHEN jsonb_typeof(p_lifetime_models) = 'array' THEN p_lifetime_models ELSE '[]'::jsonb END,
+    now()
   )
   ON CONFLICT (user_uid, device_id) DO UPDATE SET
     today_date = EXCLUDED.today_date,
@@ -331,6 +394,9 @@ BEGIN
     lifetime_tokens = EXCLUDED.lifetime_tokens,
     lifetime_cache_hit_rate = EXCLUDED.lifetime_cache_hit_rate,
     lifetime_avg_tps = EXCLUDED.lifetime_avg_tps,
+    today_models = EXCLUDED.today_models,
+    week_models = EXCLUDED.week_models,
+    lifetime_models = EXCLUDED.lifetime_models,
     synced_at = now();
 
   SELECT
@@ -360,8 +426,11 @@ BEGIN
       SUM(CASE WHEN lifetime_avg_tps > 0 AND lifetime_tokens > 0 THEN lifetime_avg_tps * lifetime_tokens ELSE 0 END)
       / NULLIF(SUM(CASE WHEN lifetime_avg_tps > 0 AND lifetime_tokens > 0 THEN lifetime_tokens ELSE 0 END), 0),
       0
-    )::numeric(8,2)
-  INTO v_dev_count, v_today_tokens, v_today_cost, v_week_tokens, v_week_cost, v_week_calls, v_week_hit, v_week_tps, v_life_tokens, v_life_hit, v_life_tps
+    )::numeric(8,2),
+    public.mitok_merge_model_stats(COALESCE(jsonb_agg(today_models) FILTER (WHERE today_date = COALESCE(p_today_date, '')), '[]'::jsonb)),
+    public.mitok_merge_model_stats(COALESCE(jsonb_agg(week_models) FILTER (WHERE synced_at >= now() - interval '14 days'), '[]'::jsonb)),
+    public.mitok_merge_model_stats(COALESCE(jsonb_agg(lifetime_models), '[]'::jsonb))
+  INTO v_dev_count, v_today_tokens, v_today_cost, v_week_tokens, v_week_cost, v_week_calls, v_week_hit, v_week_tps, v_life_tokens, v_life_hit, v_life_tps, v_today_models, v_week_models, v_life_models
   FROM public.mitok_arena_devices
   WHERE user_uid = v_uid;
 
@@ -377,6 +446,9 @@ BEGIN
     lifetime_tokens = v_life_tokens,
     lifetime_cache_hit_rate = v_life_hit,
     lifetime_avg_tps = v_life_tps,
+    today_models = v_today_models,
+    week_models = v_week_models,
+    lifetime_models = v_life_models,
     synced_at = now(),
     updated_at = now()
   WHERE user_uid = v_uid;
@@ -490,7 +562,8 @@ GRANT EXECUTE ON FUNCTION
   public.mitok_create_family_group(text, integer, text),
   public.mitok_join_family_group(text, text),
   public.mitok_rotate_invite_code(uuid),
-  public.mitok_sync_arena_device(text, text, bigint, numeric, bigint, numeric, integer, numeric, numeric, bigint, numeric, numeric, boolean, text, boolean)
+  public.mitok_merge_model_stats(jsonb),
+  public.mitok_sync_arena_device(text, text, bigint, numeric, bigint, numeric, integer, numeric, numeric, bigint, numeric, numeric, boolean, text, boolean, jsonb, jsonb, jsonb)
 TO authenticated, service_role;
 
 NOTIFY pgrst, 'reload schema';

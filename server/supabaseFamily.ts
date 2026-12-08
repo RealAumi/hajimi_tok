@@ -9,14 +9,7 @@ import fs from "node:fs";
 import type http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import type {
-  FamilyCloudState,
-  FamilyDashboardPayload,
-  FamilyMemberAction,
-  FamilyMemberSummary,
-  QuotaCycleMode,
-  TelemetryProvider,
-} from "../src/types/telemetry";
+import type { FamilyCloudState, FamilyDashboardPayload, FamilyMemberAction, FamilyMemberSummary, ModelUsageBreakdown, QuotaCycleMode, TelemetryProvider } from "../src/types/telemetry";
 
 export interface SupabaseFamilyLocalConfig {
   url: string;
@@ -255,12 +248,36 @@ export function createSupabaseFamilyBridge(
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
   }
 
+  /** 将 byModel 按去推理档位后缀的基础模型名归并（缓存率与 TPS 按 Token 量加权），取 Top 8 供竞技台按模型筛选 */
+  function compactArenaModelStats(byModel?: ModelUsageBreakdown[]) {
+    const map = new Map<string, { t: number; c: number; n: number; hw: number; tpsW: number; tpsDen: number }>();
+    for (const row of byModel || []) {
+      const t = Math.round(Number(row.totalTokens) || 0);
+      const m = String(row.modelName || "").replace(/\s*\([^)]*\)\s*$/g, "").trim().slice(0, 64);
+      if (!m || t <= 0) continue;
+      const cur = map.get(m) || { t: 0, c: 0, n: 0, hw: 0, tpsW: 0, tpsDen: 0 };
+      const tps = Number(row.avgOutputTps) || 0;
+      cur.t += t; cur.c += Number(row.estimatedCostUsd) || 0; cur.n += Math.round(Number(row.callCount) || 0);
+      cur.hw += Math.max(0, Math.min(1, Number(row.cacheHitRate) || 0)) * t;
+      if (tps > 0) { cur.tpsW += tps * t; cur.tpsDen += t; }
+      map.set(m, cur);
+    }
+    return [...map.entries()].sort((a, b) => b[1].t - a[1].t).slice(0, 8).map(([m, v]) => ({
+      m, t: v.t, c: Math.round(v.c * 10000) / 10000, n: v.n,
+      h: Math.round((v.hw / v.t) * 10000) / 10000, tps: v.tpsDen > 0 ? Math.round((v.tpsW / v.tpsDen) * 100) / 100 : 0,
+    }));
+  }
+
   async function syncArenaEntry(cfg: SupabaseFamilyLocalConfig, force = false, mode: "auto" | "upsert" = "auto"): Promise<boolean> {
     if (!cfg.userUid || !cfg.arenaOptIn) return false;
     if (!force && Date.now() - lastArenaSyncedAtMs < SYNC_THROTTLE_MS) return true;
+    const sumToday = provider.getSummary({ source: "all", cycle: "today" as QuotaCycleMode, nodeLimit: 0 });
     const sum7d = provider.getSummary({ source: "all", cycle: "7d" as QuotaCycleMode, nodeLimit: 0 });
     const sumAll = provider.getSummary({ source: "all", cycle: "all" as QuotaCycleMode, nodeLimit: 0 });
     const nowIso = new Date().toISOString();
+    const todayModels = compactArenaModelStats(sumToday.byModel);
+    const weekModels = compactArenaModelStats(sum7d.byModel);
+    const lifetimeModels = compactArenaModelStats(sumAll.byModel);
     // 今日指标优先取 sumAll，避免当天恰好跨 7 天重置点时漏算重置前消耗
     const metrics = {
       today_date: localDateKey(),
@@ -276,7 +293,7 @@ export function createSupabaseFamilyBridge(
       lifetime_avg_tps: Math.round(Number(sumAll.totals.avgOutputTps || 0) * 100) / 100,
       synced_at: nowIso, updated_at: nowIso,
     };
-    const metricSig = `${metrics.today_date}|${metrics.today_tokens}|${metrics.week_tokens}|${metrics.week_call_count}|${metrics.week_cache_hit_rate}|${metrics.week_avg_tps}|${metrics.lifetime_tokens}`;
+    const metricSig = `${metrics.today_date}|${metrics.today_tokens}|${metrics.week_tokens}|${metrics.week_call_count}|${metrics.week_cache_hit_rate}|${metrics.week_avg_tps}|${metrics.lifetime_tokens}|${weekModels[0]?.m ?? ""}:${weekModels[0]?.t ?? 0}:${weekModels.length}:${todayModels.length}`;
     const fullSig = mode === "upsert" ? `${metricSig}|${resolveArenaDisplayName(cfg)}|${Boolean(cfg.arenaAnonymous)}` : metricSig;
     if (!force && fullSig === lastArenaSig) { lastArenaSyncedAtMs = Date.now(); return true; }
 
@@ -292,8 +309,8 @@ export function createSupabaseFamilyBridge(
       cfg.arenaOptIn = false; cfg.arenaRowCreated = false; saveCfg(cfg); lastArenaSyncedAtMs = 0; lastArenaSig = "";
     };
 
-    // 优先走多机原子汇总 RPC（按 device_id 累加多台 Mac 用量、保留云端花名/匿名且不复活已退榜用户）；旧库返回 404 时平滑回退直写单表
-    const rpcCall = (upsertEntry: boolean) => pgFetch(cfg, "rpc/mitok_sync_arena_device", {
+    // 优先走多机原子汇总 RPC（含分模型明细合并、保留云端花名/匿名且不复活已退榜用户）；旧库未加列时自动降级为无模型参数调用
+    const rpcCall = (upsertEntry: boolean, withModels = true) => pgFetch(cfg, "rpc/mitok_sync_arena_device", {
       method: "POST",
       body: {
         p_device_id: cfg.deviceId || sanitizeDeviceId(), p_today_date: metrics.today_date,
@@ -304,14 +321,17 @@ export function createSupabaseFamilyBridge(
         p_upsert_entry: upsertEntry,
         p_display_name: upsertEntry ? resolveArenaDisplayName(cfg) : null,
         p_is_anonymous: upsertEntry ? Boolean(cfg.arenaAnonymous) : null,
+        ...(withModels ? { p_today_models: todayModels, p_week_models: weekModels, p_lifetime_models: lifetimeModels } : {}),
       },
     });
-    const rpcRes = await rpcCall(mode === "upsert");
+    let withModels = true;
+    let rpcRes = await rpcCall(mode === "upsert", true);
+    if (!rpcRes.ok && (rpcRes.status === 400 || rpcRes.status === 404)) { withModels = false; rpcRes = await rpcCall(mode === "upsert", false); }
     if (rpcRes.ok && rpcRes.data && typeof rpcRes.data === "object" && !Array.isArray(rpcRes.data) && "exists" in rpcRes.data) {
       const d = rpcRes.data as { exists?: boolean; display_name?: string; is_anonymous?: boolean };
       if (d.exists) { applyCloudProfile(d); return true; }
       if (cfg.arenaRowCreated) { handleOptedOut(); return false; }
-      const initRes = await rpcCall(true);
+      const initRes = await rpcCall(true, withModels);
       if (initRes.ok && initRes.data && typeof initRes.data === "object" && !Array.isArray(initRes.data)) {
         applyCloudProfile(initRes.data as { display_name?: string; is_anonymous?: boolean });
         return true;
@@ -719,25 +739,20 @@ export function createSupabaseFamilyBridge(
       saveCfg(cfg);
       return replyDash(true);
     }
-
     if (pathname === "/api/family/cloud/rotate-invite" && req.method === "POST") {
       if (!cfg.activeGroupId) { replyJson(400, { error: "未选中家庭组" }); return true; }
       const r = await pgFetch(cfg, "rpc/mitok_rotate_invite_code", { method: "POST", body: { p_group_id: cfg.activeGroupId } });
       if (!r.ok) { replyJson(r.status, { error: r.error || "重置失败" }); return true; }
       return replyDash();
     }
-
     if (pathname === "/api/family/cloud/seats" && req.method === "POST") {
       if (!cfg.activeGroupId) { replyJson(400, { error: "未选中家庭组" }); return true; }
       const body = await readJsonBody(req, 4096);
       const seatCount = Math.max(2, Math.min(32, Math.round(Number(body.seatCount) || 5)));
-      const r = await pgFetch(cfg, `mitok_family_groups?id=eq.${encodeURIComponent(cfg.activeGroupId)}`, {
-        method: "PATCH", prefer: "return=minimal", body: { seat_count: seatCount, updated_at: new Date().toISOString() },
-      });
+      const r = await pgFetch(cfg, `mitok_family_groups?id=eq.${encodeURIComponent(cfg.activeGroupId)}`, { method: "PATCH", prefer: "return=minimal", body: { seat_count: seatCount, updated_at: new Date().toISOString() } });
       if (!r.ok) { replyJson(r.status, { error: r.error || "更新人数失败" }); return true; }
       return replyDash();
     }
-
     if (pathname === "/api/family/cloud/leave" && req.method === "POST") {
       if (!cfg.activeGroupId) { replyJson(400, { error: "未选中家庭组" }); return true; }
       const body = await readJsonBody(req, 4096);
@@ -749,7 +764,6 @@ export function createSupabaseFamilyBridge(
       lastSyncedAtMs = 0; lastUsageSig = ""; lastBudgetSig = ""; lastEmptyGroupsAt = 0;
       return replyDash();
     }
-
     const mAct = pathname.match(/^\/api\/family\/cloud\/members\/([^/]+)\/action$/);
     if (mAct && req.method === "POST") {
       if (!cfg.activeGroupId) { replyJson(400, { error: "未选中家庭组" }); return true; }
@@ -759,9 +773,7 @@ export function createSupabaseFamilyBridge(
       if (body.action === "pause" || body.action === "warn" || body.action === "normal") patch.action = body.action;
       if (body.weight !== undefined && Number(body.weight) > 0) patch.weight = Math.round(Number(body.weight) * 100) / 100;
       if (Object.keys(patch).length === 0) { replyJson(400, { error: "无有效更新字段" }); return true; }
-      const r = await pgFetch(cfg, `mitok_family_members?group_id=eq.${encodeURIComponent(cfg.activeGroupId)}&user_uid=eq.${encodeURIComponent(targetUid)}`, {
-        method: "PATCH", prefer: "return=minimal", body: patch,
-      });
+      const r = await pgFetch(cfg, `mitok_family_members?group_id=eq.${encodeURIComponent(cfg.activeGroupId)}&user_uid=eq.${encodeURIComponent(targetUid)}`, { method: "PATCH", prefer: "return=minimal", body: patch });
       if (!r.ok) { replyJson(r.status, { error: r.error || "更新失败" }); return true; }
       return replyDash();
     }

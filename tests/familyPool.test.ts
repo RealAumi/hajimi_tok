@@ -608,54 +608,55 @@ describe("Generic Supabase/PostgREST family cloud sync bridge", () => {
         user_uid: "u1", display_name: "高产侠", is_anonymous: false, opted_in: true,
         today_date: "2026-12-07", today_tokens: 500_000, today_cost_usd: 12,
         week_tokens: 2_000_000, week_cost_usd: 40, week_call_count: 50, week_cache_hit_rate: 0.9, week_avg_tps: 80,
-        lifetime_tokens: 9_000_000, lifetime_cache_hit_rate: 0.88, lifetime_avg_tps: 75, synced_at: "2026-12-07T10:00:00Z",
+        lifetime_tokens: 9_000_000, lifetime_cache_hit_rate: 0.88, lifetime_avg_tps: 75,
+        week_models: [{ m: "Gemini 4 Neon", t: 1_800_000, c: 38, n: 45, h: 0.92, tps: 76 }, { m: "Gemini 3 Flash", t: 200_000, c: 2, n: 5, h: 0.72, tps: 150 }],
+        synced_at: "2026-12-07T10:00:00Z",
       },
       {
         user_uid: "u2", display_name: "匿名极客 #B2", is_anonymous: true, opted_in: true,
         today_date: "2026-12-06", today_tokens: 9_999_999, today_cost_usd: 99, // 昨日陈旧数据：今日榜应归 0
         week_tokens: 1_000_000, week_cost_usd: 20, week_call_count: 25, week_cache_hit_rate: 0.7, week_avg_tps: 40,
-        lifetime_tokens: 12_000_000, lifetime_cache_hit_rate: 0.72, lifetime_avg_tps: 45, synced_at: "2026-12-06T10:00:00Z",
+        lifetime_tokens: 12_000_000, lifetime_cache_hit_rate: 0.72, lifetime_avg_tps: 45,
+        week_models: [{ m: "Gemini 4 Neon", t: 600_000, c: 15, n: 15, h: 0.8, tps: 52 }, { m: "Claude Sonnet 4.6", t: 400_000, c: 5, n: 10, h: 0.55, tps: 30 }],
+        synced_at: "2026-12-06T10:00:00Z",
       },
     ];
     const weekBoard = computeArenaBoard(entries, "7d", "tokens", "u2", "2026-12-07");
     expect(weekBoard.rows[0].userUid).toBe("u1");
+    expect(weekBoard.rows[0].primaryModel).toBe("Gemini 4 Neon");
+    expect(weekBoard.rows[0].primaryModelShare).toBeCloseTo(0.9, 3);
     expect(weekBoard.selfRow?.rank).toBe(2);
-    expect(weekBoard.benchmarks.avgCacheHitRate).toBeCloseTo(0.8, 4);
-    expect(weekBoard.benchmarks.avgTps).toBe(60);
+    // 全员均值按消耗量（Token）加权：(0.9*2M+0.7*1M)/3M=0.8333，TPS=(80*2M+40*1M)/3M=66.7；中位数按人头为 0.8 与 60
+    expect(weekBoard.benchmarks.avgCacheHitRate).toBeCloseTo(2.5 / 3, 4);
+    expect(weekBoard.benchmarks.medianCacheHitRate).toBeCloseTo(0.8, 4);
+    expect(weekBoard.benchmarks.avgTps).toBe(66.7);
+    expect(weekBoard.benchmarks.medianTps).toBe(60);
+    // 筛选单个模型（Gemini 4 Neon）：按该模型用量重算排名、按量加权均值与中位数
+    const neonBoard = computeArenaBoard(entries, "7d", "tokens", "u2", "2026-12-07", "Gemini 4 Neon");
+    expect(neonBoard.rows).toHaveLength(2);
+    expect(neonBoard.benchmarks.totalTokens).toBe(2_400_000);
+    expect(neonBoard.benchmarks.avgCacheHitRate).toBeCloseTo((0.92 * 1.8 + 0.8 * 0.6) / 2.4, 4);
+    expect(neonBoard.benchmarks.medianTps).toBe(64);
+    expect(neonBoard.benchmarks.avgTps).toBe(70);
+    // 奇数样本含极端高值时，中位数抗离群拉偏
+    const skewedBoard = computeArenaBoard([
+      ...entries, { ...entries[0], user_uid: "u3", week_tokens: 100_000, week_cache_hit_rate: 0.96, week_avg_tps: 300 },
+    ], "7d", "tokens", "u1", "2026-12-07");
+    expect(skewedBoard.benchmarks.medianCacheHitRate).toBeCloseTo(0.9, 4);
+    expect(skewedBoard.benchmarks.medianTps).toBe(80);
 
     const todayBoard = computeArenaBoard(entries, "today", "tokens", "u1", "2026-12-07");
-    expect(todayBoard.rows[0].userUid).toBe("u1");
-    expect(todayBoard.rows[1].tokens).toBe(0);
-    expect(todayBoard.benchmarks.activeParticipants).toBe(1);
-
-    const allBoard = computeArenaBoard(entries, "all", "tokens", "u2", "2026-12-07");
-    expect(allBoard.rows[0].userUid).toBe("u2");
-
+    expect([todayBoard.rows[0].userUid, todayBoard.rows[1].tokens, todayBoard.benchmarks.activeParticipants]).toEqual(["u1", 0, 1]);
+    expect(computeArenaBoard(entries, "all", "tokens", "u2", "2026-12-07").rows[0].userUid).toBe("u2");
     // 校验 URL ?tab=family|arena 与深链构造（兼容 #family 并忽略 OAuth #access_token）
-    expect(parseArenaTabFromLocation("?tab=family", "")).toBe("family");
-    expect(parseArenaTabFromLocation("?tab=arena", "#family")).toBe("arena");
-    expect(parseArenaTabFromLocation("", "#family")).toBe("family");
-    expect(parseArenaTabFromLocation("", "#access_token=abc&token_type=bearer")).toBe("arena");
+    expect([parseArenaTabFromLocation("?tab=family", ""), parseArenaTabFromLocation("?tab=arena", "#family"), parseArenaTabFromLocation("", "#family"), parseArenaTabFromLocation("", "#access_token=abc&token_type=bearer")]).toEqual(["family", "arena", "family", "arena"]);
     expect(buildArenaTabUrl("https://example.com/web/", "family")).toBe("https://example.com/web/?tab=family");
     expect(buildArenaTabUrl("https://example.com/web/?tab=family", "arena")).toBe("https://example.com/web/?tab=arena");
-
     // 校验本机一键直连编码/解码（含中文 label、非安全 URL 拦截）与公开版 1 行命令生成
-    const connectUrl = encodeConnectArenaUrl({
-      url: "https://demo.supabase.co",
-      anonKey: "eyJhbGciOiJIUzI1NiJ9.public-anon-key-value",
-      authProvider: "sso",
-      providerLabel: "企业 SSO",
-      arenaUrl: "https://arena.example.com/web/",
-    });
-    const decoded = decodeConnectArenaHash(new URL(connectUrl).hash);
-    expect(decoded?.url).toBe("https://demo.supabase.co");
-    expect(decoded?.providerLabel).toBe("企业 SSO");
-    expect(decodeConnectArenaHash("#connect_arena=invalid")).toBeNull();
-    const joinCmd = buildJoinCommandFromConfig(
-      { url: "https://demo.supabase.co", anonKey: "eyJhbGciOiJIUzI1NiJ9.public-anon-key-value", authProvider: "sso", providerLabel: "企业 SSO" },
-      "https://arena.example.com/web/",
-      "https://mirror.example.com/mitok.git"
-    );
+    const demoCfg = { url: "https://demo.supabase.co", anonKey: "eyJhbGciOiJIUzI1NiJ9.public-anon-key-value", authProvider: "sso", providerLabel: "企业 SSO" };
+    const decoded = decodeConnectArenaHash(new URL(encodeConnectArenaUrl({ ...demoCfg, arenaUrl: "https://arena.example.com/web/" })).hash);
+    expect([decoded?.url, decoded?.providerLabel, decodeConnectArenaHash("#connect_arena=invalid")]).toEqual(["https://demo.supabase.co", "企业 SSO", null]);
+    const joinCmd = buildJoinCommandFromConfig(demoCfg, "https://arena.example.com/web/", "https://mirror.example.com/mitok.git");
     expect(joinCmd).toContain("https://github.com/ledondev520/hajimi_tok.git");
     expect(joinCmd).toContain("scripts/join-arena.mjs --bootstrap --join");
     expect(joinCmd).toContain("https://mirror.example.com/mitok.git");
@@ -672,7 +673,12 @@ describe("Generic Supabase/PostgREST family cloud sync bridge", () => {
     const makeSummary = (todayTok: number, totTok: number): DashboardSummaryPayload => ({
       health: { dataDir: tmp, exists: true, summaryDbAvailable: true, conversationDbCount: 1, transcriptCount: 1, sqliteReadMode: "wal-readonly", scanDurationMs: 1, scannedAt: nowIso, warnings: [] },
       totals: { conversationCount: 1, subagentCount: 0, callCount: 5, inputTokens: totTok, cacheReadTokens: 0, outputTokens: 10_000, thinkingTokens: 0, responseTokens: 10_000, totalTokens: totTok, cacheHitRate: 0.7, avgLatencyMs: 900, avgTtftMs: 180, avgOutputTps: 60, avgStreamingTps: 120, estimatedCostUsd: 10, cacheSavedUsd: 2, todayTotalTokens: todayTok, todayEstimatedCostUsd: 3 },
-      liveQuota: {}, callTimeline: [], dailyTrend: [], byModel: [], byWorkspace: [], conversations: [], availableWorkspaces: [], availableModels: [],
+      liveQuota: {}, callTimeline: [], dailyTrend: [],
+      byModel: [
+        { modelName: "Gemini 4 Neon (XHigh)", modelId: "neon", conversationCount: 1, callCount: 4, inputTokens: totTok * 0.7, cacheReadTokens: 0, outputTokens: 8000, thinkingTokens: 0, responseTokens: 8000, totalTokens: Math.round(totTok * 0.8), cacheHitRate: 0.9, avgLatencyMs: 800, avgOutputTps: 65, avgStreamingTps: 100, estimatedCostUsd: 8, cacheSavedUsd: 1, shareOfTotalTokens: 0.8 },
+        { modelName: "Gemini 4 Neon (High)", modelId: "neon", conversationCount: 1, callCount: 1, inputTokens: totTok * 0.2, cacheReadTokens: 0, outputTokens: 2000, thinkingTokens: 0, responseTokens: 2000, totalTokens: Math.round(totTok * 0.2), cacheHitRate: 0.8, avgLatencyMs: 700, avgOutputTps: 85, avgStreamingTps: 110, estimatedCostUsd: 2, cacheSavedUsd: 0.2, shareOfTotalTokens: 0.2 },
+      ],
+      byWorkspace: [], conversations: [], availableWorkspaces: [], availableModels: [],
     });
     const mockProvider: TelemetryProvider = {
       getSummary: (opts) => (opts?.cycle === "all" ? makeSummary(999_000, weekTokens + 1_000_000) : makeSummary(111_000, weekTokens)),
@@ -770,6 +776,8 @@ describe("Generic Supabase/PostgREST family cloud sync bridge", () => {
       expect(rpcPayloads).toHaveLength(1);
       expect(rpcPayloads[0].p_device_id).toBe("mac-office");
       expect(rpcPayloads[0].p_upsert_entry).toBe(false);
+      // 校验去推理档位后缀归并后的分模型明细上报
+      expect(rpcPayloads[0].p_week_models).toEqual([{ m: "Gemini 4 Neon", t: 700_000, c: 10, n: 5, h: 0.88, tps: 69 }]);
       expect(JSON.parse(fs.readFileSync(cfgPath, "utf8")).arenaAlias).toBe("双机侠");
       rpcExists = false;
       const fcRpc2 = createLocalFamilyController(mockProvider, { stateRootDir: stateRoot, configDir, fetchImpl: rpcFetch });
