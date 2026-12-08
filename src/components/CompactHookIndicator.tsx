@@ -76,13 +76,29 @@ export function CompactHookIndicator() {
     }
   };
 
-  const tooltipText = isOk
-    ? "400K 正常"
+  const statusLabel = isOk
+    ? "正常"
+    : health.status === "disabled"
+      ? "已关闭"
+      : health.status === "warn"
+        ? "需注意"
+        : "异常";
+  const tooltipTitle = `400K 上下文压缩提醒 Hook · ${statusLabel}`;
+  const tooltipDetail = isOk
+    ? "单会话上下文达 400K 时自动提醒 /compact · 点击复检"
+    : health.lastErrorSnippet
+      ? `${health.summary}：${health.lastErrorSnippet}`
+      : health.summary;
+  const tooltipAction = isOk
+    ? null
     : health.canRepair
-      ? `${health.summary} · 点击修复`
-      : health.lastErrorSnippet
-        ? `${health.summary}：${health.lastErrorSnippet}`
-        : health.summary;
+      ? health.status === "disabled"
+        ? "点击重新启用 · 单会话达 400K 自动提醒 /compact"
+        : "点击一键修复 · 单会话达 400K 自动提醒 /compact"
+      : "单会话达 400K 自动提醒 /compact · 点击复检";
+  const ariaLabel = tooltipAction
+    ? `${tooltipTitle}，${tooltipDetail}，${tooltipAction}`
+    : `${tooltipTitle}，${tooltipDetail}`;
 
   return (
     <Tooltip>
@@ -93,7 +109,7 @@ export function CompactHookIndicator() {
           size="xs"
           disabled={busy}
           onClick={() => void handleClick()}
-          aria-label={tooltipText}
+          aria-label={ariaLabel}
           className={`h-7 w-7 shrink-0 gap-1.5 rounded-lg p-0 text-[11px] font-medium tabular-nums sm:h-8 sm:w-auto sm:px-2 ${
             isOk
               ? "border-emerald-500/35 bg-emerald-500/8 text-emerald-700 hover:bg-emerald-500/12 dark:text-emerald-300"
@@ -115,7 +131,11 @@ export function CompactHookIndicator() {
           <span className="hidden sm:inline">400K</span>
         </Button>
       </TooltipTrigger>
-      <TooltipContent>{tooltipText}</TooltipContent>
+      <TooltipContent className="max-w-xs space-y-1 p-2.5 text-left text-[11px]">
+        <div className="font-semibold">{tooltipTitle}</div>
+        <div className={isOk ? "opacity-80" : "break-words opacity-90"}>{tooltipDetail}</div>
+        {tooltipAction && <div className="opacity-75">{tooltipAction}</div>}
+      </TooltipContent>
     </Tooltip>
   );
 }
