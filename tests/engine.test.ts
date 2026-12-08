@@ -276,8 +276,8 @@ describe("AntiGravity Token Engine", () => {
     ]);
     expect(shortcuts.map((s) => `${s.label}:${s.hotkey}:${s.modelQuery}`)).toEqual([
       "全部:1:",
-      "Claude 池:2:pool:claude",
-      "Gemini 池:3:pool:gemini",
+      "Claude:2:pool:claude",
+      "Gemini:3:pool:gemini",
     ]);
     expect(shortcuts[1].tooltip).toContain("Opus 5.5");
     expect(shortcuts[1].tooltip).toContain("Sonnet 5.5");

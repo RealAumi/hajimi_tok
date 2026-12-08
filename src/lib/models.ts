@@ -17,7 +17,7 @@ export { resolveModelPool, matchesModelQuery, type ModelPoolKind };
 export interface ModelShortcutItem {
   tabValue: string; // Tabs 唯一值
   modelQuery: string; // 传给 /api/summary?model= 的配额池标识（如 pool:claude / pool:gemini）
-  label: string; // 顶栏紧凑展示名称（如 Claude 池 / Gemini 池）
+  label: string; // 顶栏紧凑展示名称（如 全部 / Claude / Gemini）
   tooltip: string; // 悬停说明当前池涵盖的具体模型列表
   hotkey: string; // 数字快捷键（1~9）
 }
@@ -92,8 +92,8 @@ export function buildModelShortcuts(availableModels: string[]): ModelShortcutIte
 
   const items: ModelShortcutItem[] = [
     { tabValue: "all", modelQuery: "", label: "全部", tooltip: "汇总全部配额池的总体消耗", hotkey: "1" },
-    { tabValue: "pool:claude", modelQuery: "pool:claude", label: "Claude 池", tooltip: claudeDesc, hotkey: "2" },
-    { tabValue: "pool:gemini", modelQuery: "pool:gemini", label: "Gemini 池", tooltip: geminiDesc, hotkey: "3" },
+    { tabValue: "pool:claude", modelQuery: "pool:claude", label: "Claude", tooltip: claudeDesc, hotkey: "2" },
+    { tabValue: "pool:gemini", modelQuery: "pool:gemini", label: "Gemini", tooltip: geminiDesc, hotkey: "3" },
   ];
 
   let nextKey = 4;
