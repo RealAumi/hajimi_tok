@@ -769,7 +769,7 @@ function bootstrapServer(): void {
   const runBgSync = () => {
     if (bgSyncRunning) return;
     bgSyncRunning = true;
-    void familyController.backgroundSync().catch(() => {}).finally(() => { bgSyncRunning = false; });
+    void familyController.backgroundSync().then(() => reportOfficialResetsToSupabase()).catch(() => {}).finally(() => { bgSyncRunning = false; });
   };
   const bgSyncInit = setTimeout(runBgSync, 20_000);
   const bgSyncTimer = setInterval(runBgSync, 3 * 60_000);

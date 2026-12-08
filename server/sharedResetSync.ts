@@ -1,5 +1,5 @@
 /**
- * Input: node:fs、node:os、node:path、./resetStore 的 resolveResetStorePath 与 Supabase PostgREST RPC 接口。
+ * Input: node:fs、node:os、node:path、./resetStore 的 resolveResetStorePath、./sources 的 discoverLocalDataSources 与 Supabase PostgREST RPC 接口。
  * Output: 导出 readSupabaseResetConfig()、extractVerifiedEarlyResetReports()、fetchCrowdSharedResets() 与 reportOfficialResetsToSupabase()，实现零打扰全网共建重置日历拉取与防噪声脱敏上报。
  * Pos: Supabase 全网共建公共重置日历客户端同步模块，供 server/index.ts 后台定时同步调用（server/sharedResetSync.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
@@ -8,6 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { resolveResetStorePath } from "./resetStore";
+import { discoverLocalDataSources } from "./sources";
 
 const SEVEN_DAYS_MS = 7 * 86_400_000;
 const EARLY_MIN_GAP_MS = 3 * 3_600_000; // 最短提前重置间隔（3 小时，排除采样微抖动）
@@ -119,9 +120,23 @@ export async function fetchCrowdSharedResets(options?: {
   }
 }
 
+/** 收集默认及所有本地发现账号（含 T3 隔离实例）的 resets.json 路径（去重）。 */
+function collectLocalResetPaths(explicitPath?: string, extraPaths?: string[]): string[] {
+  if (explicitPath) return [resolveResetStorePath(explicitPath)];
+  if (extraPaths) return [...new Set(extraPaths.filter(Boolean).map((p) => path.resolve(p)))];
+  const paths = new Set<string>([resolveResetStorePath()]);
+  try {
+    for (const src of discoverLocalDataSources()) {
+      if (src.stateDir) paths.add(path.join(src.stateDir, "resets.json"));
+    }
+  } catch { /* 静默回退默认单路径 */ }
+  return [...paths];
+}
+
 /** 静默上报本机经证实的提前重置至 Supabase 共建池（仅已登录云同步且未退订时触发，仅传 pool + 新旧时间戳，零隐私） */
 export async function reportOfficialResetsToSupabase(options?: {
   resetsPath?: string;
+  resetsPaths?: string[];
   rawEntries?: unknown;
   config?: SupabaseResetSyncConfig | null;
   configDir?: string;
@@ -134,11 +149,19 @@ export async function reportOfficialResetsToSupabase(options?: {
   if (!cfg || !cfg.shareResetSignals || !cfg.accessToken || !cfg.userUid) return 0;
   let rawEntries = options?.rawEntries;
   if (rawEntries === undefined) {
-    const filePath = resolveResetStorePath(options?.resetsPath);
-    if (!fs.existsSync(filePath)) return 0;
-    try { rawEntries = JSON.parse(fs.readFileSync(filePath, "utf8")); } catch { return 0; }
+    const combined: unknown[] = [];
+    for (const filePath of collectLocalResetPaths(options?.resetsPath, options?.resetsPaths)) {
+      if (!fs.existsSync(filePath)) continue;
+      try {
+        const parsed: unknown = JSON.parse(fs.readFileSync(filePath, "utf8"));
+        if (Array.isArray(parsed)) combined.push(...parsed);
+      } catch { /* 单个文件损坏时跳过 */ }
+    }
+    if (combined.length === 0) return 0;
+    rawEntries = combined;
   }
-  const signals = extractVerifiedEarlyResetReports(rawEntries, options?.nowMs ?? Date.now());
+  const signals = extractVerifiedEarlyResetReports(rawEntries, options?.nowMs ?? Date.now())
+    .sort((a, b) => Date.parse(a.cycleStartIso) - Date.parse(b.cycleStartIso));
   if (signals.length === 0) return 0;
   const fetchFn = options?.fetchImpl || fetch;
   const dedupe = options?.dedupeSet || REPORTED_DEDUPE_KEYS;

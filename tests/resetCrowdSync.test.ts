@@ -305,5 +305,25 @@ describe("Layer 2: Supabase crowd-sourced reset sync", () => {
       p_cycle_start_at: "2026-12-08T08:00:00.000Z",
       p_prev_cycle_start_at: "2026-12-06T00:00:00.000Z",
     });
+
+    // 多账号 resetsPaths 扫描：T3 隔离账号存在合法信号时也能被扫描上报，且按更早时间优先上报
+    const multiDir = mkTmp();
+    const t3Resets = path.join(multiDir, "t3-resets.json");
+    fs.writeFileSync(t3Resets, JSON.stringify([
+      { id: "auto-live:claude:t3", pool: "claude", timestamp: "2026-12-08T06:00:00.000Z", prevTimestamp: "2026-12-06T00:00:00.000Z" },
+    ]));
+    const prevCount = calls.length;
+    expect(await reportOfficialResetsToSupabase({
+      resetsPaths: [t3Resets],
+      config: loggedCfg,
+      fetchImpl: mockFetch,
+      nowMs,
+      dedupeSet: new Set(),
+    })).toBe(1);
+    expect(calls[prevCount].body).toEqual({
+      p_pool: "claude",
+      p_cycle_start_at: "2026-12-08T06:00:00.000Z",
+      p_prev_cycle_start_at: "2026-12-06T00:00:00.000Z",
+    });
   });
 });
