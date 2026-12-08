@@ -62,9 +62,11 @@ function PixelStarSvg({ color, size }: { color: string; size: number }) {
 export function BrandLogo({
   className,
   avatar = AVATAR_MILESTONES[0],
+  resolvedMode,
 }: {
   className?: string;
   avatar?: AvatarMilestoneMeta;
+  resolvedMode?: "light" | "dark";
 }) {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const comboRef = useRef<number>(0);
@@ -184,28 +186,44 @@ export function BrandLogo({
             animClass
           )}
         >
-          <img
-            src={avatar.lightSrc}
-            alt="MiTok"
-            data-logo-variant="light"
-            data-avatar-tier={avatar.id}
-            width={32}
-            height={32}
-            decoding="async"
-            draggable={false}
-            className={cn("block size-7 shrink-0 select-none object-contain dark:hidden sm:size-8", className)}
-          />
-          <img
-            src={avatar.darkSrc}
-            alt="MiTok"
-            data-logo-variant="dark"
-            data-avatar-tier={avatar.id}
-            width={32}
-            height={32}
-            decoding="async"
-            draggable={false}
-            className={cn("hidden size-7 shrink-0 select-none object-contain dark:block sm:size-8", className)}
-          />
+          {resolvedMode ? (
+            <img
+              src={resolvedMode === "dark" ? avatar.darkSrc : avatar.lightSrc}
+              alt="MiTok"
+              data-logo-variant={resolvedMode}
+              data-avatar-tier={avatar.id}
+              width={32}
+              height={32}
+              decoding="async"
+              draggable={false}
+              className={cn("block size-7 shrink-0 select-none object-contain sm:size-8", className)}
+            />
+          ) : (
+            <>
+              <img
+                src={avatar.lightSrc}
+                alt="MiTok"
+                data-logo-variant="light"
+                data-avatar-tier={avatar.id}
+                width={32}
+                height={32}
+                decoding="async"
+                draggable={false}
+                className={cn("block size-7 shrink-0 select-none object-contain dark:hidden sm:size-8", className)}
+              />
+              <img
+                src={avatar.darkSrc}
+                alt="MiTok"
+                data-logo-variant="dark"
+                data-avatar-tier={avatar.id}
+                width={32}
+                height={32}
+                decoding="async"
+                draggable={false}
+                className={cn("hidden size-7 shrink-0 select-none object-contain dark:block sm:size-8", className)}
+              />
+            </>
+          )}
         </span>
         {sparks.length > 0 && (
           <span className="pointer-events-none absolute inset-0 overflow-visible" aria-hidden="true">

@@ -37,7 +37,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { TooltipProvider } from "@/components/ui/tooltip";
 
 const WEEKDAYS = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]; // 月历表头（周一为首列）
 const POOL_LABEL: Record<QuotaResetEvent["pool"], string> = {
@@ -60,13 +60,15 @@ function toDatetimeLocalValue(d: Date): string {
 export function ResetCalendarPage({
   theme,
   onNavigateHome,
+  initialSources,
 }: {
   theme: ThemeController;
   onNavigateHome?: () => void;
+  initialSources?: DataSourceInfo[];
 }) {
   // 0. 主题、重置记录列表、当前查看月份、选中日期与登记表单状态
   const avatar = useAvatarMilestoneState(0, theme.resolvedMode, true);
-  const [sources, setSources] = useState<DataSourceInfo[]>([]);
+  const [sources, setSources] = useState<DataSourceInfo[]>(() => initialSources ?? []);
   const [selectedDayKey, setSelectedDayKey] = useState<string | null>(null);
   const [activeSource, setActiveSource] = useState<string>(() => {
     try {
@@ -110,8 +112,14 @@ export function ResetCalendarPage({
   const sourceQuery = activeSource ? `?source=${encodeURIComponent(activeSource)}` : "";
 
   useEffect(() => {
+    // 路由内跳转已有主面板传入的 sources 时零请求直用；直开 /calendar 则走 lite=1 极速元数据路径免触发全历史聚合
+    if (initialSources && initialSources.length > 0) {
+      setSources(initialSources);
+      if (!activeSource && initialSources.length > 1) setActiveSource(initialSources[0].id);
+      return;
+    }
     let cancelled = false;
-    fetch("/api/sources")
+    fetch("/api/sources?lite=1")
       .then((res) => (res.ok ? res.json() : null))
       .then((data: { sources?: DataSourceInfo[] } | null) => {
         if (cancelled || !data?.sources) return;
@@ -124,7 +132,7 @@ export function ResetCalendarPage({
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [initialSources]);
 
   useEffect(() => {
     document.title = "MiTok · 重置日历";
@@ -273,7 +281,7 @@ export function ResetCalendarPage({
         <header className="theme-header sticky top-0 z-30 border-b pt-[env(safe-area-inset-top)]">
           <div className="mx-auto flex max-w-[1320px] flex-wrap items-center justify-between gap-2 px-3 py-2 sm:px-6 sm:py-2.5">
             <div className="flex min-w-0 items-center gap-2">
-              <BrandLogo avatar={avatar.active} />
+              <BrandLogo avatar={avatar.active} resolvedMode={theme.resolvedMode} />
               <h1 className="shrink-0 text-[13px] font-semibold tracking-tight text-[var(--theme-text)]">
                 重置日历
               </h1>
@@ -554,42 +562,32 @@ export function ResetCalendarPage({
                               ? "border border-dashed border-[var(--theme-border)] bg-[var(--theme-surface-muted)] text-[var(--theme-text-muted)] line-through"
                               : "border border-dashed border-amber-500/65 bg-amber-500/10 text-amber-800 dark:text-amber-300";
 
+                          const pillTitle = [
+                            `${isActual ? "实际重置" : "+7d 自然重置"} · ${POOL_LABEL[it.pool]}`,
+                            formatDateTime(new Date(it.timestampMs).toISOString()),
+                            it.note || "",
+                            isSuperseded && it.supersededByMs
+                              ? `已于 ${formatDateTime(new Date(it.supersededByMs).toISOString()).slice(0, 11)} 提前重置`
+                              : "",
+                          ]
+                            .filter(Boolean)
+                            .join("\n");
+
                           return (
-                            <Tooltip key={it.key}>
-                              <TooltipTrigger asChild>
-                                <div
-                                  className={`cursor-pointer truncate rounded-md px-1.5 py-0.5 font-mono text-[10px] leading-tight tabular-nums ${pillCls}`}
-                                >
-                                  {it.timeText}{" "}
-                                  {isActual
-                                    ? it.pool === "all"
-                                      ? "双池"
-                                      : it.pool === "gemini"
-                                        ? "Gem"
-                                        : "Cla"
-                                    : "+7d"}
-                                </div>
-                              </TooltipTrigger>
-                              <TooltipContent className="max-w-xs space-y-0.5 text-[11px]">
-                                <div className="font-semibold">
-                                  {isActual ? "实际重置" : "+7d 自然重置"} · {POOL_LABEL[it.pool]}
-                                </div>
-                                <div className="font-mono">
-                                  {formatDateTime(new Date(it.timestampMs).toISOString())}
-                                </div>
-                                {it.note && <div>{it.note}</div>}
-                                {isSuperseded && it.supersededByMs && (
-                                  <div className="text-amber-300 dark:text-amber-700">
-                                    已于{" "}
-                                    {formatDateTime(new Date(it.supersededByMs).toISOString()).slice(
-                                      0,
-                                      11
-                                    )}{" "}
-                                    提前重置
-                                  </div>
-                                )}
-                              </TooltipContent>
-                            </Tooltip>
+                            <div
+                              key={it.key}
+                              title={pillTitle}
+                              className={`cursor-pointer truncate rounded-md px-1.5 py-0.5 font-mono text-[10px] leading-tight tabular-nums ${pillCls}`}
+                            >
+                              {it.timeText}{" "}
+                              {isActual
+                                ? it.pool === "all"
+                                  ? "双池"
+                                  : it.pool === "gemini"
+                                    ? "Gem"
+                                    : "Cla"
+                                : "+7d"}
+                            </div>
                           );
                         })}
                       </div>

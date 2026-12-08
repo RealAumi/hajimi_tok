@@ -245,6 +245,7 @@ export function createTelemetryService(
       const needTimeline = options.nodeLimit !== 0;
       const todayKey = toLocalBucketKeys(nowMs)?.dayKey ?? "";
       const dayMap = new Map<string, UsageTimeBucket>();
+      const dayModelMaps = new Map<string, Map<string, NonNullable<UsageTimeBucket["models"]>[number]>>();
       const modelAgg = new Map<
         string,
         ModelUsageBreakdown & { convIds: Set<string>; latencySum: number; timedCalls: number; timedOut: number; timedLatMs: number; streamOut: number; streamMs: number }
@@ -299,16 +300,18 @@ export function createTelemetryService(
             RAW_TTL_CACHE.set(rawConv.steps, ttlRes);
           }
           const convTimeFilter = filterForConv(conv);
-          const matchedObs = ttlRes.observations.filter((obs) => {
-            const mName = obs.modelName ?? "";
-            const mId = obs.modelId ?? "";
-            if (modelQuery && !matchesModelQuery(mName, mId, modelQuery)) return false;
-            if (convTimeFilter) {
-              const ts = Date.parse(obs.timestamp);
-              if (Number.isNaN(ts) || !convTimeFilter(mName, mId, ts)) return false;
-            }
-            return true;
-          });
+          const matchedObs = !modelQuery && !convTimeFilter
+            ? ttlRes.observations
+            : ttlRes.observations.filter((obs) => {
+                const mName = obs.modelName ?? "";
+                const mId = obs.modelId ?? "";
+                if (modelQuery && !matchesModelQuery(mName, mId, modelQuery)) return false;
+                if (convTimeFilter) {
+                  const ts = Date.parse(obs.timestamp);
+                  if (Number.isNaN(ts) || !convTimeFilter(mName, mId, ts)) return false;
+                }
+                return true;
+              });
           if (matchedObs.length > 0) {
             convTtlMap.set(conv.conversationId, aggregateCacheTtlObservations(matchedObs, false));
             const wsObs = wsTtlObsMap.get(wk) ?? [];
@@ -333,10 +336,17 @@ export function createTelemetryService(
               todayTotalTokens += s.totalTokens;
               todayEstimatedCostUsd += s.estimatedCostUsd;
             }
-            const b = dayMap.get(bk.dayKey) ?? {
-              bucketKey: bk.dayKey, label: bk.dayLabel, callCount: 0, inputTokens: 0, cacheReadTokens: 0,
-              outputTokens: 0, thinkingTokens: 0, totalTokens: 0, estimatedCostUsd: 0, models: [],
-            };
+            let b = dayMap.get(bk.dayKey);
+            let bmMap = dayModelMaps.get(bk.dayKey);
+            if (!b || !bmMap) {
+              b = {
+                bucketKey: bk.dayKey, label: bk.dayLabel, callCount: 0, inputTokens: 0, cacheReadTokens: 0,
+                outputTokens: 0, thinkingTokens: 0, totalTokens: 0, estimatedCostUsd: 0, models: [],
+              };
+              bmMap = new Map();
+              dayMap.set(bk.dayKey, b);
+              dayModelMaps.set(bk.dayKey, bmMap);
+            }
             b.callCount++;
             b.inputTokens += s.inputTokens;
             b.cacheReadTokens += s.cacheReadTokens;
@@ -344,14 +354,14 @@ export function createTelemetryService(
             b.thinkingTokens += s.thinkingTokens;
             b.totalTokens += s.totalTokens;
             b.estimatedCostUsd += s.estimatedCostUsd;
-            const bmList = b.models ?? (b.models = []);
-            let bm = bmList.find((m) => m.modelName === mk);
+            let bm = bmMap.get(mk);
             if (!bm) {
               bm = {
                 modelName: mk, modelId: s.modelId || mk, callCount: 0,
                 inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, totalTokens: 0, estimatedCostUsd: 0,
               };
-              bmList.push(bm);
+              b.models!.push(bm);
+              bmMap.set(mk, bm);
             }
             bm.callCount++;
             bm.inputTokens += s.inputTokens;
@@ -359,7 +369,6 @@ export function createTelemetryService(
             bm.outputTokens += s.outputTokens;
             bm.totalTokens += s.totalTokens;
             bm.estimatedCostUsd += s.estimatedCostUsd;
-            dayMap.set(bk.dayKey, b);
           }
           const mItem = modelAgg.get(mk) ?? {
             modelName: mk, modelId: s.modelId || mk, conversationCount: 0, callCount: 0,

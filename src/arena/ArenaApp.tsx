@@ -37,6 +37,27 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
 const RETURN_TAB_KEY = "mitok_arena_return_tab_v1";
+const ARENA_SNAP_KEY = "mitok_arena_board_snap_v1";
+const ARENA_SNAP_TTL_MS = 24 * 60 * 60 * 1000;
+
+function readStoredArenaEntries(url: string): ArenaRawEntry[] {
+  if (!url || typeof window === "undefined") return [];
+  try {
+    const parsed = JSON.parse(window.localStorage.getItem(ARENA_SNAP_KEY) || "") as { url?: string; savedAt?: number; entries?: ArenaRawEntry[] };
+    if (parsed?.url !== url || !Array.isArray(parsed.entries)) return [];
+    if (typeof parsed.savedAt === "number" && Date.now() - parsed.savedAt > ARENA_SNAP_TTL_MS) return [];
+    return parsed.entries;
+  } catch {
+    return [];
+  }
+}
+
+function writeStoredArenaEntries(url: string, entries: ArenaRawEntry[]): void {
+  if (!url || typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(ARENA_SNAP_KEY, JSON.stringify({ url, savedAt: Date.now(), entries }));
+  } catch { /* ignore */ }
+}
 
 function readInitialTab(): ArenaTab {
   if (typeof window === "undefined") return "arena";
@@ -71,7 +92,7 @@ export function ArenaApp() {
   tabRef.current = tab;
   const [period, setPeriod] = useState<ArenaPeriod>("7d");
   const [sortKey, setSortKey] = useState<ArenaSortKey>("tokens");
-  const [entries, setEntries] = useState<ArenaRawEntry[]>([]);
+  const [entries, setEntries] = useState<ArenaRawEntry[]>(() => readStoredArenaEntries(cfg.url));
   const [groups, setGroups] = useState<OnlineFamilyGroup[]>([]);
   const selectedGroupIdRef = useRef("");
   const [familyDetail, setFamilyDetail] = useState<OnlineFamilyDetail | null>(null);
@@ -140,9 +161,12 @@ export function ArenaApp() {
     const fresh = rawSession ? await ensureFreshSession(cfg, rawSession) : null;
     if (rawSession && !fresh) setSession(null);
     const arenaRows = fresh
-      ? await pgCall<ArenaRawEntry[]>(cfg, fresh, ARENA_ENTRIES_QUERY).catch(() => [])
-      : await pgPublicSelect<ArenaRawEntry[]>(cfg, ARENA_ENTRIES_QUERY).catch(() => []);
-    setEntries(Array.isArray(arenaRows) ? arenaRows : []);
+      ? await pgCall<ArenaRawEntry[]>(cfg, fresh, ARENA_ENTRIES_QUERY).catch(() => null)
+      : await pgPublicSelect<ArenaRawEntry[]>(cfg, ARENA_ENTRIES_QUERY).catch(() => null);
+    if (Array.isArray(arenaRows)) {
+      setEntries(arenaRows);
+      writeStoredArenaEntries(cfg.url, arenaRows);
+    }
   }, [cfg, session]);
 
   const refreshFamily = useCallback(async (activeSession?: ArenaSession | null, targetGroupId?: string) => {

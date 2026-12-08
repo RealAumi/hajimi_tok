@@ -157,6 +157,8 @@ export function createMultiSourceTelemetryService(
     // 单源路径同样缓存周配额与组装后的稳定引用：1) 避免每次 /api/summary 额外跑 2 次全池 getSummary；2) 保证 HTTP 层 WeakMap ETag/gzip 缓存稳定命中
     let singleWeeklyKey = "";
     let singleWeeklyVal: DataSourceInfo["weeklyQuota"] = undefined;
+    let singleSourcesKey = "";
+    let singleSourcesVal: DataSourceInfo[] | null = null;
     const singleAssembledCache = new WeakMap<DashboardSummaryPayload, { key: string; payload: DashboardSummaryPayload }>();
     const getSingleWeeklyQuota = (explicitNowMs?: number): DataSourceInfo["weeklyQuota"] => {
       const scanVer = singleScanner ? singleScanner.scan(false).version : 0;
@@ -171,7 +173,14 @@ export function createMultiSourceTelemetryService(
     };
     return {
       ...base,
-      getSources: () => [buildSourceInfo(onlyEntry, base.getSummary({ cycle: "all", nodeLimit: 0 }), getSingleWeeklyQuota())],
+      getSourceMetas: () => [{ id: only.id, label: only.label, kind: only.kind, dataDir: only.dataDir }],
+      getSources: () => {
+        const wq = getSingleWeeklyQuota();
+        if (singleSourcesVal && singleSourcesKey === singleWeeklyKey) return singleSourcesVal;
+        singleSourcesVal = [buildSourceInfo(onlyEntry, base.getSummary({ cycle: "all", nodeLimit: 0 }), wq)];
+        singleSourcesKey = singleWeeklyKey;
+        return singleSourcesVal;
+      },
       getSummary: (filterOpts = {}) => {
         const s = base.getSummary(filterOpts);
         const wq = getSingleWeeklyQuota(filterOpts.nowMs);
@@ -272,6 +281,8 @@ export function createMultiSourceTelemetryService(
   let stateMutationGen = 0;
   const multiSummaryCache = new Map<string, { payload: DashboardSummaryPayload; expiresAt: number }>();
   const weeklyQuotaMemo = new Map<string, DataSourceInfo["weeklyQuota"]>();
+  let cachedSourcesKey = "";
+  let cachedSourcesVal: DataSourceInfo[] | null = null;
 
   const getCachedWeeklyQuota = (entry: SourceEntry, explicitNowMs?: number): DataSourceInfo["weeklyQuota"] => {
     const scanVersion = entry.scanner.scan(false).version;
@@ -301,11 +312,22 @@ export function createMultiSourceTelemetryService(
     stateMutationGen += 1;
     multiSummaryCache.clear();
     weeklyQuotaMemo.clear();
+    cachedSourcesKey = "";
+    cachedSourcesVal = null;
   };
 
   return {
+    getSourceMetas() {
+      return entries.map((e) => ({ id: e.meta.id, label: e.meta.label, kind: e.meta.kind, dataDir: e.meta.dataDir }));
+    },
+
     getSources() {
-      return buildSourcesList({ cycle: "all" });
+      const scanSig = entries.map((e) => e.scanner.scan(false).version).join(",");
+      const key = `${scanSig}|${stateMutationGen}|${getLiveQuotaFilesSig()}|${Math.floor(Date.now() / 60_000)}`;
+      if (cachedSourcesVal && cachedSourcesKey === key) return cachedSourcesVal;
+      cachedSourcesVal = buildSourcesList({ cycle: "all" });
+      cachedSourcesKey = key;
+      return cachedSourcesVal;
     },
 
     getSummary(filterOpts: TelemetryFilterOptions = {}): DashboardSummaryPayload {

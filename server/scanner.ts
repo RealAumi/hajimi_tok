@@ -19,8 +19,9 @@ import {
   normalizeIsoTime,
   openSqliteSafe,
   parsePbtxtAnnotation,
-  parseTranscriptJsonl,
+  parseTranscriptJsonlIncremental,
   type JsonlStepItem,
+  type JsonlTailState,
 } from "./scannerParsers";
 import { createT3ThreadIndex, type T3ThreadIndex } from "./t3Threads";
 import {
@@ -45,6 +46,23 @@ interface CachedConversationEntry {
   detail: ConversationDetail; // 已构建的会话详情快照
   readMode: "wal-readonly" | "immutable-fallback" | "none"; // 最近一次 SQLite 读取模式
 }
+
+/** 活跃长会话增量尾部游标（仅缓存最近 8 条变更中的会话，支持 JSONL 追加读与 SQLite 主键尾部 O(log N) 增量读） */
+interface ActiveConvTail {
+  jsonlTail: JsonlTailState | null;
+  dbSig: string;
+  dbIno: number;
+  dbSize: number;
+  dbMaxIdx: number;
+  dbLastRowLen: number;
+  dbMetas: ParsedGenMetadata[];
+  trajectoryType: number;
+  inheritedParentId: string;
+  inheritedMaxStep: number;
+  convMode: "wal-readonly" | "immutable-fallback" | "none";
+}
+
+const ACTIVE_TAIL_CACHE_MAX = 8; // 限制活跃尾缓存条数，稳态额外内存 < 3MB
 
 /**
  * 职责：解析默认 AntiGravity 本地数据根目录。
@@ -83,6 +101,15 @@ export function createTelemetryScanner(
   let lastSummaryMap = new Map<string, SummaryDbRow>();
   let lastSummaryMode: "wal-readonly" | "immutable-fallback" | "none" = "none";
   const pbtxtSideTitlesCache = new Map<string, { sig: string; titles: Record<string, string> }>(); // 跨扫描缓存父会话 .pbtxt 侧栏标题
+  const activeTailCache = new Map<string, ActiveConvTail>(); // 活跃长会话尾部增量缓存（LRU 上限 8 条）
+  const putActiveTail = (id: string, entry: ActiveConvTail) => {
+    activeTailCache.delete(id);
+    if (activeTailCache.size >= ACTIVE_TAIL_CACHE_MAX) {
+      const oldest = activeTailCache.keys().next().value;
+      if (oldest !== undefined) activeTailCache.delete(oldest);
+    }
+    activeTailCache.set(id, entry);
+  };
 
   return {
     /** 快速读取仍在新鲜窗口内的内存快照（供详情钻取零阻塞直返，过期或未初始化返回 null）。 */
@@ -98,8 +125,9 @@ export function createTelemetryScanner(
       const t0 = performance.now();
       let hadDiskSeed = false;
       if (forceRefresh) {
-        // 强制刷新时跳过 TTL 与摘要表缓存，但不清空几百条已封存老会话的内存缓存，避免重开 590 个 SQLite 冻住事件循环 10s+ 与 RSS 飙升
+        // 强制刷新时跳过 TTL、摘要表与活跃尾部缓存，但不清空几百条已封存老会话的内存缓存，避免重开 590 个 SQLite 冻住事件循环 10s+ 与 RSS 飙升
         lastSummarySig = "";
+        activeTailCache.clear();
       }
       if (diskCache && !diskCacheLoaded) {
         diskCacheLoaded = true;
@@ -186,7 +214,8 @@ export function createTelemetryScanner(
         const pbtxtPath = path.join(dataDir, "annotations", `${id}.pbtxt`), sRow = summaryMap.get(id);
         const t3Link = t3ThreadMap.get(id.toLowerCase());
         const t3Sig = t3Link ? `${t3Link.t3ThreadId}|${t3Link.t3ThreadTitle}|${t3Link.t3Archived ? 1 : 0}|${t3Link.parentConversationId ?? ""}|${t3Link.parentRole ?? ""}` : "";
-        const fp = `${getFileSig(dbPath)}#${getFileSig(`${dbPath}-wal`)}#${getFileSig(jsonlPath)}#${getFileSig(pbtxtPath)}#${t3Sig}#${sRow ? `${sRow.title ?? ""}|${sRow.step_count ?? 0}|${sRow.last_modified_time ?? ""}|${sRow.workspace_uris ?? ""}|${sRow.status ?? ""}|${sRow.parent_conversation_id ?? ""}` : ""}`;
+        const dbSig = `${getFileSig(dbPath)}#${getFileSig(`${dbPath}-wal`)}`;
+        const fp = `${dbSig}#${getFileSig(jsonlPath)}#${getFileSig(pbtxtPath)}#${t3Sig}#${sRow ? `${sRow.title ?? ""}|${sRow.step_count ?? 0}|${sRow.last_modified_time ?? ""}|${sRow.workspace_uris ?? ""}|${sRow.status ?? ""}|${sRow.parent_conversation_id ?? ""}` : ""}`;
         const hit = cache.get(id);
         const canReuseHit = Boolean(
           hit &&
@@ -198,39 +227,91 @@ export function createTelemetryScanner(
         parsedCount += 1;
 
         let hadConvReadError = false;
+        const prevTail = activeTailCache.get(id) ?? null;
         const latestMtime = Math.max(getFileMtimeMs(jsonlPath), getFileMtimeMs(dbPath));
         const fallbackIso = normalizeIsoTime(sRow?.last_modified_time, new Date(latestMtime > 0 ? latestMtime : Date.now()).toISOString());
         const pbtxt = parsePbtxtAnnotation(pbtxtPath);
         let jsonl = { steps: [] as JsonlStepItem[], firstPromptPreview: "", activeModelFromSettings: "", maxStepIndex: -1, earliestAt: "", latestAt: "" };
+        let nextJsonlTail: JsonlTailState | null = null;
         try {
-          jsonl = parseTranscriptJsonl(jsonlPath, fallbackIso);
+          const parsedJsonl = parseTranscriptJsonlIncremental(jsonlPath, fallbackIso, prevTail?.jsonlTail);
+          jsonl = parsedJsonl.result;
+          nextJsonlTail = parsedJsonl.tail;
         } catch (e) {
           hadConvReadError = true;
           warnings.push(`读取会话轨迹 ${id}/transcript.jsonl 失败: ${(e as Error).message}`);
         }
-        const dbMetas: ParsedGenMetadata[] = [];
+        let dbMetas: ParsedGenMetadata[] = [];
         let convMode: "wal-readonly" | "immutable-fallback" | "none" = "none";
         let trajectoryType = 0, inheritedParentId = "", inheritedMaxStep = -1;
-        if (fs.existsSync(dbPath)) {
+        let dbIno = 0, dbSize = 0, dbMaxIdx = -1, dbLastRowLen = -1;
+        if (prevTail && prevTail.dbSig === dbSig) {
+          // 仅 transcript.jsonl / pbtxt / summaries 变更且 .db + -wal 未动时零开销复用 gen_metadata
+          dbMetas = prevTail.dbMetas;
+          convMode = prevTail.convMode;
+          trajectoryType = prevTail.trajectoryType;
+          inheritedParentId = prevTail.inheritedParentId;
+          inheritedMaxStep = prevTail.inheritedMaxStep;
+          dbIno = prevTail.dbIno;
+          dbSize = prevTail.dbSize;
+          dbMaxIdx = prevTail.dbMaxIdx;
+          dbLastRowLen = prevTail.dbLastRowLen;
+          trackMode(convMode);
+        } else if (fs.existsSync(dbPath)) {
           let opened: ReturnType<typeof openSqliteSafe> | null = null;
           try {
+            const dbSt = fs.statSync(dbPath);
+            dbIno = dbSt.ino;
+            dbSize = dbSt.size;
             opened = openSqliteSafe(dbPath); convMode = opened.mode; trackMode(opened.mode);
-            try {
-              const tm = opened.db.prepare("SELECT trajectory_type FROM trajectory_meta LIMIT 1").get() as { trajectory_type?: number } | undefined;
-              if (typeof tm?.trajectory_type === "number") trajectoryType = tm.trajectory_type;
-            } catch { /* 旧库或精简测试库无 trajectory_meta 表时忽略 */ }
-            const rows = opened.db.prepare("SELECT idx, data FROM gen_metadata ORDER BY idx ASC").all() as Array<{ idx: number; data: Uint8Array }>;
-            for (const r of rows) {
-              if (!(r.data instanceof Uint8Array)) continue;
-              const d = decodeGenMetadata(r.data);
-              if (!d) continue;
-              // 剥离 /btw 或分叉会话从父轨迹拷贝的历史 gen_metadata，防止重复计费与错位 callIndex
-              if (d.cascadeId && d.cascadeId !== id) {
-                if (!inheritedParentId) inheritedParentId = d.cascadeId;
-                if (d.lastStepIndex !== null && d.lastStepIndex + 1 > inheritedMaxStep) inheritedMaxStep = d.lastStepIndex + 1;
-                continue;
+            const appendRows = (rows: Array<{ idx: number; data: Uint8Array }>) => {
+              for (const r of rows) {
+                if (r.idx > dbMaxIdx) {
+                  dbMaxIdx = r.idx;
+                  dbLastRowLen = r.data instanceof Uint8Array ? r.data.byteLength : -1;
+                }
+                if (!(r.data instanceof Uint8Array)) continue;
+                const d = decodeGenMetadata(r.data);
+                if (!d) continue;
+                // 剥离 /btw 或分叉会话从父轨迹拷贝的历史 gen_metadata，防止重复计费与错位 callIndex
+                if (d.cascadeId && d.cascadeId !== id) {
+                  if (!inheritedParentId) inheritedParentId = d.cascadeId;
+                  if (d.lastStepIndex !== null && d.lastStepIndex + 1 > inheritedMaxStep) inheritedMaxStep = d.lastStepIndex + 1;
+                  continue;
+                }
+                dbMetas.push(d);
               }
-              dbMetas.push(d);
+            };
+            let usedDbTail = false;
+            if (prevTail && prevTail.dbIno === dbIno && dbSize >= prevTail.dbSize && prevTail.dbMaxIdx >= -1) {
+              const maxRow = opened.db.prepare("SELECT COALESCE(MAX(idx), -1) AS maxIdx FROM gen_metadata").get() as { maxIdx?: number } | undefined;
+              const curMaxIdx = typeof maxRow?.maxIdx === "number" ? maxRow.maxIdx : -1;
+              let anchorValid = prevTail.dbMaxIdx < 0;
+              if (!anchorValid && curMaxIdx >= prevTail.dbMaxIdx) {
+                const anchor = opened.db.prepare("SELECT length(data) AS len FROM gen_metadata WHERE idx = ?").get(prevTail.dbMaxIdx) as { len?: number } | undefined;
+                anchorValid = typeof anchor?.len === "number" && anchor.len === prevTail.dbLastRowLen;
+              }
+              if (anchorValid && curMaxIdx >= prevTail.dbMaxIdx) {
+                dbMetas = [...prevTail.dbMetas];
+                trajectoryType = prevTail.trajectoryType;
+                inheritedParentId = prevTail.inheritedParentId;
+                inheritedMaxStep = prevTail.inheritedMaxStep;
+                dbMaxIdx = prevTail.dbMaxIdx;
+                dbLastRowLen = prevTail.dbLastRowLen;
+                if (curMaxIdx > prevTail.dbMaxIdx) {
+                  const newRows = opened.db.prepare("SELECT idx, data FROM gen_metadata WHERE idx > ? ORDER BY idx ASC").all(prevTail.dbMaxIdx) as Array<{ idx: number; data: Uint8Array }>;
+                  appendRows(newRows);
+                }
+                usedDbTail = true;
+              }
+            }
+            if (!usedDbTail) {
+              try {
+                const tm = opened.db.prepare("SELECT trajectory_type FROM trajectory_meta LIMIT 1").get() as { trajectory_type?: number } | undefined;
+                if (typeof tm?.trajectory_type === "number") trajectoryType = tm.trajectory_type;
+              } catch { /* 旧库或精简测试库无 trajectory_meta 表时忽略 */ }
+              const rows = opened.db.prepare("SELECT idx, data FROM gen_metadata ORDER BY idx ASC").all() as Array<{ idx: number; data: Uint8Array }>;
+              appendRows(rows);
             }
           } catch (e) {
             hadConvReadError = true;
@@ -288,15 +369,31 @@ export function createTelemetryScanner(
         if (hadConvReadError) {
           hadAnyReadError = true;
           cache.delete(id);
+          activeTailCache.delete(id);
         } else {
           cache.set(id, { fingerprint: fp, detail, readMode: convMode });
+          if (nextJsonlTail || dbIno > 0) {
+            putActiveTail(id, {
+              jsonlTail: nextJsonlTail,
+              dbSig,
+              dbIno,
+              dbSize,
+              dbMaxIdx,
+              dbLastRowLen,
+              dbMetas,
+              trajectoryType,
+              inheritedParentId,
+              inheritedMaxStep,
+              convMode,
+            });
+          }
         }
         conversations.push(detail);
       }
 
       // 4. 清理过期缓存；若本轮零文件变更且零淘汰，直接复用既有快照跳过重排与二次标注解析
       let evicted = false;
-      for (const k of cache.keys()) if (!allIds.has(k)) { cache.delete(k); changed = true; evicted = true; }
+      for (const k of cache.keys()) if (!allIds.has(k)) { cache.delete(k); activeTailCache.delete(k); changed = true; evicted = true; }
       if (!changed && !evicted && !hadAnyReadError && lastSnapshot) {
         lastScanAt = Date.now();
         return lastSnapshot;

@@ -27,7 +27,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 
-const DESKTOP_STEP_PAGE_SIZE = 50; // 桌面端首屏默认渲染最新 50 轮，避免 600+ 轮长会话阻塞渲染
+const DESKTOP_STEP_PAGE_SIZE = 25; // 桌面端首屏默认渲染最新 25 轮，首开弹窗 DOM 减半、长会话零卡顿
 const MOBILE_STEP_PAGE_SIZE = 15; // 移动端首屏精简渲染最新 15 轮，避免详情抽屉单次展开过长
 
 function resolveStepPageSize(): number {

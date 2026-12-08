@@ -19,3 +19,4 @@
 - `perfAndFeatures.test.ts`｜远程静态资源 brotli/gzip 压缩与 `HEAD`、GCS `ifGenerationNotMatch` 304 轻校验、`POST /api/push` 热视图预热后首个 `GET /api/summary` 直命中 200+ETag 与 `If-None-Match` 304、首屏秒开快照无损 ETag 持久化与早启动 fetch 一次性复用、本地 `/api/summary` SWR 与写失效、副机 `.json.gz` 压缩存储与同步状态、周期环比、配额燃尽预测、可选低配额预警冷却、CSV/JSON 导出及 `TelemetryAdapter` 注册表回归测试
 - `historyPerf.test.ts`｜按池全量历史周期推送提取、单视图独立指纹防 60s delta 误杀缓存与 304 复用、严格 `nodeLimit` 裁剪、出网与推送死字段瘦身、`/api/family` ETag/304、副机步时间戳 WeakMap 预索引 O(1) 剪枝、本机与远端单副机独立视角过滤（`?peer=`），以及前端环回源判定、CacheStorage 持久历史缓存与下拉预热在途合并回归测试
 - `familyPool.test.ts`｜家庭拼车纯 7d 总池百分比平分、校准黑洞反推、重置前余量宽限期、远程看板成员令牌越权拦截与强制匿名、Token 轮换及本地 PreInvocation 百分比提醒去重集成测试
+- `incrementalScan.test.ts`｜`transcript.jsonl` 增量尾部/半行/截断解析、SQLite `gen_metadata` 主键尾部增量扫描、`GET /api/sources?lite=1` 与根静态 PNG `ETag`/304 缓存回归测试

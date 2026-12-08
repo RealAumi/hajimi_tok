@@ -1,7 +1,7 @@
 /**
  * Input: node:fs、node:os、node:path、node:sqlite，以及 ./pricing、./protobuf 与 src/types/telemetry.ts。
- * Output: 导出 JsonlStepItem、openSqliteSafe、getFileMtimeMs、getFileSig、normalizeIsoTime、parsePbtxtAnnotation、parseTranscriptJsonl 与 mergeHybridSteps。
- * Pos: 服务端遥测采集底层解析模块，负责零拷贝优先 SQLite 只读访问、pbtxt 标注解码、transcript.jsonl 快扫与双源步骤配对融合（server/scannerParsers.ts）。
+ * Output: 导出 JsonlStepItem、JsonlTailState、openSqliteSafe、getFileMtimeMs、getFileSig、normalizeIsoTime、parsePbtxtAnnotation、parseTranscriptJsonl、parseTranscriptJsonlIncremental 与 mergeHybridSteps。
+ * Pos: 服务端遥测采集底层解析模块，负责零拷贝优先 SQLite 只读访问、pbtxt 标注解码、transcript.jsonl 增量尾部快扫与双源步骤配对融合（server/scannerParsers.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 
@@ -223,18 +223,40 @@ export function parsePbtxtAnnotation(pbtxtPath: string): { title: string; archiv
   } catch { return { title: "", archived: false, planExecute: false, sideQuestionTitles }; }
 }
 
-/** 解析 transcript.jsonl 实时流日志，提取提示词摘要、模型切换记录与单步响应。 */
-export function parseTranscriptJsonl(jsonlPath: string, fallbackIso: string) {
-  const steps: JsonlStepItem[] = [];
-  let activeModelFromSettings = "", firstPromptPreview = "", earliestAt = "", latestAt = "";
-  let maxStepIndex = -1;
-  if (!fs.existsSync(jsonlPath)) return { steps, firstPromptPreview, activeModelFromSettings, maxStepIndex, earliestAt, latestAt };
+/** transcript.jsonl 解析结果 */
+export interface ParsedTranscriptJsonl {
+  steps: JsonlStepItem[];
+  firstPromptPreview: string;
+  activeModelFromSettings: string;
+  maxStepIndex: number;
+  earliestAt: string;
+  latestAt: string;
+}
 
-  const STEP_IDX_RE = /"(?:step_index|stepIndex)"\s*:\s*(\d+)/;
-  const CREATED_AT_RE = /"(?:created_at|timestamp)"\s*:\s*"([^"]+)"/;
-  const lines = fs.readFileSync(jsonlPath, "utf8").split("\n");
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].trim();
+/** transcript.jsonl 增量尾部读取游标状态（仅按完整换行行推进，支持追加秒读与原地覆写/截断自动回退全量） */
+export interface JsonlTailState extends ParsedTranscriptJsonl {
+  ino: number;
+  mtimeMs: number;
+  fileSize: number;
+  byteOffset: number;
+  tailEdge: Buffer;
+  lineIndex: number;
+}
+
+const STEP_IDX_RE = /"(?:step_index|stepIndex)"\s*:\s*(\d+)/;
+const CREATED_AT_RE = /"(?:created_at|timestamp)"\s*:\s*"([^"]+)"/;
+
+/** 逐行增量解析 transcript.jsonl 文本片段并累加至目标状态对象 */
+function consumeJsonlChunk(
+  text: string,
+  fallbackIso: string,
+  state: ParsedTranscriptJsonl,
+  startLineIndex: number,
+): number {
+  const lines = text.split("\n");
+  for (let idx = 0; idx < lines.length; idx++) {
+    const i = startLineIndex + idx;
+    const line = lines[idx].trim();
     if (!line) continue;
     if (
       line.length > 1024 &&
@@ -244,35 +266,35 @@ export function parseTranscriptJsonl(jsonlPath: string, fallbackIso: string) {
       const head = line.slice(0, 512);
       const sm = head.match(STEP_IDX_RE) ?? line.slice(-256).match(STEP_IDX_RE);
       const stepIndex = sm ? Number(sm[1]) : i;
-      if (stepIndex > maxStepIndex) maxStepIndex = stepIndex;
+      if (stepIndex > state.maxStepIndex) state.maxStepIndex = stepIndex;
       const tm = head.match(CREATED_AT_RE) ?? line.slice(-256).match(CREATED_AT_RE);
       if (tm) {
         const ts = normalizeIsoTime(tm[1], "");
-        if (ts && (!earliestAt || ts < earliestAt)) earliestAt = ts;
-        if (ts && (!latestAt || ts > latestAt)) latestAt = ts;
+        if (ts && (!state.earliestAt || ts < state.earliestAt)) state.earliestAt = ts;
+        if (ts && (!state.latestAt || ts > state.latestAt)) state.latestAt = ts;
       }
       continue;
     }
     try {
       const obj = JSON.parse(line) as Record<string, unknown>;
       const stepIndex = typeof obj.step_index === "number" ? obj.step_index : typeof obj.stepIndex === "number" ? obj.stepIndex : i;
-      if (stepIndex > maxStepIndex) maxStepIndex = stepIndex;
+      if (stepIndex > state.maxStepIndex) state.maxStepIndex = stepIndex;
       const ts = normalizeIsoTime(obj.created_at ?? obj.timestamp, "");
-      if (ts && (!earliestAt || ts < earliestAt)) earliestAt = ts;
-      if (ts && (!latestAt || ts > latestAt)) latestAt = ts;
+      if (ts && (!state.earliestAt || ts < state.earliestAt)) state.earliestAt = ts;
+      if (ts && (!state.latestAt || ts > state.latestAt)) state.latestAt = ts;
 
       if (obj.type === "USER_INPUT") {
         const content = typeof obj.content === "string" ? obj.content : "";
         const sm = content.match(/changed setting `Model Selection` from .*? to ([^\n<>]+?)(?:\.\s|\.$|<|\n|$)/);
-        if (sm) activeModelFromSettings = sm[1].trim().replace(/\.+$/, "").trim();
-        if (!firstPromptPreview && content) {
+        if (sm) state.activeModelFromSettings = sm[1].trim().replace(/\.+$/, "").trim();
+        if (!state.firstPromptPreview && content) {
           const innerReq = content.match(/<user_request>([\s\S]*?)<\/user_request>/);
           const outerReq = !innerReq ? content.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i) : null;
           const cleaned = (innerReq ? innerReq[1] : outerReq ? outerReq[1] : content)
             .replace(/<t3_code_instructions>[\s\S]*?<\/t3_code_instructions>/gi, "")
             .replace(/<runtime_info>[\s\S]*?<\/runtime_info>/gi, "");
-          const text = cleaned.replace(/\s+/g, " ").trim();
-          if (text) firstPromptPreview = text.slice(0, 140);
+          const preview = cleaned.replace(/\s+/g, " ").trim();
+          if (preview) state.firstPromptPreview = preview.slice(0, 140);
         }
       } else if (obj.type === "PLANNER_RESPONSE") {
         const calls = Array.isArray(obj.tool_calls) ? obj.tool_calls : [];
@@ -280,18 +302,137 @@ export function parseTranscriptJsonl(jsonlPath: string, fallbackIso: string) {
         const hasInputTokens = obj.input_tokens !== undefined && obj.input_tokens !== null;
         const hasCacheReadTokens = obj.cache_read_tokens !== undefined && obj.cache_read_tokens !== null;
         const hasOutputTokens = obj.output_tokens !== undefined && obj.output_tokens !== null;
-        steps.push({
+        state.steps.push({
           stepIndex, timestamp: ts || fallbackIso,
           inputTokens: Math.max(0, Number(obj.input_tokens ?? 0)),
           cacheReadTokens: Math.max(0, Number(obj.cache_read_tokens ?? 0)),
           outputTokens: Math.max(0, Number(obj.output_tokens ?? 0)),
           hasInputTokens, hasCacheReadTokens, hasOutputTokens,
-          inferredModelName: activeModelFromSettings, toolNames,
+          inferredModelName: state.activeModelFromSettings, toolNames,
         });
       }
     } catch { /* 忽略损坏行 */ }
   }
-  return { steps, firstPromptPreview, activeModelFromSettings, maxStepIndex, earliestAt, latestAt };
+  return startLineIndex + lines.length;
+}
+
+/** 增量解析 transcript.jsonl：同 inode 追加写仅读新增字节，文件截断或替换自动回退全量解析。 */
+export function parseTranscriptJsonlIncremental(
+  jsonlPath: string,
+  fallbackIso: string,
+  prevTail?: JsonlTailState | null,
+): { result: ParsedTranscriptJsonl; tail: JsonlTailState | null } {
+  let st: fs.Stats;
+  try {
+    st = fs.statSync(jsonlPath);
+  } catch {
+    return {
+      result: { steps: [], firstPromptPreview: "", activeModelFromSettings: "", maxStepIndex: -1, earliestAt: "", latestAt: "" },
+      tail: null,
+    };
+  }
+  if (prevTail && prevTail.ino === st.ino && prevTail.fileSize === st.size && prevTail.mtimeMs === st.mtimeMs && st.size === prevTail.byteOffset) {
+    return { result: prevTail, tail: prevTail };
+  }
+
+  let canAppend = Boolean(
+    prevTail &&
+    prevTail.ino === st.ino &&
+    st.size >= prevTail.fileSize &&
+    st.size >= prevTail.byteOffset &&
+    prevTail.byteOffset > 0,
+  );
+  const fd = fs.openSync(jsonlPath, "r");
+  try {
+    if (canAppend && prevTail && prevTail.tailEdge.length > 0) {
+      const checkBuf = Buffer.allocUnsafe(prevTail.tailEdge.length);
+      const n = fs.readSync(fd, checkBuf, 0, checkBuf.length, prevTail.byteOffset - checkBuf.length);
+      if (n !== checkBuf.length || !checkBuf.equals(prevTail.tailEdge)) {
+        canAppend = false;
+      }
+    }
+
+    const startOffset = canAppend && prevTail ? prevTail.byteOffset : 0;
+    const tail: JsonlTailState = canAppend && prevTail
+      ? {
+          ino: st.ino,
+          mtimeMs: st.mtimeMs,
+          fileSize: st.size,
+          byteOffset: prevTail.byteOffset,
+          tailEdge: prevTail.tailEdge,
+          lineIndex: prevTail.lineIndex,
+          steps: prevTail.steps,
+          firstPromptPreview: prevTail.firstPromptPreview,
+          activeModelFromSettings: prevTail.activeModelFromSettings,
+          maxStepIndex: prevTail.maxStepIndex,
+          earliestAt: prevTail.earliestAt,
+          latestAt: prevTail.latestAt,
+        }
+      : {
+          ino: st.ino,
+          mtimeMs: st.mtimeMs,
+          fileSize: st.size,
+          byteOffset: 0,
+          tailEdge: Buffer.alloc(0),
+          lineIndex: 0,
+          steps: [],
+          firstPromptPreview: "",
+          activeModelFromSettings: "",
+          maxStepIndex: -1,
+          earliestAt: "",
+          latestAt: "",
+        };
+
+    const deltaBytes = st.size - startOffset;
+    if (deltaBytes <= 0) return { result: tail, tail };
+
+    const buf = Buffer.allocUnsafe(deltaBytes);
+    let bytesRead = 0;
+    while (bytesRead < deltaBytes) {
+      const n = fs.readSync(fd, buf, bytesRead, deltaBytes - bytesRead, startOffset + bytesRead);
+      if (n <= 0) break;
+      bytesRead += n;
+    }
+    if (bytesRead === 0) return { result: tail, tail };
+
+    const chunk = buf.subarray(0, bytesRead);
+    const lastNl = chunk.lastIndexOf(0x0a);
+    if (lastNl >= 0) {
+      const completeText = chunk.subarray(0, lastNl).toString("utf8");
+      tail.lineIndex = consumeJsonlChunk(completeText, fallbackIso, tail, tail.lineIndex);
+      tail.byteOffset = startOffset + lastNl + 1;
+      const edgeLen = Math.min(64, tail.byteOffset);
+      if (lastNl + 1 >= edgeLen) {
+        tail.tailEdge = Buffer.from(chunk.subarray(lastNl + 1 - edgeLen, lastNl + 1));
+      } else {
+        const edgeBuf = Buffer.allocUnsafe(edgeLen);
+        const en = fs.readSync(fd, edgeBuf, 0, edgeLen, tail.byteOffset - edgeLen);
+        tail.tailEdge = en === edgeLen ? edgeBuf : Buffer.alloc(0);
+      }
+    }
+    if (lastNl + 1 < bytesRead) {
+      // 末尾无换行符的未封口行仅合并进当前快照，不推进 tail.byteOffset，待下次写满换行后再固化
+      const trailingText = chunk.subarray(lastNl + 1).toString("utf8");
+      const snap: ParsedTranscriptJsonl = {
+        steps: [...tail.steps],
+        firstPromptPreview: tail.firstPromptPreview,
+        activeModelFromSettings: tail.activeModelFromSettings,
+        maxStepIndex: tail.maxStepIndex,
+        earliestAt: tail.earliestAt,
+        latestAt: tail.latestAt,
+      };
+      consumeJsonlChunk(trailingText, fallbackIso, snap, tail.lineIndex);
+      return { result: snap, tail };
+    }
+    return { result: tail, tail };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** 解析 transcript.jsonl 实时流日志，提取提示词摘要、模型切换记录与单步响应。 */
+export function parseTranscriptJsonl(jsonlPath: string, fallbackIso: string): ParsedTranscriptJsonl {
+  return parseTranscriptJsonlIncremental(jsonlPath, fallbackIso, null).result;
 }
 
 function buildStepRecord(

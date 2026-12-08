@@ -106,6 +106,7 @@ const MIME_TYPES: Record<string, string> = {
   ".svg": "image/svg+xml",
   ".ico": "image/x-icon",
   ".png": "image/png",
+  ".webp": "image/webp",
   ".jpg": "image/jpeg",
   ".jpeg": "image/jpeg",
   ".woff2": "font/woff2",
@@ -352,19 +353,27 @@ function serveStaticOrFallback(
     const ext = path.extname(realCandidate).toLowerCase();
     const contentType = MIME_TYPES[ext] ?? "application/octet-stream";
     const isHashedAsset = realRel.startsWith(`assets${path.sep}`) || realRel.startsWith("assets/");
+    const isCacheableStatic = isHashedAsset || ext === ".png" || ext === ".webp" || ext === ".ico" || ext === ".svg";
     const acceptEnc = String(req?.headers["accept-encoding"] || "");
     const headers: Record<string, string> = {
       "Content-Type": contentType,
-      "Cache-Control": isHashedAsset ? "public, max-age=31536000, immutable" : "no-cache",
+      "Cache-Control": isHashedAsset ? "public, max-age=31536000, immutable" : isCacheableStatic ? "public, max-age=86400" : "no-cache",
     };
     setCorsHeaders(res, trustedOrigin);
-    let cachedAsset = isHashedAsset ? STATIC_ASSET_CACHE.get(realCandidate) : undefined;
-    if (isHashedAsset) {
+    let cachedAsset = isCacheableStatic ? STATIC_ASSET_CACHE.get(realCandidate) : undefined;
+    if (isCacheableStatic) {
       const st = fs.statSync(realCandidate);
       const sig = `${st.mtimeMs}:${st.size}`;
+      const etag = `W/"${sig}"`;
+      headers.ETag = etag;
+      if (req?.headers["if-none-match"] === etag) {
+        res.writeHead(304, headers);
+        res.end();
+        return;
+      }
       if (!cachedAsset || cachedAsset.sig !== sig) {
         cachedAsset = { sig, raw: fs.readFileSync(realCandidate) };
-        if (STATIC_ASSET_CACHE.size >= 16) STATIC_ASSET_CACHE.clear();
+        if (STATIC_ASSET_CACHE.size >= 48) STATIC_ASSET_CACHE.clear();
         STATIC_ASSET_CACHE.set(realCandidate, cachedAsset);
       }
     }
@@ -711,7 +720,8 @@ export function createTelemetryHttpServer(
       }
 
       if (pathname === "/api/sources") {
-        replyJson(200, { sources: provider.getSources ? provider.getSources() : [] });
+        const lite = url.searchParams.get("lite") === "1";
+        replyJson(200, { sources: lite && provider.getSourceMetas ? provider.getSourceMetas() : provider.getSources ? provider.getSources() : [] });
         return;
       }
 

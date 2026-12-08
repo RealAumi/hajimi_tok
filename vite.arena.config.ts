@@ -44,9 +44,17 @@ function virtualArenaPlugin(): Plugin {
     },
     transformIndexHtml(html: string) {
       const iconUri = loadPublicPngDataUri("mitok-arena-logo.png");
+      let preconnectTag = "";
+      try {
+        const rawUrl = (process.env.VITE_SUPABASE_URL || "").trim();
+        if (rawUrl) {
+          const origin = new URL(rawUrl).origin;
+          preconnectTag = `    <link rel="preconnect" href="${origin}" crossorigin />\n`;
+        }
+      } catch { /* ignore invalid env url */ }
       return html.replace(
         "</head>",
-        `    <link id="mitok-arena-icon" rel="icon" type="image/png" href="${iconUri}" />\n  </head>`
+        `${preconnectTag}    <link id="mitok-arena-icon" rel="icon" type="image/png" href="${iconUri}" />\n  </head>`
       );
     },
     closeBundle() {

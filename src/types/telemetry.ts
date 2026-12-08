@@ -423,6 +423,7 @@ export interface TelemetryProvider {
   getConversationDetail(conversationId: string, source?: string, includeGroup?: boolean): ConversationDetail | null;
   getHealth(source?: string): DataSourceHealth;
   getSources?(): DataSourceInfo[];
+  getSourceMetas?(): Array<Pick<DataSourceInfo, "id" | "label" | "kind" | "dataDir">>;
   getResets?(source?: string): QuotaResetEvent[];
   addReset?(
     input: { timestamp: string; pool: "all" | "gemini" | "claude"; note?: string },

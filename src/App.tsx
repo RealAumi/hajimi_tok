@@ -39,28 +39,15 @@ import { GithubRepoButton } from "@/components/GithubRepoButton";
 import { SourceSwitcherBar } from "@/components/SourceSwitcherBar";
 import { ThemeSwitcher } from "@/components/ThemeSwitcher";
 
-const ConversationDetailDialog = lazy(() =>
-  import("@/components/ConversationDetailDialog").then((m) => ({ default: m.ConversationDetailDialog }))
-);
-const ResetCalendarPage = lazy(() =>
-  import("@/components/ResetCalendarPage").then((m) => ({ default: m.ResetCalendarPage }))
-);
+const loadDetailDialog = () => import("@/components/ConversationDetailDialog");
+const loadResetCalendar = () => import("@/components/ResetCalendarPage");
+const ConversationDetailDialog = lazy(() => loadDetailDialog().then((m) => ({ default: m.ConversationDetailDialog })));
+const ResetCalendarPage = lazy(() => loadResetCalendar().then((m) => ({ default: m.ResetCalendarPage })));
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipProvider,
-  TooltipTrigger,
-} from "@/components/ui/tooltip";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 
 const CYCLE_STORAGE_KEY = "agy_quota_cycle_v2"; // 本地持久化配额周期选择偏好的键名（默认 7d 周周期）
 const VALID_CYCLE_SET = new Set<QuotaCycleMode>(["7d", "prev-7d", "all"]); // 固定枚举周期集合
@@ -403,6 +390,13 @@ export function App() {
     };
   }, [isCalendarRoute, hasSummary, selectedSource, selectedPeer, cycle, selectedWorkspace, selectedModel, nodeLimitParam]);
 
+  // 1.2.2. 主屏稳定后空闲预热详情弹窗 chunk，消除首次点击会话详情的懒加载停顿
+  useEffect(() => {
+    if (isCalendarRoute || !hasSummary) return;
+    const t = window.setTimeout(() => { void loadDetailDialog(); }, 1000);
+    return () => window.clearTimeout(t);
+  }, [isCalendarRoute, hasSummary]);
+
   // 1.3. 根据本机已扫描到的全部模型动态生成顶栏快捷切换按钮（新用 Sonnet 5.5 等会自动长出新按钮）
   const modelShortcuts = useMemo(
     () => buildModelShortcuts(summary?.availableModels ?? []),
@@ -471,7 +465,7 @@ export function App() {
   if (isCalendarRoute) {
     return (
       <Suspense fallback={<div className="py-16 text-center text-xs text-[var(--theme-text-muted)]">正在加载重置日历...</div>}>
-        <ResetCalendarPage theme={theme} onNavigateHome={() => navigateTo("/")} />
+        <ResetCalendarPage theme={theme} onNavigateHome={() => navigateTo("/")} initialSources={summary?.sources} />
       </Suspense>
     );
   }
@@ -484,7 +478,7 @@ export function App() {
           <div className="mx-auto flex max-w-[1320px] flex-wrap items-center justify-between gap-2 px-3 py-2 sm:gap-3 sm:px-6 sm:py-2.5">
             <div className="flex min-w-0 flex-wrap items-center gap-2 sm:gap-3">
               <div className="flex shrink-0 items-center gap-2">
-                <BrandLogo avatar={avatar.active} />
+                <BrandLogo avatar={avatar.active} resolvedMode={theme.resolvedMode} />
                 <h1 className="text-[14px] font-semibold tracking-tight whitespace-nowrap text-[var(--theme-text)]">
                   MiTok
                 </h1>
@@ -641,6 +635,8 @@ export function App() {
                   >
                     <a
                       href={selectedSource && selectedSource !== "all" ? `/calendar?source=${encodeURIComponent(selectedSource)}` : "/calendar"}
+                      onMouseEnter={() => { void loadResetCalendar(); }}
+                      onFocus={() => { void loadResetCalendar(); }}
                       onClick={(e) => {
                         if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
                           e.preventDefault();
