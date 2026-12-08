@@ -329,7 +329,8 @@ export function App() {
         const resolvedSource = applyViewData(data, true);
         if (!selectedPeer) {
           const bootKeep = chartWindowRef.current === "60" ? 60 : chartWindowRef.current === "150" ? 150 : 300;
-          writeBootSummarySnapshot(`${resolvedSource}|${cycle}|${selectedWorkspace}|${selectedModel}`, data, bootKeep, nextEtag);
+          const bootKey = `${resolvedSource}|${cycle}|${selectedWorkspace}|${selectedModel}`;
+          window.setTimeout(() => writeBootSummarySnapshot(bootKey, data, bootKeep, nextEtag), 0);
         }
         setError(null);
       } catch (err) {
@@ -735,7 +736,7 @@ export function App() {
                     dailyTrend={summary.dailyTrend} callTimeline={summary.callTimeline} byModel={summary.byModel} byWorkspace={summary.byWorkspace} cacheTtl={summary.cacheTtl}
                     windowKey={chartWindow} onWindowKeyChange={setChartWindow}
                     granularity={cacheTtlMode ? "ttl" : chartGranularity} manualGranularity={manualGranularity} onGranularityChange={syncGranularity}
-                    hoveredSeq={hoveredNodeSeq} onHoverSeq={handleHoverSeq} onSelectConversationId={setActiveConvId}
+                    hoveredSeq={!cacheTtlMode && chartGranularity === "today" ? hoveredNodeSeq : null} onHoverSeq={handleHoverSeq} onSelectConversationId={setActiveConvId}
                   />
                 </div>
                 <div id="chart-daily-usage" className="grid min-w-0 scroll-mt-24">
@@ -743,7 +744,7 @@ export function App() {
                     dailyTrend={summary.dailyTrend} callTimeline={summary.callTimeline} byModel={summary.byModel}
                     windowKey={chartWindow} onWindowKeyChange={setChartWindow}
                     granularity={chartGranularity} manualGranularity={manualGranularity} onGranularityChange={syncGranularity}
-                    hoveredSeq={hoveredNodeSeq} onHoverSeq={handleHoverSeq} onSelectConversationId={setActiveConvId}
+                    hoveredSeq={chartGranularity === "today" ? hoveredNodeSeq : null} onHoverSeq={handleHoverSeq} onSelectConversationId={setActiveConvId}
                   />
                 </div>
               </div>
@@ -772,7 +773,7 @@ export function App() {
               ? window.scrollTo({ top: 0, behavior: "smooth" })
               : document.getElementById("main-conversations")?.scrollIntoView({ behavior: "smooth" })
           }
-          className="fixed right-3 bottom-4 z-20 flex size-8 cursor-pointer items-center justify-center rounded-full border border-[var(--theme-border)] bg-[var(--theme-surface-solid)]/85 text-[var(--theme-text-secondary)] shadow-sm backdrop-blur-md transition-colors hover:border-[var(--theme-border-strong)] hover:text-[var(--theme-text)] sm:right-5 sm:bottom-5 sm:size-9"
+          className="fixed right-3 bottom-4 z-20 flex size-8 cursor-pointer items-center justify-center rounded-full border border-[var(--theme-border)] bg-[var(--theme-surface-solid)] text-[var(--theme-text-secondary)] shadow-sm transition-colors hover:border-[var(--theme-border-strong)] hover:text-[var(--theme-text)] sm:right-5 sm:bottom-5 sm:size-9"
         >
           {pastTop ? <ArrowUp className="size-4" strokeWidth={1.8} /> : <List className="size-4" strokeWidth={1.8} />}
         </button>

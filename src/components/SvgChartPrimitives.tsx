@@ -277,7 +277,7 @@ export function ChartFloatingTooltip({
   return (
     <div
       style={{ left: `${left}px`, top: `${top}px`, width: `${width}px` }}
-      className="theme-popover-surface pointer-events-none absolute z-20 rounded-lg border p-2 text-[11px] backdrop-blur-xs"
+      className="theme-popover-surface pointer-events-none absolute z-20 rounded-lg border p-2 text-[11px]"
     >
       {children}
     </div>

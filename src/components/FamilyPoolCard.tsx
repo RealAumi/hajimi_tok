@@ -59,8 +59,9 @@ export function useFamilyPoolState(cycle: string, selectedModel: string, active:
   const isArenaOnlySync = Boolean(
     !isFamilyActive && isLoopbackOrigin() && data?.cloud?.loggedIn && data?.cloud?.arenaOptIn
   );
-  const params = new URLSearchParams({ cycle });
-  if (selectedModel) params.set("model", selectedModel);
+  const isCloudGroup = Boolean(data?.cloud?.activeGroupId);
+  const params = new URLSearchParams({ cycle: isCloudGroup ? "7d" : cycle });
+  if (!isCloudGroup && selectedModel) params.set("model", selectedModel);
   const queryStr = params.toString();
 
   const setData = useCallback((next: FamilyDashboardPayload | null) => {
@@ -221,12 +222,11 @@ export function useFamilyPoolState(cycle: string, selectedModel: string, active:
     };
   }, [active, isArenaOnlySync, refresh]);
 
-  // 仅在家庭车已启用或已建组时跟随周期/模型重拉并开启可见页轮询（本机 10s / 远程镜像 30s）
+  // 仅在家庭车已启用或已建组时跟随周期/模型重拉并开启可见页轮询（统一 30s，对齐服务端缓存与 ETag 304）
   useEffect(() => {
     if (!active || !isFamilyActive) return;
     if (lastQueryRef.current !== queryStr) void refresh();
-    const pollMs = isLoopbackOrigin() ? 10_000 : 30_000;
-    const timer = window.setInterval(() => { if (document.visibilityState === "visible") void refresh(); }, pollMs);
+    const timer = window.setInterval(() => { if (document.visibilityState === "visible") void refresh(); }, 30_000);
     return () => window.clearInterval(timer);
   }, [active, isFamilyActive, queryStr, refresh]);
 

@@ -127,6 +127,19 @@ export const ConversationStepList = memo(function ConversationStepList({
   const [filter, setFilter] = useState<StepFilterMode>("all");
   const [pageSize] = useState(resolveStepPageSize);
   const [visibleLimit, setVisibleLimit] = useState(pageSize);
+  const [isDesktop, setIsDesktop] = useState(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(min-width: 768px)").matches
+      : true
+  );
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(min-width: 768px)");
+    const onChange = () => setIsDesktop(mq.matches);
+    onChange();
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
   const hasMemberLabels = Boolean(stepMemberLabels && stepMemberLabels.length > 0);
 
   // 0. 切换会话或聚焦指定轮次时重置筛选并确保目标轮次在可见范围内
@@ -232,8 +245,9 @@ export const ConversationStepList = memo(function ConversationStepList({
         </span>
       </div>
 
-      {/* 移动端（<768px）：零横滑单步卡片流（由外层抽屉统一滚动，避免双层嵌套滚动锁死） */}
-      <div className="rounded-lg border border-[var(--theme-border)] bg-[var(--theme-surface-solid)] md:hidden">
+      {/* 仅挂载当前断点视图，避免 500 轮长会话同时双挂载 1,000 行 DOM */}
+      {!isDesktop ? (
+      <div className="rounded-lg border border-[var(--theme-border)] bg-[var(--theme-surface-solid)]">
         {visibleItems.length === 0 ? (
           <div className="py-10 text-center text-xs text-[var(--theme-text-muted)]">
             暂无匹配步骤
@@ -402,9 +416,8 @@ export const ConversationStepList = memo(function ConversationStepList({
           </div>
         )}
       </div>
-
-      {/* 桌面端（>=768px）：零横滑精简表格（单模型自动省去重复模型列，合并思考/回复列） */}
-      <div className="hidden min-h-0 flex-1 overflow-auto rounded-lg border border-[var(--theme-border)] bg-[var(--theme-surface-solid)] md:block [&_[data-slot=table-container]]:overflow-visible">
+      ) : (
+      <div className="min-h-0 flex-1 overflow-auto rounded-lg border border-[var(--theme-border)] bg-[var(--theme-surface-solid)] [&_[data-slot=table-container]]:overflow-visible">
         <Table className="text-xs">
           <TableHeader className="sticky top-0 z-10 bg-[var(--theme-surface-elevated)]">
             <TableRow className="border-[var(--theme-border)] bg-[var(--theme-surface-elevated)] hover:bg-[var(--theme-surface-elevated)]">
@@ -584,6 +597,7 @@ export const ConversationStepList = memo(function ConversationStepList({
           </div>
         )}
       </div>
+      )}
     </div>
   );
 });

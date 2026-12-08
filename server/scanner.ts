@@ -75,13 +75,14 @@ export function createTelemetryScanner(
   const diskCache = scanCachePath ? createPersistentScanCache(scanCachePath, dataDir, rates) : null; // 可选落盘扫描索引（加速重启冷启动与 CLI）
   const cache = new Map<string, CachedConversationEntry>(); // 会话级增量缓存
   let diskCacheLoaded = false; // 是否已从磁盘加载冷启动快照
-  const SCAN_TTL_MS = 4000; // 短时扫描结果复用窗口（毫秒），避免单次多源汇总或切池期间重复 stat/SQLite 阻塞
+  const SCAN_TTL_MS = 4000; // 短时扫描结果复用窗口（4s），避免单次多源汇总或切池期间重复 stat/SQLite 阻塞
   let scanVersion = 0; // 数据实际变更版本号，供聚合层安全命中结果缓存
   let lastScanAt = 0; // 上次完整增量扫描的时间戳
   let lastSnapshot: { conversations: ConversationDetail[]; health: DataSourceHealth; version: number } | null = null;
   let lastSummarySig = ""; // conversation_summaries.db + -wal 指纹缓存，未变时免拷贝重开 SQLite
   let lastSummaryMap = new Map<string, SummaryDbRow>();
   let lastSummaryMode: "wal-readonly" | "immutable-fallback" | "none" = "none";
+  const pbtxtSideTitlesCache = new Map<string, { sig: string; titles: Record<string, string> }>(); // 跨扫描缓存父会话 .pbtxt 侧栏标题
 
   return {
     /** 快速读取仍在新鲜窗口内的内存快照（供详情钻取零阻塞直返，过期或未初始化返回 null）。 */
@@ -97,10 +98,10 @@ export function createTelemetryScanner(
       const t0 = performance.now();
       let hadDiskSeed = false;
       if (forceRefresh) {
-        cache.clear();
+        // 强制刷新时跳过 TTL 与摘要表缓存，但不清空几百条已封存老会话的内存缓存，避免重开 590 个 SQLite 冻住事件循环 10s+ 与 RSS 飙升
         lastSummarySig = "";
-        diskCacheLoaded = true;
-      } else if (diskCache && !diskCacheLoaded) {
+      }
+      if (diskCache && !diskCacheLoaded) {
         diskCacheLoaded = true;
         const loaded = diskCache.load();
         hadDiskSeed = loaded.size > 0;
@@ -187,7 +188,12 @@ export function createTelemetryScanner(
         const t3Sig = t3Link ? `${t3Link.t3ThreadId}|${t3Link.t3ThreadTitle}|${t3Link.t3Archived ? 1 : 0}|${t3Link.parentConversationId ?? ""}|${t3Link.parentRole ?? ""}` : "";
         const fp = `${getFileSig(dbPath)}#${getFileSig(`${dbPath}-wal`)}#${getFileSig(jsonlPath)}#${getFileSig(pbtxtPath)}#${t3Sig}#${sRow ? `${sRow.title ?? ""}|${sRow.step_count ?? 0}|${sRow.last_modified_time ?? ""}|${sRow.workspace_uris ?? ""}|${sRow.status ?? ""}|${sRow.parent_conversation_id ?? ""}` : ""}`;
         const hit = cache.get(id);
-        if (!forceRefresh && hit && hit.fingerprint === fp) { trackMode(hit.readMode); conversations.push(hit.detail); continue; }
+        const canReuseHit = Boolean(
+          hit &&
+          hit.fingerprint === fp &&
+          (!forceRefresh || now - Math.max(getFileMtimeMs(jsonlPath), getFileMtimeMs(dbPath)) > 60_000)
+        );
+        if (canReuseHit && hit) { trackMode(hit.readMode); conversations.push(hit.detail); continue; }
         changed = true;
         parsedCount += 1;
 
@@ -322,7 +328,15 @@ export function createTelemetryScanner(
           if (c.agentName === "btw") {
             let sqMap = parentSideTitlesCache.get(c.parentConversationId);
             if (!sqMap) {
-              sqMap = parsePbtxtAnnotation(path.join(dataDir, "annotations", `${c.parentConversationId}.pbtxt`)).sideQuestionTitles;
+              const pPath = path.join(dataDir, "annotations", `${c.parentConversationId}.pbtxt`);
+              const pSig = getFileSig(pPath);
+              const cachedPb = pbtxtSideTitlesCache.get(c.parentConversationId);
+              if (cachedPb && cachedPb.sig === pSig) {
+                sqMap = cachedPb.titles;
+              } else {
+                sqMap = parsePbtxtAnnotation(pPath).sideQuestionTitles;
+                pbtxtSideTitlesCache.set(c.parentConversationId, { sig: pSig, titles: sqMap });
+              }
               parentSideTitlesCache.set(c.parentConversationId, sqMap);
             }
             if (sqMap[c.conversationId]) c.title = sqMap[c.conversationId];

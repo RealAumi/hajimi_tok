@@ -93,8 +93,9 @@ export function createTelemetryService(
     !isolated || serviceOpts.calibrationsPath
       ? createCalibrationStore(serviceOpts.calibrationsPath)
       : null;
-  const SUMMARY_CACHE_TTL_MS = 15_000, SUMMARY_CACHE_MAX = 6;
+  const SUMMARY_CACHE_TTL_MS = 15_000, SUMMARY_CACHE_MAX = 24;
   let cachedScanVersion = -1, lastLiveSyncedSig = "";
+  let cachedLiveQuotaKey = "", cachedLiveQuotaVal: Record<string, LivePoolQuotaSnapshot> = {};
   const summaryCache = new Map<string, { payload: DashboardSummaryPayload; expiresAt: number }>();
   const readMergedLiveQuota = (nowMs: number): Record<string, LivePoolQuotaSnapshot> => {
     const local = !isolated || serviceOpts.liveQuotaPath
@@ -535,49 +536,63 @@ export function createTelemetryService(
         }
       }
 
-      // 3.2. 读取官方 statusLine 与同账号副机实时周剩余快照，并在服务端对齐“采样时刻的整池累计消耗”作为校准分母
-      const rawLiveQuota = readMergedLiveQuota(nowMs);
-      const liveQuota: typeof rawLiveQuota = {};
-      for (const [poolKey, snap] of Object.entries(rawLiveQuota)) {
-        const liveMs = Date.parse(snap.updatedAt);
-        if (!Number.isFinite(liveMs) || liveMs <= 0) continue;
-        const poolWin = computeQuotaCycleWindow(
-          allDetails, poolKey, "7d", undefined, nowMs, useEnvAnchors, registeredResets
-        ).quotaWindow;
-        const resetMs = snap.resetTime ? Date.parse(snap.resetTime) : Number.NaN;
-        if (poolWin.isIdleReset) {
-          if (Number.isFinite(resetMs) && resetMs > nowMs) {
-            liveQuota[poolKey] = { ...snap, windowStart: "", poolCostUsdAtSample: 0, poolTokensAtSample: 0 };
+      // 3.2. 按 (version, liveQuotaSig, resetsSig) 缓存官方周剩余快照对齐，避免每次切周期/切模型重复扫描全量 8 万+ 步
+      const liveCacheKey = options.nowMs === undefined
+        ? `${version}|${liveQuotaSig}|${resetsSig}|${Math.floor(nowMs / 60_000)}`
+        : "";
+      let liveQuota: Record<string, LivePoolQuotaSnapshot>;
+      if (liveCacheKey && liveCacheKey === cachedLiveQuotaKey) {
+        liveQuota = cachedLiveQuotaVal;
+      } else {
+        const rawLiveQuota = readMergedLiveQuota(nowMs);
+        liveQuota = {};
+        for (const [poolKey, snap] of Object.entries(rawLiveQuota)) {
+          const liveMs = Date.parse(snap.updatedAt);
+          if (!Number.isFinite(liveMs) || liveMs <= 0) continue;
+          const poolWin = computeQuotaCycleWindow(
+            allDetails, poolKey, "7d", undefined, nowMs, useEnvAnchors, registeredResets
+          ).quotaWindow;
+          const resetMs = snap.resetTime ? Date.parse(snap.resetTime) : Number.NaN;
+          if (poolWin.isIdleReset) {
+            if (Number.isFinite(resetMs) && resetMs > nowMs) {
+              liveQuota[poolKey] = { ...snap, windowStart: "", poolCostUsdAtSample: 0, poolTokensAtSample: 0 };
+            }
+            continue;
           }
-          continue;
-        }
-        const winStartMs = poolWin.windowStart ? Date.parse(poolWin.windowStart) : 0;
-        const winEndMs = poolWin.windowEnd ? Date.parse(poolWin.windowEnd) : 0;
-        if (!poolWin.windowStart || winStartMs <= 0 || winEndMs <= winStartMs || liveMs >= winEndMs) continue;
-        if (liveMs < winStartMs) {
-          const nearStart = winStartMs - liveMs <= 15 * 60_000;
-          if (nearStart && Number.isFinite(resetMs) && resetMs >= winEndMs - 15 * 60_000 && resetMs > nowMs) {
-            liveQuota[poolKey] = { ...snap, windowStart: poolWin.windowStart, poolCostUsdAtSample: 0, poolTokensAtSample: 0 };
+          const winStartMs = poolWin.windowStart ? Date.parse(poolWin.windowStart) : 0;
+          const winEndMs = poolWin.windowEnd ? Date.parse(poolWin.windowEnd) : 0;
+          if (!poolWin.windowStart || winStartMs <= 0 || winEndMs <= winStartMs || liveMs >= winEndMs) continue;
+          if (liveMs < winStartMs) {
+            const nearStart = winStartMs - liveMs <= 15 * 60_000;
+            if (nearStart && Number.isFinite(resetMs) && resetMs >= winEndMs - 15 * 60_000 && resetMs > nowMs) {
+              liveQuota[poolKey] = { ...snap, windowStart: poolWin.windowStart, poolCostUsdAtSample: 0, poolTokensAtSample: 0 };
+            }
+            continue;
           }
-          continue;
-        }
-        let poolCostUsdAtSample = 0, poolTokensAtSample = 0, firstCallInWinMs = 0;
-        for (const c of allDetails) {
-          const tsList = getStepsTimestampMs(c.steps);
-          for (let i = 0; i < c.steps.length; i++) {
-            const st = c.steps[i], stMs = tsList[i];
-            if (stMs < winStartMs || stMs > liveMs) continue;
-            if (!matchesModelQuery(st.modelName, st.modelId, poolKey)) continue;
-            if (firstCallInWinMs === 0 || stMs < firstCallInWinMs) firstCallInWinMs = stMs;
-            poolCostUsdAtSample += st.estimatedCostUsd;
-            poolTokensAtSample += st.totalTokens;
+          let poolCostUsdAtSample = 0, poolTokensAtSample = 0, firstCallInWinMs = 0;
+          for (const c of allDetails) {
+            const lastMs = Date.parse(c.lastModifiedAt);
+            if (Number.isFinite(lastMs) && lastMs < winStartMs) continue;
+            const tsList = getStepsTimestampMs(c.steps);
+            for (let i = 0; i < c.steps.length; i++) {
+              const st = c.steps[i], stMs = tsList[i];
+              if (stMs < winStartMs || stMs > liveMs) continue;
+              if (!matchesModelQuery(st.modelName, st.modelId, poolKey)) continue;
+              if (firstCallInWinMs === 0 || stMs < firstCallInWinMs) firstCallInWinMs = stMs;
+              poolCostUsdAtSample += st.estimatedCostUsd;
+              poolTokensAtSample += st.totalTokens;
+            }
           }
+          const liveStartMs = Number.isFinite(resetMs) ? resetMs - 7 * 86_400_000 : Number.NaN;
+          if (Number.isFinite(liveStartMs) && Math.abs(liveStartMs - winStartMs) > 3_600_000 && !(firstCallInWinMs > 0 && Math.abs(liveStartMs - firstCallInWinMs) <= 3_600_000)) {
+            continue; // 官方 resetTime 属于另一轮周期（既不对齐窗口起点也不对齐窗口首调），拒绝污染旧周期校准
+          }
+          liveQuota[poolKey] = { ...snap, windowStart: poolWin.windowStart, poolCostUsdAtSample, poolTokensAtSample };
         }
-        const liveStartMs = Number.isFinite(resetMs) ? resetMs - 7 * 86_400_000 : Number.NaN;
-        if (Number.isFinite(liveStartMs) && Math.abs(liveStartMs - winStartMs) > 3_600_000 && !(firstCallInWinMs > 0 && Math.abs(liveStartMs - firstCallInWinMs) <= 3_600_000)) {
-          continue; // 官方 resetTime 属于另一轮周期（既不对齐窗口起点也不对齐窗口首调），拒绝污染旧周期校准
+        if (liveCacheKey) {
+          cachedLiveQuotaKey = liveCacheKey;
+          cachedLiveQuotaVal = liveQuota;
         }
-        liveQuota[poolKey] = { ...snap, windowStart: poolWin.windowStart, poolCostUsdAtSample, poolTokensAtSample };
       }
       const allTotalTok = allDetails.reduce((acc, c) => acc + c.totalTokens, 0);
       const allPeerTok = allDetails.reduce((acc, c) => acc + (c.peerId ? c.totalTokens : 0), 0);

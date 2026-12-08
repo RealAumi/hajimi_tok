@@ -4,7 +4,7 @@
  * Pos: 单会话详情弹窗内的单步缓存率分析子图表组件（src/components/ConversationCacheRateChart.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
-import { useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Percent } from "lucide-react";
 import type { StepUsageRecord } from "@/types/telemetry";
 import {
@@ -42,7 +42,7 @@ const STEP_PAD_RIGHT = 12;
 const STEP_PAD_TOP = 10;
 const STEP_PAD_BOTTOM = 20;
 
-export function ConversationCacheRateChart({
+export const ConversationCacheRateChart = memo(function ConversationCacheRateChart({
   steps,
   annotations,
   ttlSummary,
@@ -57,6 +57,17 @@ export function ConversationCacheRateChart({
 }) {
   const { containerRef, svgWidth } = useContainerWidth(true, 560);
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
+  const hoverRafRef = useRef<number | null>(null);
+  const pendingHoverRef = useRef<number | null>(null);
+  const scheduleHover = useCallback((idx: number | null) => {
+    pendingHoverRef.current = idx;
+    if (hoverRafRef.current !== null) return;
+    hoverRafRef.current = window.requestAnimationFrame(() => {
+      hoverRafRef.current = null;
+      setHoveredIdx(pendingHoverRef.current);
+    });
+  }, []);
+  useEffect(() => () => { if (hoverRafRef.current !== null) window.cancelAnimationFrame(hoverRafRef.current); }, []);
   const [startIdx, setStartIdx] = useState(0);
 
   const chart = useMemo(() => {
@@ -243,7 +254,7 @@ export function ConversationCacheRateChart({
         className="relative w-full touch-pan-y select-none"
         onPointerMove={(e) => {
           if (e.pointerType === "touch" && e.buttons === 0) return;
-          setHoveredIdx(
+          scheduleHover(
             resolveHoverIndexFromClientX(e.clientX, e.currentTarget, STEP_PAD_LEFT, chart.plotW, chart.plotted.length)
           );
         }}
@@ -255,13 +266,13 @@ export function ConversationCacheRateChart({
             chart.plotW,
             chart.plotted.length
           );
-          setHoveredIdx(idx);
+          scheduleHover(idx);
           if (idx !== null && chart.plotted[idx]) {
             onSelectCallIndex(chart.plotted[idx].step.callIndex);
           }
         }}
         onPointerLeave={(e) => {
-          if (e.pointerType === "mouse") setHoveredIdx(null);
+          if (e.pointerType === "mouse") scheduleHover(null);
         }}
       >
         <svg
@@ -362,6 +373,10 @@ export function ConversationCacheRateChart({
             const isExpired = isCacheMissStatus(pt.ttl.status);
             const isCompacted = pt.ttl.status === "compacted";
             const isModelSwitch = chart.hasMultiModel && pt.ttl.modelSwitched;
+            // 点数超过 80 时仅渲染异常/切模/悬停点，消除 500+ 轮会话 1,000+ SVG circle 悬停重排卡顿
+            if (chart.plotted.length > 80 && !isHovered && !isExpired && !isCompacted && !isModelSwitch) {
+              return null;
+            }
             const dotColor = isExpired
               ? "#f43f5e"
               : isCompacted
@@ -493,4 +508,4 @@ export function ConversationCacheRateChart({
       )}
     </div>
   );
-}
+});

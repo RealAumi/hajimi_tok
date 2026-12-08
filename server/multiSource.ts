@@ -154,20 +154,42 @@ export function createMultiSourceTelemetryService(
     const base = createTelemetryService(only?.dataDir ?? customDataDir, pricing, singleOpts);
     if (!only) return base;
     const onlyEntry = { meta: only, provider: base, liveQuotaPath: singleLiveQuotaPath, peerLiveQuota: singlePeerLiveQuota };
+    // 单源路径同样缓存周配额与组装后的稳定引用：1) 避免每次 /api/summary 额外跑 2 次全池 getSummary；2) 保证 HTTP 层 WeakMap ETag/gzip 缓存稳定命中
+    let singleWeeklyKey = "";
+    let singleWeeklyVal: DataSourceInfo["weeklyQuota"] = undefined;
+    const singleAssembledCache = new WeakMap<DashboardSummaryPayload, { key: string; payload: DashboardSummaryPayload }>();
+    const getSingleWeeklyQuota = (explicitNowMs?: number): DataSourceInfo["weeklyQuota"] => {
+      const scanVer = singleScanner ? singleScanner.scan(false).version : 0;
+      const liveSig = `${getFileStatSig(singleLiveQuotaPath)}|${singlePeerLiveQuota?.sig() ?? ""}`;
+      const calSig = getFileStatSig(singleCalibrationsPath);
+      const timeBucket = explicitNowMs !== undefined ? explicitNowMs : Math.floor(Date.now() / 60_000);
+      const key = `${scanVer}|${liveSig}|${calSig}|${timeBucket}`;
+      if (key === singleWeeklyKey) return singleWeeklyVal;
+      singleWeeklyVal = resolveSourceWeeklyQuota(onlyEntry, explicitNowMs);
+      singleWeeklyKey = key;
+      return singleWeeklyVal;
+    };
     return {
       ...base,
-      getSources: () => [buildSourceInfo(onlyEntry, base.getSummary({ cycle: "all", nodeLimit: 0 }), resolveSourceWeeklyQuota(onlyEntry))],
+      getSources: () => [buildSourceInfo(onlyEntry, base.getSummary({ cycle: "all", nodeLimit: 0 }), getSingleWeeklyQuota())],
       getSummary: (filterOpts = {}) => {
         const s = base.getSummary(filterOpts);
-        const lt = singleScanner ? readLifetimePatch(singleScanner.scan(false).conversations, singlePeerMatch ?? { matchAll: true }) : undefined;
+        const wq = getSingleWeeklyQuota(filterOpts.nowMs);
         const peerStatuses = readPeerSyncStatuses(peersDir, filterOpts.nowMs);
-        return {
+        const peerKey = peerStatuses.map((p) => `${p.peerId}:${p.syncedAt}:${p.status}`).join(",");
+        const cacheKey = `${singleWeeklyKey}|${peerKey}`;
+        const hit = singleAssembledCache.get(s);
+        if (hit && hit.key === cacheKey) return hit.payload;
+        const lt = singleScanner ? readLifetimePatch(singleScanner.scan(false).conversations, singlePeerMatch ?? { matchAll: true }) : undefined;
+        const assembled: DashboardSummaryPayload = {
           ...s,
           ...(lt ?? {}),
           ...(peerStatuses.length > 0 ? { peerStatuses } : {}),
           activeSource: only.id,
-          sources: [buildSourceInfo(onlyEntry, s, resolveSourceWeeklyQuota(onlyEntry, filterOpts.nowMs))],
+          sources: [buildSourceInfo(onlyEntry, s, wq)],
         };
+        singleAssembledCache.set(s, { key: cacheKey, payload: assembled });
+        return assembled;
       },
     };
   }
@@ -246,7 +268,7 @@ export function createMultiSourceTelemetryService(
 
   // 多源组合响应缓存：数据版本、重置/校准代际与 live-quota 文件指纹均未变时直接复用同一对象引用（让 HTTP 层 ETag/gzip 零序列化命中）
   const MULTI_CACHE_TTL_MS = 15_000;
-  const MULTI_CACHE_MAX = 6;
+  const MULTI_CACHE_MAX = 24;
   let stateMutationGen = 0;
   const multiSummaryCache = new Map<string, { payload: DashboardSummaryPayload; expiresAt: number }>();
   const weeklyQuotaMemo = new Map<string, DataSourceInfo["weeklyQuota"]>();

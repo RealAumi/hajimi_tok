@@ -36,6 +36,10 @@ interface QuotaDetailsIndex {
 }
 
 const QUOTA_DETAILS_INDEX = new WeakMap<ConversationDetail[], QuotaDetailsIndex>(); // 按扫描快照数组引用缓存分池升序时间线索引
+const CONV_POOL_STEPS_CACHE = new WeakMap<
+  StepUsageRecord[],
+  { len: number; claude: PoolStepEntry[]; gemini: PoolStepEntry[]; other: PoolStepEntry[] }
+>(); // 单会话步序分池缓存：活跃聊天仅 1 个会话变动时，其余 590 个老会话零正则复用
 
 /** 获取单会话各步骤的毫秒时间戳数组（按 steps 数组引用 WeakMap 缓存，未命中或长度变化时一次解析） */
 export function getStepsTimestampMs(steps: StepUsageRecord[]): number[] {
@@ -62,20 +66,27 @@ function getOrBuildQuotaIndex(allDetails: ConversationDetail[]): QuotaDetailsInd
   const geminiEntries: PoolStepEntry[] = [];
   const otherEntries: PoolStepEntry[] = [];
   for (const conv of allDetails) {
-    const tsList = getStepsTimestampMs(conv.steps);
-    for (let i = 0; i < conv.steps.length; i++) {
-      const step = conv.steps[i];
-      const tsMs = tsList[i];
-      if (tsMs <= 0) continue;
-      const entry = { tsMs, totalTokens: step.totalTokens };
-      if (matchesModelQuery(step.modelName, step.modelId, "pool:claude")) {
-        claudeEntries.push(entry);
-      } else if (matchesModelQuery(step.modelName, step.modelId, "pool:gemini")) {
-        geminiEntries.push(entry);
-      } else {
-        otherEntries.push(entry);
+    let bucket = CONV_POOL_STEPS_CACHE.get(conv.steps);
+    if (!bucket || bucket.len !== conv.steps.length) {
+      const claude: PoolStepEntry[] = [];
+      const gemini: PoolStepEntry[] = [];
+      const other: PoolStepEntry[] = [];
+      const tsList = getStepsTimestampMs(conv.steps);
+      for (let i = 0; i < conv.steps.length; i++) {
+        const step = conv.steps[i];
+        const tsMs = tsList[i];
+        if (tsMs <= 0) continue;
+        const entry = { tsMs, totalTokens: step.totalTokens };
+        if (matchesModelQuery(step.modelName, step.modelId, "pool:claude")) claude.push(entry);
+        else if (matchesModelQuery(step.modelName, step.modelId, "pool:gemini")) gemini.push(entry);
+        else other.push(entry);
       }
+      bucket = { len: conv.steps.length, claude, gemini, other };
+      CONV_POOL_STEPS_CACHE.set(conv.steps, bucket);
     }
+    for (let i = 0; i < bucket.claude.length; i++) claudeEntries.push(bucket.claude[i]);
+    for (let i = 0; i < bucket.gemini.length; i++) geminiEntries.push(bucket.gemini[i]);
+    for (let i = 0; i < bucket.other.length; i++) otherEntries.push(bucket.other[i]);
   }
   claudeEntries.sort((a, b) => a.tsMs - b.tsMs);
   geminiEntries.sort((a, b) => a.tsMs - b.tsMs);

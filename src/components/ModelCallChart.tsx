@@ -164,17 +164,22 @@ export const ModelCallChart = memo(function ModelCallChart({
     [nodes, visibleNodes, byModel, isTps, isCacheRate, hiddenFamilies, svgWidth]
   );
 
+  const seqToIdx = useMemo(() => {
+    const m = new Map<number, number>();
+    for (let i = 0; i < chartData.plotted.length; i++) m.set(chartData.plotted[i].node.seq, i);
+    return m;
+  }, [chartData.plotted]);
+
   const hoveredIdx = useMemo(() => {
     if (hoveredSeq !== undefined) {
       if (hoveredSeq === null) return null;
-      const found = chartData.plotted.findIndex((p) => p.node.seq === hoveredSeq);
-      return found >= 0 ? found : null;
+      return seqToIdx.get(hoveredSeq) ?? null;
     }
     return innerHoveredIdx;
-  }, [hoveredSeq, innerHoveredIdx, chartData.plotted]);
+  }, [hoveredSeq, innerHoveredIdx, seqToIdx]);
 
   const updateHoverIdx = (idx: number | null) => {
-    setInnerHoveredIdx(idx);
+    if (hoveredSeq === undefined) setInnerHoveredIdx(idx);
     if (onHoverSeq) {
       onHoverSeq(idx !== null && chartData.plotted[idx] ? chartData.plotted[idx].node.seq : null);
     }

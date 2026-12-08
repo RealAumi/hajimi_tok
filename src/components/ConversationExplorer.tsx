@@ -4,7 +4,7 @@
  * Pos: 主会话级 Token 汇总、同线程运行与子代理折叠展开及单步详情钻取核心调度容器（src/components/ConversationExplorer.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { Archive, ArrowDown, ArrowUp, Download, Flame, Gauge, Network, RotateCcw, Search, TrendingDown, Workflow, X } from "lucide-react";
 import type { ConversationUsageSummary } from "@/types/telemetry";
 import { formatPercent, formatTokens, formatUsd, readStoredJson, writeStoredJson } from "@/lib/format";
@@ -88,6 +88,7 @@ export const ConversationExplorer = memo(function ConversationExplorer({
     []
   );
   const [searchQuery, setSearchQuery] = useState("");
+  const deferredSearchQuery = useDeferredValue(searchQuery);
   const [modeFilter, setModeFilter] = useState<ExecutionModeFilter>("all");
   const [sortBy, setSortBy] = useState<ConversationSortKey>(initPrefs.sortBy ?? "recent");
   const [sortDir, setSortDir] = useState<"desc" | "asc">(
@@ -219,7 +220,7 @@ export const ConversationExplorer = memo(function ConversationExplorer({
   }, [allGroups]);
 
   const baseGroups = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const q = deferredSearchQuery.trim().toLowerCase();
     return allGroups.filter((g) => {
       const c = g.root;
       if (!includeArchived && c.archived) return false;
@@ -238,7 +239,7 @@ export const ConversationExplorer = memo(function ConversationExplorer({
       );
       return inRoot || inChild;
     });
-  }, [allGroups, includeArchived, onlyWarm, onlyLowCache, onlyOver400k, warmGroupIds, lowCacheGroupIds, over400kGroupIds, selectedWorkspace, searchQuery]);
+  }, [allGroups, includeArchived, onlyWarm, onlyLowCache, onlyOver400k, warmGroupIds, lowCacheGroupIds, over400kGroupIds, selectedWorkspace, deferredSearchQuery]);
 
   // 1.2. 汇总 Swarm / Orchestrator / 普通会话横向对比（基于模式筛选前集合，便于点击对比切换）
   const modeBreakdown = useMemo(() => {

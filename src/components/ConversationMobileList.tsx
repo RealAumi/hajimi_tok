@@ -20,7 +20,6 @@ import {
 import { resolveLiveCacheWarmth } from "@/lib/cacheTtl";
 import { formatCompactModelName, stripModelBrandPrefix } from "@/lib/models";
 import { resolveModelStyle } from "@/lib/modelStyle";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
 /** 会话列表排序维度枚举 */
 export type ConversationSortKey = "recent" | "tokens" | "cost" | "calls" | "cacheRate";
@@ -70,18 +69,14 @@ export function OrchestratorBadge({ models = [] }: { models?: string[] }) {
       ? `Orchestrator 编排模式（${uniqueModels.join(" + ")}）`
       : "Orchestrator 编排模式";
   return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <span
-          onClick={(e) => e.stopPropagation()}
-          className="inline-flex h-4.5 shrink-0 cursor-default items-center gap-1 rounded border border-indigo-500/35 bg-indigo-500/10 px-1.5 font-mono text-[10px] font-medium text-indigo-700 dark:border-indigo-400/35 dark:bg-indigo-400/15 dark:text-indigo-300"
-        >
-          <Workflow className="size-2.5 shrink-0" strokeWidth={2.2} />
-          <span>Orchestrator</span>
-        </span>
-      </TooltipTrigger>
-      <TooltipContent className="max-w-xs">{tip}</TooltipContent>
-    </Tooltip>
+    <span
+      title={tip}
+      onClick={(e) => e.stopPropagation()}
+      className="inline-flex h-4.5 shrink-0 cursor-default items-center gap-1 rounded border border-indigo-500/35 bg-indigo-500/10 px-1.5 font-mono text-[10px] font-medium text-indigo-700 dark:border-indigo-400/35 dark:bg-indigo-400/15 dark:text-indigo-300"
+    >
+      <Workflow className="size-2.5 shrink-0" strokeWidth={2.2} />
+      <span>Orchestrator</span>
+    </span>
   );
 }
 
@@ -92,18 +87,14 @@ export function SwarmBadge({ memberCount = 0 }: { memberCount?: number }) {
       ? `Swarm 多 Agent 协同模式（含 ${memberCount} 个成员会话）`
       : "Swarm 多 Agent 协同模式";
   return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <span
-          onClick={(e) => e.stopPropagation()}
-          className="inline-flex h-4.5 shrink-0 cursor-default items-center gap-1 rounded border border-teal-500/35 bg-teal-500/10 px-1.5 font-mono text-[10px] font-medium text-teal-700 dark:border-teal-400/35 dark:bg-teal-400/15 dark:text-teal-300"
-        >
-          <Network className="size-2.5 shrink-0" strokeWidth={2.2} />
-          <span>Swarm</span>
-        </span>
-      </TooltipTrigger>
-      <TooltipContent className="max-w-xs">{tip}</TooltipContent>
-    </Tooltip>
+    <span
+      title={tip}
+      onClick={(e) => e.stopPropagation()}
+      className="inline-flex h-4.5 shrink-0 cursor-default items-center gap-1 rounded border border-teal-500/35 bg-teal-500/10 px-1.5 font-mono text-[10px] font-medium text-teal-700 dark:border-teal-400/35 dark:bg-teal-400/15 dark:text-teal-300"
+    >
+      <Network className="size-2.5 shrink-0" strokeWidth={2.2} />
+      <span>Swarm</span>
+    </span>
   );
 }
 
@@ -133,49 +124,45 @@ export function GroupExpandChip({
     .join(" · ");
 
   return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            onToggle();
-          }}
-          aria-expanded={isExpanded}
-          aria-label={isExpanded ? `收起 ${tooltipText}` : `展开 ${tooltipText}`}
-          className={`inline-flex h-5 shrink-0 cursor-pointer items-center gap-1 rounded-md border px-1.5 font-mono text-[10px] font-medium tabular-nums transition-colors ${
-            isExpanded
-              ? "theme-accent-pill"
-              : "border-[var(--theme-border)] bg-[var(--theme-surface-elevated)] text-[var(--theme-text-secondary)] hover:border-[var(--theme-border-strong)] hover:text-[var(--theme-text)]"
-          }`}
-        >
-          {isExpanded ? (
-            <ChevronDown className="size-3" strokeWidth={2.2} />
-          ) : (
-            <ChevronRight className="size-3" strokeWidth={2} />
-          )}
-          {hasRuns && (
-            <span className="inline-flex items-center gap-0.5 text-sky-600 dark:text-sky-400">
-              <History className="size-2.5" strokeWidth={isExpanded ? 2.3 : 1.9} />
-              <span>{group.siblingRunCount}</span>
-            </span>
-          )}
-          {hasSubs && (
-            <span className="inline-flex items-center gap-0.5 text-violet-600 dark:text-violet-400">
-              <Bot className="size-2.5" strokeWidth={isExpanded ? 2.3 : 1.9} />
-              <span>{pureSubCount}</span>
-            </span>
-          )}
-          {hasBtw && (
-            <span className="inline-flex items-center gap-0.5 text-amber-600 dark:text-amber-400">
-              <CornerDownRight className="size-2.5" strokeWidth={isExpanded ? 2.3 : 1.9} />
-              <span>{btwCount}</span>
-            </span>
-          )}
-        </button>
-      </TooltipTrigger>
-      <TooltipContent>{tooltipText || `含 ${group.children.length} 条子记录`}</TooltipContent>
-    </Tooltip>
+    <button
+      type="button"
+      title={tooltipText || `含 ${group.children.length} 条子记录`}
+      onClick={(e) => {
+        e.stopPropagation();
+        onToggle();
+      }}
+      aria-expanded={isExpanded}
+      aria-label={isExpanded ? `收起 ${tooltipText}` : `展开 ${tooltipText}`}
+      className={`inline-flex h-5 shrink-0 cursor-pointer items-center gap-1 rounded-md border px-1.5 font-mono text-[10px] font-medium tabular-nums transition-colors ${
+        isExpanded
+          ? "theme-accent-pill"
+          : "border-[var(--theme-border)] bg-[var(--theme-surface-elevated)] text-[var(--theme-text-secondary)] hover:border-[var(--theme-border-strong)] hover:text-[var(--theme-text)]"
+      }`}
+    >
+      {isExpanded ? (
+        <ChevronDown className="size-3" strokeWidth={2.2} />
+      ) : (
+        <ChevronRight className="size-3" strokeWidth={2} />
+      )}
+      {hasRuns && (
+        <span className="inline-flex items-center gap-0.5 text-sky-600 dark:text-sky-400">
+          <History className="size-2.5" strokeWidth={isExpanded ? 2.3 : 1.9} />
+          <span>{group.siblingRunCount}</span>
+        </span>
+      )}
+      {hasSubs && (
+        <span className="inline-flex items-center gap-0.5 text-violet-600 dark:text-violet-400">
+          <Bot className="size-2.5" strokeWidth={isExpanded ? 2.3 : 1.9} />
+          <span>{pureSubCount}</span>
+        </span>
+      )}
+      {hasBtw && (
+        <span className="inline-flex items-center gap-0.5 text-amber-600 dark:text-amber-400">
+          <CornerDownRight className="size-2.5" strokeWidth={isExpanded ? 2.3 : 1.9} />
+          <span>{btwCount}</span>
+        </span>
+      )}
+    </button>
   );
 }
 

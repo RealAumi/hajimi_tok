@@ -4,7 +4,7 @@
  * Pos: 会话级单步 Token、缓存命中率变化曲线、上下文窗口、耗时与数据源溯源详情弹窗（src/components/ConversationDetailDialog.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { AlertCircle, Bot, CornerDownRight, Loader2, RefreshCw, Wrench } from "lucide-react";
 import type { ConversationDetail } from "@/types/telemetry";
 import {
@@ -56,6 +56,7 @@ export function ConversationDetailDialog({
   const [reloadTick, setReloadTick] = useState(0);
   const [showAllTools, setShowAllTools] = useState(false);
   const [focusedCallIndex, setFocusedCallIndex] = useState<number | null>(null);
+  const clearFocus = useCallback(() => setFocusedCallIndex(null), []);
   const [activeMemberId, setActiveMemberId] = useState<string>("all");
 
   useEffect(() => {
@@ -312,7 +313,7 @@ export function ConversationDetailDialog({
               steps={viewDetail.steps}
               annotations={activeView.annotations}
               focusedCallIndex={focusedCallIndex}
-              onClearFocus={() => setFocusedCallIndex(null)}
+              onClearFocus={clearFocus}
               stepMemberLabels={activeView.memberLabels}
             />
           </div>

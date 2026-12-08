@@ -39,7 +39,6 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
 const DESKTOP_SORT_COLUMNS: ReadonlyArray<{ key: ConversationSortKey; label: string }> = [
   { key: "calls", label: "轮数" },
@@ -144,6 +143,31 @@ export const ConversationDesktopTable = memo(function ConversationDesktopTable({
                 ? computeSharePercent(group.rolledTotalTokens, maxTokens)
                 : computeSharePercent(group.rolledCostUsd, maxCostUsd);
 
+            const cacheTipLines = [
+              `新增 ${formatTokens(group.rolledInputTokens)} · 缓存 ${formatTokens(group.rolledCacheReadTokens)} · 输出 ${formatTokens(group.rolledOutputTokens)}`,
+            ];
+            if (rootTtl && (rootTtl.lastEventGapMs !== null || rootTtl.maxKeptGapMs !== null)) {
+              cacheTipLines.push(
+                `实测 ${rootTtl.sampleCount} 笔 · 保活≤${formatCompactGap(rootTtl.maxKeptGapMs)} · 失效中位 ${formatCompactGap(rootTtl.medianExpiredGapMs ?? rootTtl.minExpiredGapMs)}`
+              );
+            }
+            if (rootTtl?.lastEventKind && rootTtl.lastEventGapMs !== null) {
+              cacheTipLines.push(
+                `上次：${rootTtl.lastEventKind === "expired" ? `空闲 ${formatCompactGap(rootTtl.lastEventGapMs)} 后失效` : `空闲 ${formatCompactGap(rootTtl.lastEventGapMs)} 仍保活`}${rootTtl.lastEventAt ? `（${formatDateTime(rootTtl.lastEventAt)}）` : ""}`
+              );
+            }
+            const warmthTip = [
+              `最近活跃：${formatDateTime(group.rolledLastModifiedAt)}`,
+              ...(liveWarmth
+                ? [
+                    `已空闲 ${formatCompactGap(liveWarmth.idleMs)} · 参考 TTL ~${formatCompactGap(liveWarmth.refTtlMs)}（${liveWarmth.state === "warm" ? "预计缓存仍热" : liveWarmth.state === "borderline" ? "临近过期边界" : "大概率已冷"}）`,
+                  ]
+                : []),
+            ].join("\n");
+            const ctxTip = ctxHealth && ctxHealth.level !== "ok"
+              ? `当前上下文 ${formatTokens(ctxHealth.used)}${ctxHealth.limit > 0 ? ` / ${formatTokens(ctxHealth.limit)} (${formatPercent(ctxHealth.ratio)})` : ""}${ctxHealth.level === "high" ? "，建议立即 /compact 或开新会话" : "，建议本阶段收尾后 /compact"}`
+              : "";
+
             return (
               <Fragment key={root.conversationId}>
                 <TableRow
@@ -153,23 +177,17 @@ export const ConversationDesktopTable = memo(function ConversationDesktopTable({
                   {/* 列 1：宽松标题 + 极简图标徽章 + 次行项目/模型 */}
                   <TableCell className="max-w-0 py-2.5 pl-3.5 whitespace-normal">
                     <div className="flex min-w-0 items-center gap-1.5">
-                      <Tooltip>
-                        <TooltipTrigger asChild>
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onInspectConversation(root);
-                            }}
-                            className="min-w-0 cursor-pointer truncate text-left text-[12.5px] font-medium text-[var(--theme-text)] transition-colors group-hover:text-[var(--theme-accent-ink)]"
-                          >
-                            {root.title || `会话 ${root.conversationId.slice(0, 8)}`}
-                          </button>
-                        </TooltipTrigger>
-                        <TooltipContent className="max-w-sm">
-                          {root.firstPromptPreview || "点击查看单步明细"}
-                        </TooltipContent>
-                      </Tooltip>
+                      <button
+                        type="button"
+                        title={root.firstPromptPreview || "点击查看单步明细"}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onInspectConversation(root);
+                        }}
+                        className="min-w-0 cursor-pointer truncate text-left text-[12.5px] font-medium text-[var(--theme-text)] transition-colors group-hover:text-[var(--theme-accent-ink)]"
+                      >
+                        {root.title || `会话 ${root.conversationId.slice(0, 8)}`}
+                      </button>
 
                       {root.swarm && <SwarmBadge memberCount={group.subagentChildCount} />}
                       {root.orchestrator && <OrchestratorBadge models={group.allModels} />}
@@ -183,40 +201,23 @@ export const ConversationDesktopTable = memo(function ConversationDesktopTable({
                       )}
 
                       {ctxHealth && ctxHealth.level !== "ok" && (
-                        <Tooltip>
-                          <TooltipTrigger asChild>
-                            <span
-                              onClick={(e) => e.stopPropagation()}
-                              className={`inline-flex shrink-0 cursor-default items-center rounded px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums ${
-                                ctxHealth.level === "high"
-                                  ? "bg-rose-500/12 text-rose-600 dark:text-rose-300"
-                                  : "bg-amber-500/12 text-amber-700 dark:text-amber-300"
-                              }`}
-                            >
-                              ctx {formatTokens(ctxHealth.used)}
-                            </span>
-                          </TooltipTrigger>
-                          <TooltipContent className="max-w-xs">
-                            当前上下文 {formatTokens(ctxHealth.used)}
-                            {ctxHealth.limit > 0
-                              ? ` / ${formatTokens(ctxHealth.limit)} (${formatPercent(ctxHealth.ratio)})`
-                              : ""}
-                            {ctxHealth.level === "high"
-                              ? "，建议立即 /compact 或开新会话"
-                              : "，建议本阶段收尾后 /compact"}
-                          </TooltipContent>
-                        </Tooltip>
+                        <span
+                          title={ctxTip}
+                          onClick={(e) => e.stopPropagation()}
+                          className={`inline-flex shrink-0 cursor-default items-center rounded px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums ${
+                            ctxHealth.level === "high"
+                              ? "bg-rose-500/12 text-rose-600 dark:text-rose-300"
+                              : "bg-amber-500/12 text-amber-700 dark:text-amber-300"
+                          }`}
+                        >
+                          ctx {formatTokens(ctxHealth.used)}
+                        </span>
                       )}
 
                       {root.archived && (
-                        <Tooltip>
-                          <TooltipTrigger asChild>
-                            <span className="inline-flex shrink-0 text-[var(--theme-text-muted)]">
-                              <Archive className="size-3" />
-                            </span>
-                          </TooltipTrigger>
-                          <TooltipContent>已归档</TooltipContent>
-                        </Tooltip>
+                        <span title="已归档" className="inline-flex shrink-0 text-[var(--theme-text-muted)]">
+                          <Archive className="size-3" />
+                        </span>
                       )}
                     </div>
 
@@ -251,17 +252,13 @@ export const ConversationDesktopTable = memo(function ConversationDesktopTable({
                         />
                         <span className="truncate">{stripModelBrandPrefix(root.primaryModel)}</span>
                         {group.allModels.length > 1 && (
-                          <Tooltip>
-                            <TooltipTrigger asChild>
-                              <span
-                                onClick={(e) => e.stopPropagation()}
-                                className="cursor-default rounded bg-[var(--theme-surface-elevated)] px-1 font-mono text-[10px] text-[var(--theme-text-muted)]"
-                              >
-                                +{group.allModels.length - 1}
-                              </span>
-                            </TooltipTrigger>
-                            <TooltipContent>涉及模型：{group.allModels.join("、")}</TooltipContent>
-                          </Tooltip>
+                          <span
+                            title={`涉及模型：${group.allModels.join("、")}`}
+                            onClick={(e) => e.stopPropagation()}
+                            className="cursor-default rounded bg-[var(--theme-surface-elevated)] px-1 font-mono text-[10px] text-[var(--theme-text-muted)]"
+                          >
+                            +{group.allModels.length - 1}
+                          </span>
                         )}
                       </span>
                     </div>
@@ -272,83 +269,38 @@ export const ConversationDesktopTable = memo(function ConversationDesktopTable({
                     {formatExactNumber(group.rolledCallCount)}
                   </TableCell>
 
-                  {/* 列 3：缓存命中率 + 极简 TTL 短标（新增/缓存/输出三元组收进 Hover 浮层） */}
+                  {/* 列 3：缓存命中率 + 极简 TTL 短标（新增/缓存/输出三元组收进原生 title，零 Radix Tooltip 堆开销） */}
                   <TableCell className="py-2.5 pr-3 text-right font-mono tabular-nums">
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <div className="inline-flex cursor-default flex-col items-end">
+                    <div title={cacheTipLines.join("\n")} className="inline-flex cursor-default flex-col items-end">
+                      <span className={`text-xs font-medium ${cacheRateTone(group.rolledCacheHitRate)}`}>
+                        {formatPercent(group.rolledCacheHitRate)}
+                      </span>
+                      {rootTtl && (rootTtl.lastEventGapMs !== null || rootTtl.maxKeptGapMs !== null) && (
+                        <span
+                          className={`mt-0.5 inline-flex items-center gap-1 text-[10px] ${
+                            rootTtl.lastEventKind === "expired"
+                              ? "text-rose-600 dark:text-rose-300"
+                              : "text-emerald-700/85 dark:text-emerald-300/85"
+                          }`}
+                        >
                           <span
-                            className={`text-xs font-medium ${cacheRateTone(
-                              group.rolledCacheHitRate
-                            )}`}
-                          >
-                            {formatPercent(group.rolledCacheHitRate)}
-                          </span>
-                          {rootTtl &&
-                            (rootTtl.lastEventGapMs !== null || rootTtl.maxKeptGapMs !== null) && (
-                              <span
-                                className={`mt-0.5 inline-flex items-center gap-1 text-[10px] ${
-                                  rootTtl.lastEventKind === "expired"
-                                    ? "text-rose-600 dark:text-rose-300"
-                                    : "text-emerald-700/85 dark:text-emerald-300/85"
-                                }`}
-                              >
-                                <span
-                                  className={`inline-block size-1.5 rounded-full ${
-                                    rootTtl.lastEventKind === "expired"
-                                      ? "bg-rose-500"
-                                      : "bg-emerald-500"
-                                  }`}
-                                />
-                                {rootTtl.lastEventKind === "expired" &&
-                                rootTtl.lastEventGapMs !== null
-                                  ? `失 ${formatCompactGap(rootTtl.lastEventGapMs)}`
-                                  : `活 ${formatCompactGap(rootTtl.lastEventGapMs ?? rootTtl.maxKeptGapMs)}`}
-                              </span>
-                            )}
-                        </div>
-                      </TooltipTrigger>
-                      <TooltipContent className="max-w-xs space-y-1 text-[11px]">
-                        <div className="font-mono">
-                          新增 {formatTokens(group.rolledInputTokens)} · 缓存{" "}
-                          {formatTokens(group.rolledCacheReadTokens)} · 输出{" "}
-                          {formatTokens(group.rolledOutputTokens)}
-                        </div>
-                        {rootTtl &&
-                          (rootTtl.lastEventGapMs !== null || rootTtl.maxKeptGapMs !== null) && (
-                            <div className="opacity-85">
-                              实测 {rootTtl.sampleCount} 笔 · 保活≤
-                              {formatCompactGap(rootTtl.maxKeptGapMs)} · 失效中位{" "}
-                              {formatCompactGap(
-                                rootTtl.medianExpiredGapMs ?? rootTtl.minExpiredGapMs
-                              )}
-                            </div>
-                          )}
-                        {rootTtl?.lastEventKind && rootTtl.lastEventGapMs !== null && (
-                          <div className="opacity-80">
-                            上次：
-                            {rootTtl.lastEventKind === "expired"
-                              ? `空闲 ${formatCompactGap(rootTtl.lastEventGapMs)} 后失效`
-                              : `空闲 ${formatCompactGap(rootTtl.lastEventGapMs)} 仍保活`}
-                            {rootTtl.lastEventAt ? `（${formatDateTime(rootTtl.lastEventAt)}）` : ""}
-                          </div>
-                        )}
-                      </TooltipContent>
-                    </Tooltip>
+                            className={`inline-block size-1.5 rounded-full ${
+                              rootTtl.lastEventKind === "expired" ? "bg-rose-500" : "bg-emerald-500"
+                            }`}
+                          />
+                          {rootTtl.lastEventKind === "expired" && rootTtl.lastEventGapMs !== null
+                            ? `失 ${formatCompactGap(rootTtl.lastEventGapMs)}`
+                            : `活 ${formatCompactGap(rootTtl.lastEventGapMs ?? rootTtl.maxKeptGapMs)}`}
+                        </span>
+                      )}
+                    </div>
                   </TableCell>
 
                   {/* 列 4：总 Token（浅色辅值） */}
                   <TableCell className="py-2.5 pr-3 text-right font-mono text-[11.5px] text-[var(--theme-text-muted)] tabular-nums">
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <span className="cursor-default">
-                          {formatTokens(group.rolledTotalTokens)}
-                        </span>
-                      </TooltipTrigger>
-                      <TooltipContent>
-                        精确总计: {formatExactNumber(group.rolledTotalTokens)} tokens
-                      </TooltipContent>
-                    </Tooltip>
+                    <span title={`精确总计: ${formatExactNumber(group.rolledTotalTokens)} tokens`} className="cursor-default">
+                      {formatTokens(group.rolledTotalTokens)}
+                    </span>
                   </TableCell>
 
                   {/* 列 5：成本（深色加粗主值 + 相对消耗占比细条） */}
@@ -363,41 +315,21 @@ export const ConversationDesktopTable = memo(function ConversationDesktopTable({
 
                   {/* 列 6：活跃时间 + 缓存热态指示点 */}
                   <TableCell className="py-2.5 pr-3.5 text-right text-[11px] text-[var(--theme-text-muted)] tabular-nums">
-                    <Tooltip>
-                      <TooltipTrigger asChild>
+                    <span
+                      title={warmthTip}
+                      className={`inline-flex cursor-default items-center gap-1.5 ${
+                        liveWarmth?.state === "warm" ? "font-medium text-emerald-700 dark:text-emerald-300" : ""
+                      }`}
+                    >
+                      {liveWarmth && liveWarmth.state !== "cold" && (
                         <span
-                          className={`inline-flex cursor-default items-center gap-1.5 ${
-                            liveWarmth?.state === "warm"
-                              ? "font-medium text-emerald-700 dark:text-emerald-300"
-                              : ""
+                          className={`inline-block size-1.5 rounded-full ${
+                            liveWarmth.state === "warm" ? "bg-emerald-500" : "bg-amber-500"
                           }`}
-                        >
-                          {liveWarmth && liveWarmth.state !== "cold" && (
-                            <span
-                              className={`inline-block size-1.5 rounded-full ${
-                                liveWarmth.state === "warm" ? "bg-emerald-500" : "bg-amber-500"
-                              }`}
-                            />
-                          )}
-                          <span>{formatRelativeTime(group.rolledLastModifiedAt)}</span>
-                        </span>
-                      </TooltipTrigger>
-                      <TooltipContent className="space-y-0.5 text-[11px]">
-                        <div>最近活跃：{formatDateTime(group.rolledLastModifiedAt)}</div>
-                        {liveWarmth && (
-                          <div>
-                            已空闲 {formatCompactGap(liveWarmth.idleMs)} · 参考 TTL ~
-                            {formatCompactGap(liveWarmth.refTtlMs)}（
-                            {liveWarmth.state === "warm"
-                              ? "预计缓存仍热"
-                              : liveWarmth.state === "borderline"
-                                ? "临近过期边界"
-                                : "大概率已冷"}
-                            ）
-                          </div>
-                        )}
-                      </TooltipContent>
-                    </Tooltip>
+                        />
+                      )}
+                      <span>{formatRelativeTime(group.rolledLastModifiedAt)}</span>
+                    </span>
                   </TableCell>
                 </TableRow>
 

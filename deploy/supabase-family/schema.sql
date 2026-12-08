@@ -81,6 +81,25 @@ CREATE TABLE IF NOT EXISTS public.mitok_arena_entries (
 CREATE INDEX IF NOT EXISTS idx_mitok_arena_entries_week
   ON public.mitok_arena_entries (opted_in, week_tokens DESC);
 
+-- 3c. 多机榜单明细表：按 (user_uid, device_id) 独立上报，由 RPC 原子聚合写入 mitok_arena_entries（防同账号两台 Mac 互相覆盖；退榜自动级联清空）
+CREATE TABLE IF NOT EXISTS public.mitok_arena_devices (
+  user_uid uuid NOT NULL REFERENCES public.mitok_arena_entries(user_uid) ON DELETE CASCADE,
+  device_id text NOT NULL,
+  today_date text NOT NULL DEFAULT '',
+  today_tokens bigint NOT NULL DEFAULT 0,
+  today_cost_usd numeric(12,4) NOT NULL DEFAULT 0,
+  week_tokens bigint NOT NULL DEFAULT 0,
+  week_cost_usd numeric(12,4) NOT NULL DEFAULT 0,
+  week_call_count integer NOT NULL DEFAULT 0,
+  week_cache_hit_rate numeric(6,4) NOT NULL DEFAULT 0,
+  week_avg_tps numeric(8,2) NOT NULL DEFAULT 0,
+  lifetime_tokens bigint NOT NULL DEFAULT 0,
+  lifetime_cache_hit_rate numeric(6,4) NOT NULL DEFAULT 0,
+  lifetime_avg_tps numeric(8,2) NOT NULL DEFAULT 0,
+  synced_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (user_uid, device_id)
+);
+
 -- 4. RLS 辅助判定函数（SECURITY DEFINER 避免自引用死循环）
 CREATE OR REPLACE FUNCTION public.mitok_is_group_member(p_group_id uuid)
 RETURNS boolean
@@ -223,11 +242,160 @@ BEGIN
 END;
 $$;
 
+-- 7b. 安全 RPC：多机原子汇总上报榜单（保留线上改花名/匿名，退榜后绝不复活；前端继续只读单表 mitok_arena_entries）
+CREATE OR REPLACE FUNCTION public.mitok_sync_arena_device(
+  p_device_id text,
+  p_today_date text,
+  p_today_tokens bigint,
+  p_today_cost_usd numeric,
+  p_week_tokens bigint,
+  p_week_cost_usd numeric,
+  p_week_call_count integer,
+  p_week_cache_hit_rate numeric,
+  p_week_avg_tps numeric,
+  p_lifetime_tokens bigint,
+  p_lifetime_cache_hit_rate numeric,
+  p_lifetime_avg_tps numeric,
+  p_upsert_entry boolean DEFAULT false,
+  p_display_name text DEFAULT NULL,
+  p_is_anonymous boolean DEFAULT NULL
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_uid uuid := auth.uid();
+  v_dev text := COALESCE(NULLIF(left(trim(p_device_id), 32), ''), 'device');
+  v_entry public.mitok_arena_entries%ROWTYPE;
+  v_dev_count integer := 1;
+  v_today_tokens bigint := 0;
+  v_today_cost numeric(12,4) := 0;
+  v_week_tokens bigint := 0;
+  v_week_cost numeric(12,4) := 0;
+  v_week_calls integer := 0;
+  v_week_hit numeric(6,4) := 0;
+  v_week_tps numeric(8,2) := 0;
+  v_life_tokens bigint := 0;
+  v_life_hit numeric(6,4) := 0;
+  v_life_tps numeric(8,2) := 0;
+BEGIN
+  IF v_uid IS NULL THEN
+    RAISE EXCEPTION 'Unauthorized';
+  END IF;
+
+  IF p_upsert_entry THEN
+    INSERT INTO public.mitok_arena_entries (user_uid, display_name, is_anonymous, opted_in, synced_at, updated_at)
+    VALUES (
+      v_uid,
+      COALESCE(NULLIF(left(trim(p_display_name), 32), ''), '匿名极客'),
+      COALESCE(p_is_anonymous, false),
+      true,
+      now(),
+      now()
+    )
+    ON CONFLICT (user_uid) DO UPDATE SET
+      display_name = COALESCE(NULLIF(left(trim(p_display_name), 32), ''), mitok_arena_entries.display_name),
+      is_anonymous = COALESCE(p_is_anonymous, mitok_arena_entries.is_anonymous),
+      opted_in = true,
+      updated_at = now();
+  END IF;
+
+  SELECT * INTO v_entry FROM public.mitok_arena_entries WHERE user_uid = v_uid;
+  IF NOT FOUND OR NOT v_entry.opted_in THEN
+    RETURN jsonb_build_object('exists', false);
+  END IF;
+
+  INSERT INTO public.mitok_arena_devices (
+    user_uid, device_id, today_date, today_tokens, today_cost_usd,
+    week_tokens, week_cost_usd, week_call_count, week_cache_hit_rate, week_avg_tps,
+    lifetime_tokens, lifetime_cache_hit_rate, lifetime_avg_tps, synced_at
+  )
+  VALUES (
+    v_uid, v_dev, COALESCE(p_today_date, ''), GREATEST(0, COALESCE(p_today_tokens, 0)), GREATEST(0, COALESCE(p_today_cost_usd, 0)),
+    GREATEST(0, COALESCE(p_week_tokens, 0)), GREATEST(0, COALESCE(p_week_cost_usd, 0)), GREATEST(0, COALESCE(p_week_call_count, 0)),
+    LEAST(1, GREATEST(0, COALESCE(p_week_cache_hit_rate, 0))), GREATEST(0, COALESCE(p_week_avg_tps, 0)),
+    GREATEST(0, COALESCE(p_lifetime_tokens, 0)), LEAST(1, GREATEST(0, COALESCE(p_lifetime_cache_hit_rate, 0))),
+    GREATEST(0, COALESCE(p_lifetime_avg_tps, 0)), now()
+  )
+  ON CONFLICT (user_uid, device_id) DO UPDATE SET
+    today_date = EXCLUDED.today_date,
+    today_tokens = EXCLUDED.today_tokens,
+    today_cost_usd = EXCLUDED.today_cost_usd,
+    week_tokens = EXCLUDED.week_tokens,
+    week_cost_usd = EXCLUDED.week_cost_usd,
+    week_call_count = EXCLUDED.week_call_count,
+    week_cache_hit_rate = EXCLUDED.week_cache_hit_rate,
+    week_avg_tps = EXCLUDED.week_avg_tps,
+    lifetime_tokens = EXCLUDED.lifetime_tokens,
+    lifetime_cache_hit_rate = EXCLUDED.lifetime_cache_hit_rate,
+    lifetime_avg_tps = EXCLUDED.lifetime_avg_tps,
+    synced_at = now();
+
+  SELECT
+    COUNT(*)::integer,
+    COALESCE(SUM(CASE WHEN today_date = COALESCE(p_today_date, '') THEN today_tokens ELSE 0 END), 0)::bigint,
+    COALESCE(SUM(CASE WHEN today_date = COALESCE(p_today_date, '') THEN today_cost_usd ELSE 0 END), 0)::numeric(12,4),
+    COALESCE(SUM(CASE WHEN synced_at >= now() - interval '14 days' THEN week_tokens ELSE 0 END), 0)::bigint,
+    COALESCE(SUM(CASE WHEN synced_at >= now() - interval '14 days' THEN week_cost_usd ELSE 0 END), 0)::numeric(12,4),
+    COALESCE(SUM(CASE WHEN synced_at >= now() - interval '14 days' THEN week_call_count ELSE 0 END), 0)::integer,
+    COALESCE(
+      SUM(CASE WHEN synced_at >= now() - interval '14 days' AND week_tokens > 0 THEN week_cache_hit_rate * week_tokens ELSE 0 END)
+      / NULLIF(SUM(CASE WHEN synced_at >= now() - interval '14 days' AND week_tokens > 0 THEN week_tokens ELSE 0 END), 0),
+      0
+    )::numeric(6,4),
+    COALESCE(
+      SUM(CASE WHEN synced_at >= now() - interval '14 days' AND week_avg_tps > 0 AND week_tokens > 0 THEN week_avg_tps * week_tokens ELSE 0 END)
+      / NULLIF(SUM(CASE WHEN synced_at >= now() - interval '14 days' AND week_avg_tps > 0 AND week_tokens > 0 THEN week_tokens ELSE 0 END), 0),
+      0
+    )::numeric(8,2),
+    COALESCE(SUM(lifetime_tokens), 0)::bigint,
+    COALESCE(
+      SUM(CASE WHEN lifetime_tokens > 0 THEN lifetime_cache_hit_rate * lifetime_tokens ELSE 0 END)
+      / NULLIF(SUM(CASE WHEN lifetime_tokens > 0 THEN lifetime_tokens ELSE 0 END), 0),
+      0
+    )::numeric(6,4),
+    COALESCE(
+      SUM(CASE WHEN lifetime_avg_tps > 0 AND lifetime_tokens > 0 THEN lifetime_avg_tps * lifetime_tokens ELSE 0 END)
+      / NULLIF(SUM(CASE WHEN lifetime_avg_tps > 0 AND lifetime_tokens > 0 THEN lifetime_tokens ELSE 0 END), 0),
+      0
+    )::numeric(8,2)
+  INTO v_dev_count, v_today_tokens, v_today_cost, v_week_tokens, v_week_cost, v_week_calls, v_week_hit, v_week_tps, v_life_tokens, v_life_hit, v_life_tps
+  FROM public.mitok_arena_devices
+  WHERE user_uid = v_uid;
+
+  UPDATE public.mitok_arena_entries SET
+    today_date = COALESCE(p_today_date, ''),
+    today_tokens = v_today_tokens,
+    today_cost_usd = v_today_cost,
+    week_tokens = v_week_tokens,
+    week_cost_usd = v_week_cost,
+    week_call_count = v_week_calls,
+    week_cache_hit_rate = v_week_hit,
+    week_avg_tps = v_week_tps,
+    lifetime_tokens = v_life_tokens,
+    lifetime_cache_hit_rate = v_life_hit,
+    lifetime_avg_tps = v_life_tps,
+    synced_at = now(),
+    updated_at = now()
+  WHERE user_uid = v_uid;
+
+  RETURN jsonb_build_object(
+    'exists', true,
+    'display_name', v_entry.display_name,
+    'is_anonymous', v_entry.is_anonymous,
+    'device_count', v_dev_count
+  );
+END;
+$$;
+
 -- 8. 启用 RLS 与严格组内隔离策略
 ALTER TABLE public.mitok_family_groups ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.mitok_family_members ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.mitok_family_usage ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.mitok_arena_entries ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.mitok_arena_devices ENABLE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS mitok_groups_select ON public.mitok_family_groups;
 CREATE POLICY mitok_groups_select ON public.mitok_family_groups
@@ -302,19 +470,27 @@ CREATE POLICY mitok_arena_delete_self ON public.mitok_arena_entries
   FOR DELETE TO authenticated
   USING (user_uid = auth.uid());
 
+DROP POLICY IF EXISTS mitok_arena_devices_self ON public.mitok_arena_devices;
+CREATE POLICY mitok_arena_devices_self ON public.mitok_arena_devices
+  FOR ALL TO authenticated
+  USING (user_uid = auth.uid())
+  WITH CHECK (user_uid = auth.uid());
+
 -- 9. 授权（标准 Supabase 角色；兼容平台如使用带实例后缀的角色名，部署时替换角色后缀即可）
 GRANT SELECT, UPDATE, DELETE ON public.mitok_family_groups TO authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.mitok_family_members TO authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.mitok_family_usage TO authenticated;
 GRANT SELECT ON public.mitok_arena_entries TO anon;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.mitok_arena_entries TO authenticated;
-GRANT ALL ON public.mitok_family_groups, public.mitok_family_members, public.mitok_family_usage, public.mitok_arena_entries TO service_role;
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.mitok_arena_devices TO authenticated;
+GRANT ALL ON public.mitok_family_groups, public.mitok_family_members, public.mitok_family_usage, public.mitok_arena_entries, public.mitok_arena_devices TO service_role;
 GRANT EXECUTE ON FUNCTION
   public.mitok_is_group_member(uuid),
   public.mitok_is_group_owner(uuid),
   public.mitok_create_family_group(text, integer, text),
   public.mitok_join_family_group(text, text),
-  public.mitok_rotate_invite_code(uuid)
+  public.mitok_rotate_invite_code(uuid),
+  public.mitok_sync_arena_device(text, text, bigint, numeric, bigint, numeric, integer, numeric, numeric, bigint, numeric, numeric, boolean, text, boolean)
 TO authenticated, service_role;
 
 NOTIFY pgrst, 'reload schema';

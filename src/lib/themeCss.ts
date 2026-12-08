@@ -63,7 +63,6 @@ ${THEME_PRESET_TOKENS_CSS}
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
-    text-rendering: optimizeLegibility;
   }
 
   body {
@@ -115,7 +114,6 @@ ${THEME_PRESET_TOKENS_CSS}
     background-color: var(--theme-canvas);
     background-image: var(--theme-canvas-overlay);
     background-size: var(--theme-canvas-overlay-size);
-    background-attachment: fixed;
     color: var(--theme-text);
     transition: color 180ms ease;
   }
@@ -123,12 +121,10 @@ ${THEME_PRESET_TOKENS_CSS}
   .theme-header {
     background-color: var(--theme-surface-header);
     border-color: var(--theme-border);
-    backdrop-filter: blur(14px) saturate(150%);
-    -webkit-backdrop-filter: blur(14px) saturate(150%);
   }
 
   @media (max-width: 639px), (hover: none) {
-    .theme-header { background-color: var(--theme-canvas); backdrop-filter: none; -webkit-backdrop-filter: none; }
+    .theme-header { background-color: var(--theme-canvas); }
   }
 
   .theme-brand-badge {

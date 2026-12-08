@@ -698,7 +698,7 @@ describe("Generic Supabase/PostgREST family cloud sync bridge", () => {
         patchBodies.push(body);
         return jsonRes(cloudRow ? [cloudRow] : []);
       }
-      return jsonRes([], 200);
+      return jsonRes({ message: "not found" }, 404);
     };
 
     const fc = createLocalFamilyController(mockProvider, { stateRootDir: stateRoot, configDir, fetchImpl: mockFetch });
@@ -750,6 +750,30 @@ describe("Generic Supabase/PostgREST family cloud sync bridge", () => {
       const fc3 = createLocalFamilyController(mockProvider, { stateRootDir: stateRoot, configDir, fetchImpl: mockFetch });
       await fc3.backgroundSync();
       expect(postCount).toBe(1);
+      expect(JSON.parse(fs.readFileSync(cfgPath, "utf8")).arenaOptIn).toBe(false);
+
+      // 验证多机 RPC 优先路径：支持 mitok_sync_arena_device 时透传 p_device_id、回写云端花名并在 exists=false 时停止上报
+      const rpcPayloads: Array<Record<string, unknown>> = [];
+      let rpcExists = true;
+      const rpcFetch: typeof fetch = async (input, init) => {
+        const u = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+        const body = typeof init?.body === "string" && init.body ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+        if (u.pathname === "/rest/v1/rpc/mitok_sync_arena_device") {
+          rpcPayloads.push(body);
+          return new Response(JSON.stringify(rpcExists ? { exists: true, display_name: "双机侠", is_anonymous: false, device_count: 2 } : { exists: false }), { status: 200, headers: { "Content-Type": "application/json" } });
+        }
+        return new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } });
+      };
+      fs.writeFileSync(cfgPath, JSON.stringify({ ...JSON.parse(fs.readFileSync(cfgPath, "utf8")), arenaOptIn: true, arenaRowCreated: true, deviceId: "mac-office" }));
+      const fcRpc = createLocalFamilyController(mockProvider, { stateRootDir: stateRoot, configDir, fetchImpl: rpcFetch });
+      await fcRpc.backgroundSync();
+      expect(rpcPayloads).toHaveLength(1);
+      expect(rpcPayloads[0].p_device_id).toBe("mac-office");
+      expect(rpcPayloads[0].p_upsert_entry).toBe(false);
+      expect(JSON.parse(fs.readFileSync(cfgPath, "utf8")).arenaAlias).toBe("双机侠");
+      rpcExists = false;
+      const fcRpc2 = createLocalFamilyController(mockProvider, { stateRootDir: stateRoot, configDir, fetchImpl: rpcFetch });
+      await fcRpc2.backgroundSync();
       expect(JSON.parse(fs.readFileSync(cfgPath, "utf8")).arenaOptIn).toBe(false);
     } finally {
       await new Promise<void>((resolve) => srv.close(() => resolve()));

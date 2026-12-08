@@ -429,7 +429,7 @@ export function createTelemetryHttpServer(
   const swrStaleMs = options?.swrStaleMs ?? 45_000;
   const swrCache = options?.sharedSwrCache ?? new Map<string, { payload: unknown; fetchedAt: number }>();
   const swrInFlight = new Set<string>();
-  const SWR_MAX_ENTRIES = 6;
+  const SWR_MAX_ENTRIES = 24;
   const invalidateSwr = () => {
     swrCache.clear();
   };
