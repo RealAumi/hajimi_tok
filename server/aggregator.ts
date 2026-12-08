@@ -115,12 +115,31 @@ export function createTelemetryService(
       if (allDetails && allDetails.length > 0 && Object.keys(liveSnapshots).length > 0) {
         const curResets = resetStore.list();
         activePoolWindowStarts = {};
+        const hasPoolStepInRange = (poolKey: string, startMs: number, endMs: number): boolean => {
+          for (const conv of allDetails) {
+            const tsList = getStepsTimestampMs(conv.steps);
+            for (let i = 0; i < conv.steps.length; i++) {
+              const t = tsList[i];
+              if (t >= startMs && t < endMs && matchesModelQuery(conv.steps[i].modelName, conv.steps[i].modelId, poolKey)) {
+                return true;
+              }
+            }
+          }
+          return false;
+        };
         for (const [poolKey, poolName] of [["pool:gemini", "gemini"], ["pool:claude", "claude"]] as const) {
-          if (!liveSnapshots[poolKey]) continue;
-          const win = computeQuotaCycleWindow(allDetails, poolKey, "7d", undefined, nowMs, useEnvAnchors, curResets).quotaWindow;
+          const snap = liveSnapshots[poolKey];
+          if (!snap?.resetTime || snap.remainingPct >= 100) continue;
+          const cycleStartMs = Date.parse(snap.resetTime) - 7 * 86_400_000;
+          if (!Number.isFinite(cycleStartMs) || cycleStartMs <= 1000) continue;
+          // 站在本次周期起点前一刻（排除本波 ±18h 重置）回溯旧周期，且必须存在该池真实调用，彻底隔离新用户并支持历史波次补报
+          const priorResets = curResets.filter((r) => Date.parse(r.timestamp) < cycleStartMs - 18 * 3_600_000);
+          const win = computeQuotaCycleWindow(allDetails, poolKey, "7d", undefined, cycleStartMs - 1000, useEnvAnchors, priorResets).quotaWindow;
           if (!win.isIdleReset && win.windowStart) {
             const ws = Date.parse(win.windowStart);
-            if (Number.isFinite(ws) && ws > 0) activePoolWindowStarts[poolName] = ws;
+            if (Number.isFinite(ws) && ws > 0 && ws < cycleStartMs && hasPoolStepInRange(poolKey, ws, cycleStartMs)) {
+              activePoolWindowStarts[poolName] = ws;
+            }
           }
         }
       }

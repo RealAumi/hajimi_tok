@@ -128,6 +128,18 @@ function normalizeResetList(raw: unknown, keepDismissed = false): StoredLocalRes
   return out.sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
 }
 
+/** 同池 12 小时内的公共/共建条目归并保留更早时间戳（更接近官方真实放水时刻） */
+function collapseSharedWaveEntries(entries: StoredLocalResetEvent[]): StoredLocalResetEvent[] {
+  const deduped: StoredLocalResetEvent[] = [];
+  for (const item of entries) {
+    const itemMs = Date.parse(item.timestamp);
+    const dupIdx = deduped.findIndex((d) => d.pool === item.pool && Math.abs(Date.parse(d.timestamp) - itemMs) <= 12 * 3_600_000);
+    if (dupIdx === -1) deduped.push(item);
+    else if (itemMs < Date.parse(deduped[dupIdx].timestamp)) deduped[dupIdx] = item;
+  }
+  return deduped;
+}
+
 /**
  * 职责：创建本地配额重置事件存储实例，自动合并仓库公共强制重置与本机个人登记。
  * 思路：1) 公共文件只读；2) 合并时以 `timestamp|pool` 去重，本机覆盖公共，支持墓碑隐藏指定公共条目；3) 写入仍原子落盘至本机文件。
@@ -158,7 +170,7 @@ export function createResetStore(
         /* 单个公共文件损坏或不可读时静默跳过 */
       }
     }
-    return normalizeResetList(combined, false).map((r) => ({ ...r, source: "shared" as const }));
+    return collapseSharedWaveEntries(normalizeResetList(combined, false)).map((r) => ({ ...r, source: "shared" as const }));
   };
 
   const readLocalStrict = (): StoredLocalResetEvent[] => {
@@ -337,19 +349,6 @@ export function createResetStore(
         const cycleStartMs = resetMs - SEVEN_DAYS_MS;
         if (cycleStartMs <= 0 || cycleStartMs > nowMs + 60_000) continue;
 
-        // 仅对本机已有条目与墓碑做 ±30 分钟去重，允许本机官方锚点精准覆盖附近公共表时间
-        const nearLocal = localRaw.some(
-          (r) => (r.pool === pool || r.pool === "all") && Math.abs(Date.parse(r.timestamp) - cycleStartMs) <= AUTO_RESET_JITTER_MS
-        );
-        if (nearLocal) continue;
-
-        const matchingShared = shared.find(
-          (s) => s.pool === pool && Math.abs(Date.parse(s.timestamp) - cycleStartMs) <= LOCAL_OVERRIDE_SHARED_WINDOW_MS
-        );
-        const exactSharedMatch = Boolean(matchingShared && Math.abs(Date.parse(matchingShared.timestamp) - cycleStartMs) <= 60_000);
-        if (exactSharedMatch) continue;
-
-        const iso = new Date(cycleStartMs).toISOString();
         const computedActiveStartMs = activePoolWindowStarts?.[pool] ?? 0;
         const verifiedPrevMs =
           Number.isFinite(computedActiveStartMs) && computedActiveStartMs > 0 && computedActiveStartMs <= nowMs + 60_000
@@ -361,6 +360,27 @@ export function createResetStore(
           verifiedGapMs >= EARLY_RESET_MIN_GAP_MS && verifiedGapMs <= EARLY_RESET_MAX_GAP_MS
             ? new Date(verifiedPrevMs).toISOString()
             : undefined;
+
+        // 仅对本机已有条目与墓碑做 ±30 分钟去重；若旧版本落盘的 auto-live 条目缺少 prevTimestamp 则就地补齐以便补报
+        const nearLocalIdx = localRaw.findIndex(
+          (r) => (r.pool === pool || r.pool === "all") && Math.abs(Date.parse(r.timestamp) - cycleStartMs) <= AUTO_RESET_JITTER_MS
+        );
+        if (nearLocalIdx !== -1) {
+          const hit = localRaw[nearLocalIdx];
+          if (!hit.dismissed && hit.id.startsWith(AUTO_LIVE_ID_PREFIX) && !hit.prevTimestamp && verifiedPrevIso) {
+            localRaw[nearLocalIdx] = { ...hit, prevTimestamp: verifiedPrevIso };
+            changed = true;
+          }
+          continue;
+        }
+
+        const matchingShared = shared.find(
+          (s) => s.pool === pool && Math.abs(Date.parse(s.timestamp) - cycleStartMs) <= LOCAL_OVERRIDE_SHARED_WINDOW_MS
+        );
+        const exactSharedMatch = Boolean(matchingShared && Math.abs(Date.parse(matchingShared.timestamp) - cycleStartMs) <= 60_000);
+        if (exactSharedMatch && !verifiedPrevIso) continue;
+
+        const iso = new Date(cycleStartMs).toISOString();
         let note = "官方周周期重置（自动检测）";
         if (matchingShared) {
           note = "官方重置（本机校准）";
@@ -751,14 +771,7 @@ export async function fetchAndCacheRemoteSharedResets(options?: {
     } catch { /* ignore */ }
   }
   const mergedRaw = [...(fetched ?? existing), ...extra];
-  // 同池 12 小时内的远端公共/共建条目归并保留更早时间戳（更接近官方真实放水时刻）
-  const deduped: StoredLocalResetEvent[] = [];
-  for (const item of normalizeResetList(mergedRaw, false)) {
-    const itemMs = Date.parse(item.timestamp);
-    const dupIdx = deduped.findIndex((d) => d.pool === item.pool && Math.abs(Date.parse(d.timestamp) - itemMs) <= 12 * 3_600_000);
-    if (dupIdx === -1) deduped.push(item);
-    else if (itemMs < Date.parse(deduped[dupIdx].timestamp)) deduped[dupIdx] = item;
-  }
+  const deduped = collapseSharedWaveEntries(normalizeResetList(mergedRaw, false));
   if (deduped.length === 0) return { updated: false, count: 0, etag: nextEtag };
   const nextText = JSON.stringify(deduped, null, 2);
   if (fs.existsSync(cachePath)) {

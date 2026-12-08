@@ -9,6 +9,8 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createResetStore, fetchAndCacheRemoteSharedResets } from "../server/resetStore";
+import { createTelemetryService } from "../server/aggregator";
+import type { ConversationDetail } from "../src/types/telemetry";
 import {
   extractVerifiedEarlyResetReports,
   fetchCrowdSharedResets,
@@ -114,6 +116,129 @@ describe("Layer 1: local official anchor overrides nearby shared reset", () => {
     const saved = JSON.parse(fs.readFileSync(cachePath, "utf8")) as Array<{ timestamp: string; note: string }>;
     expect(saved[0].timestamp).toBe("2026-12-06T00:15:00.000Z");
     expect(saved[0].note).toContain("全网共识");
+
+    // 静态 shared-resets.json 偏晚而远端共建缓存更早时，readShared() 也应按 12h 择早折叠且不重复
+    const staticShared = path.join(dir, "static-shared.json");
+    fs.writeFileSync(staticShared, JSON.stringify([
+      { id: "shared-late", timestamp: "2026-12-06T00:46:14.000Z", pool: "gemini", note: "偏晚静态表" },
+    ]));
+    const store = createResetStore(path.join(dir, "empty-local.json"), staticShared, cachePath);
+    const listed = store.list();
+    expect(listed).toHaveLength(1);
+    expect(listed[0].timestamp).toBe("2026-12-06T00:15:00.000Z");
+  });
+
+  it("backfills prevTimestamp for legacy auto-live entries and exact shared matches, and excludes new users with no prior pool calls", () => {
+    const dir = mkTmp();
+    const nowMs = Date.parse("2026-12-08T10:00:00.000Z");
+    const sharedPath = path.join(dir, "shared.json");
+    fs.writeFileSync(sharedPath, JSON.stringify([
+      { id: "shared-old", timestamp: "2026-12-03T07:41:50.000Z", pool: "gemini", note: "上波重置" },
+      { id: "shared-cur", timestamp: "2026-12-06T00:46:14.000Z", pool: "gemini", note: "偏晚公共表" },
+    ]));
+
+    // 1. 老版本已落盘的 auto-live 条目（缺 prevTimestamp）与重合公共表条目都能补齐 prevTimestamp
+    const legacyLocal = path.join(dir, "legacy-resets.json");
+    fs.writeFileSync(legacyLocal, JSON.stringify([
+      { id: "auto-live:claude:2026-12-03T09:34:08.000Z", timestamp: "2026-12-03T09:34:08.000Z", pool: "claude", note: "旧版记录" },
+    ]));
+    const store = createResetStore(legacyLocal, sharedPath);
+    store.syncFromLiveQuota(
+      {
+        "pool:claude": { remainingPct: 50, resetTime: "2026-12-10T09:34:08.000Z", updatedAt: new Date(nowMs).toISOString() },
+        "pool:gemini": { remainingPct: 40, resetTime: "2026-12-13T00:46:14.000Z", updatedAt: new Date(nowMs).toISOString() },
+      },
+      nowMs,
+      { claude: Date.parse("2026-12-02T01:29:46.000Z"), gemini: Date.parse("2026-12-03T07:41:50.000Z") }
+    );
+    const reports = extractVerifiedEarlyResetReports(JSON.parse(fs.readFileSync(legacyLocal, "utf8")), nowMs);
+    expect(reports).toHaveLength(2);
+    expect(store.list().filter((r) => r.pool === "gemini" && r.timestamp.startsWith("2026-12-06"))).toHaveLength(1);
+
+    // 2. 通过 aggregator 端到端验证：老用户即使已被本波公共表覆盖也能回溯旧周期补报；新用户（此前无调用）绝不补报
+    const curMs = Date.now();
+    const prevWaveIso = new Date(curMs - 5 * 86_400_000).toISOString();
+    const sharedLateIso = new Date(curMs - 2 * 86_400_000 + 3_600_000).toISOString();
+    const localEarlierIso = new Date(curMs - 2 * 86_400_000).toISOString();
+    const sharedWavePath = path.join(dir, "shared-wave.json");
+    fs.writeFileSync(sharedWavePath, JSON.stringify([
+      { id: "shared-prev", timestamp: prevWaveIso, pool: "gemini", note: "上波重置" },
+      { id: "shared-cur", timestamp: sharedLateIso, pool: "gemini", note: "偏晚公共表" },
+    ]));
+    const liveQuotaPath = path.join(dir, "live-quota.json");
+    fs.writeFileSync(liveQuotaPath, JSON.stringify({
+      updatedAt: new Date(curMs).toISOString(),
+      pools: {
+        "pool:gemini": {
+          remainingPct: 80,
+          resetTime: new Date(Date.parse(localEarlierIso) + 7 * 86_400_000).toISOString(),
+          updatedAt: new Date(curMs).toISOString(),
+        },
+      },
+    }));
+    const mkConv = (tsIso: string): ConversationDetail => ({
+      conversationId: `c-${tsIso}`,
+      title: "t",
+      firstPromptPreview: "hi",
+      workspaceUri: "file:///tmp/w",
+      workspaceName: "w",
+      workspacePath: "/tmp/w",
+      parentConversationId: "",
+      nestingDepth: 0,
+      agentName: "",
+      archived: false,
+      status: "completed",
+      createdAt: tsIso,
+      lastModifiedAt: tsIso,
+      models: ["Gemini 2.5 Pro"],
+      primaryModel: "Gemini 2.5 Pro",
+      callCount: 1,
+      stepCount: 1,
+      inputTokens: 100,
+      cacheReadTokens: 0,
+      outputTokens: 50,
+      thinkingTokens: 0,
+      responseTokens: 50,
+      totalTokens: 150,
+      cacheHitRate: 0,
+      peakContextUsed: 100,
+      contextLimit: 1000000,
+      totalLatencyMs: 100,
+      estimatedCostUsd: 0.01,
+      cacheSavedUsd: 0,
+      subagentCount: 0,
+      toolUsageCounts: {},
+      steps: [{
+        callIndex: 0, stepIndex: 0, timestamp: tsIso, modelName: "Gemini 2.5 Pro", modelId: "gemini-2.5-pro",
+        inputTokens: 100, cacheReadTokens: 0, outputTokens: 50, thinkingTokens: 0, responseTokens: 50,
+        totalTokens: 150, contextUsed: 100, contextLimit: 1000000, latencyMs: 100, ttftMs: 10,
+        toolNames: [], estimatedCostUsd: 0.01, cacheSavedUsd: 0, dataSource: "db",
+      }],
+    });
+    const health = {
+      dataDir: dir, exists: true, summaryDbAvailable: true, conversationDbCount: 1, transcriptCount: 0,
+      sqliteReadMode: "wal-readonly" as const, scanDurationMs: 1, scannedAt: new Date(curMs).toISOString(), warnings: [],
+    };
+    const priorCallIso = new Date(curMs - 4 * 86_400_000).toISOString();
+    const curCallIso = new Date(curMs - 86_400_000).toISOString();
+
+    const vetLocal = path.join(dir, "vet-resets.json");
+    const vetSvc = createTelemetryService(undefined, undefined, {
+      isolated: true, resetsPath: vetLocal, sharedResetsPath: sharedWavePath, liveQuotaPath,
+      scanner: { scan: () => ({ conversations: [mkConv(priorCallIso), mkConv(curCallIso)], health, version: 1 }) },
+    });
+    vetSvc.getSummary();
+    expect(extractVerifiedEarlyResetReports(JSON.parse(fs.readFileSync(vetLocal, "utf8")), curMs)).toEqual([
+      { pool: "gemini", cycleStartIso: localEarlierIso, prevCycleStartIso: prevWaveIso },
+    ]);
+
+    const newbieLocal = path.join(dir, "newbie-resets.json");
+    const newbieSvc = createTelemetryService(undefined, undefined, {
+      isolated: true, resetsPath: newbieLocal, sharedResetsPath: sharedWavePath, liveQuotaPath,
+      scanner: { scan: () => ({ conversations: [mkConv(curCallIso)], health, version: 1 }) },
+    });
+    newbieSvc.getSummary();
+    expect(extractVerifiedEarlyResetReports(JSON.parse(fs.readFileSync(newbieLocal, "utf8")), curMs)).toEqual([]);
   });
 });
 
