@@ -674,23 +674,16 @@ function startCompactHookSelfHealLoop(): () => void {
 
 /** 生产常驻启动后 10 秒检查可选仓库外后置同步钩子（仅当 dist 指纹变化时才会由钩子自行触发远程部署）。 */
 function scheduleBootPostUpdateHook(): () => void {
-  if (!IS_CANONICAL_PROD_INSTANCE || process.env.MITOK_SKIP_POST_UPDATE === "1") {
-    return () => undefined;
-  }
+  if (!IS_CANONICAL_PROD_INSTANCE || process.env.MITOK_SKIP_POST_UPDATE === "1") return () => undefined;
   const hookPath = (process.env.MITOK_POST_UPDATE_HOOK || path.join(os.homedir(), ".config", "mitok", "post-update.sh")).trim();
   if (!hookPath || !fs.existsSync(hookPath)) return () => undefined;
   const timer = setTimeout(() => {
     try {
-      const child = spawn("/bin/sh", [hookPath, REPO_ROOT], {
-        cwd: REPO_ROOT,
-        detached: true,
-        stdio: "ignore",
+      spawn("/bin/sh", [hookPath, REPO_ROOT], {
+        cwd: REPO_ROOT, detached: true, stdio: "ignore",
         env: { ...process.env, MITOK_REPO_ROOT: REPO_ROOT, MITOK_UPDATE_REASON: "boot" },
-      });
-      child.unref();
-    } catch {
-      /* 忽略可选钩子启动异常 */
-    }
+      }).unref();
+    } catch { /* ignore */ }
   }, 10_000);
   timer.unref();
   return () => clearTimeout(timer);
@@ -706,9 +699,7 @@ function listenOptionalMirror(factory: () => Server, port: number, host: string)
 /** 后台每 30 分钟按 ETag 静默拉取公共 shared-resets.json 缓存到本地，让未装 agy 的开源用户自动同步全员重置日历。 */
 function startRemoteSharedResetsSyncLoop(): () => void {
   if (process.env.MITOK_REMOTE_RESETS_ENABLED === "0") return () => undefined;
-  let disposed = false;
-  let running = false;
-  let etag = "";
+  let disposed = false, running = false, etag = "";
   const runOnce = () => {
     if (disposed || running) return;
     running = true;
@@ -721,34 +712,35 @@ function startRemoteSharedResetsSyncLoop(): () => void {
   };
   const initTimer = setTimeout(runOnce, 8_000);
   const pollTimer = setInterval(runOnce, REMOTE_RESETS_INTERVAL_MS);
-  initTimer.unref();
-  pollTimer.unref();
-  return () => {
-    disposed = true;
-    clearTimeout(initTimer);
-    clearInterval(pollTimer);
-  };
+  initTimer.unref(); pollTimer.unref();
+  return () => { disposed = true; clearTimeout(initTimer); clearInterval(pollTimer); };
 }
 
 function bootstrapServer(): void {
   const provider = createMultiSourceTelemetryService(process.env.AGY_DATA_DIR);
   const refreshLiveQuota = createManualQuotaRefresher();
+  let cachedQuotaPaths: { at: number; paths: string[] } | null = null;
+  const getCachedQuotaPaths = (): string[] => {
+    const now = Date.now();
+    if (!cachedQuotaPaths || now - cachedQuotaPaths.at > 5 * 60_000) {
+      cachedQuotaPaths = { at: now, paths: resolveAgyQuotaSyncTargets().map((t) => t.liveQuotaPath) };
+    }
+    return cachedQuotaPaths.paths;
+  };
   const wakeQuota = IS_CANONICAL_PROD_INSTANCE && resolveQuotaSyncIntervalMs() > 0
     ? createWakeQuotaRefresher({
-        getLatestQuotaMtimeMs: () => getLatestQuotaFileMtimeMs(resolveAgyQuotaSyncTargets().map((t) => t.liveQuotaPath)),
+        getLatestQuotaMtimeMs: () => getLatestQuotaFileMtimeMs(getCachedQuotaPaths()),
         getUsageSig: () => "",
         triggerRefresh: () => refreshLiveQuota(),
       })
     : null;
   const compactHook = createCompactHookController(REPO_ROOT);
   const familyController = createLocalFamilyController(provider);
+  const sharedSwrCache = new Map<string, { payload: unknown; fetchedAt: number }>();
   const makeServer = () =>
     createTelemetryHttpServer(provider, {
-      staticDir: STATIC_DIR,
-      refreshLiveQuota,
-      ...compactHook,
-      familyController,
-      enableSwr: true,
+      staticDir: STATIC_DIR, refreshLiveQuota, ...compactHook, familyController,
+      enableSwr: true, sharedSwrCache,
       ...(wakeQuota ? { onSummaryAccess: (ctx) => { wakeQuota.maybeWake(ctx); } } : {}),
     });
   const servers: Server[] = [];
@@ -760,35 +752,34 @@ function bootstrapServer(): void {
     const sources = provider.getSources?.() ?? [];
     console.log(`[MiTok] Local server listening at http://${HOST}:${PORT} (and http://localhost:${PORT})`);
     console.log(`[MiTok] Data source: ${health.dataDir} (convs=${health.conversationDbCount}, transcripts=${health.transcriptCount})`);
-    if (sources.length > 1) {
-      console.log(`[MiTok] Sources: ${sources.map((s) => `${s.label}(${s.id})`).join(", ")}`);
-    }
+    if (sources.length > 1) console.log(`[MiTok] Sources: ${sources.map((s) => `${s.label}(${s.id})`).join(", ")}`);
+    setImmediate(() => { try { provider.getSummary({ source: "all", cycle: "7d", nodeLimit: 60 }); } catch { /* ignore */ } });
   });
+  if (HOST === "127.0.0.1") servers.push(listenOptionalMirror(makeServer, PORT, "::1"));
 
-  if (HOST === "127.0.0.1") {
-    servers.push(listenOptionalMirror(makeServer, PORT, "::1"));
-  }
-
-  const shutdown = () => {
-    stopCompactSelfHeal();
-    stopQuotaSync();
-    stopQuotaAlert();
-    stopRemoteResets();
-    stopAutoUpdate();
-    stopBootHook();
-    for (const s of servers) { try { s.close(); } catch { /* ignore */ } }
-    process.exit(0);
+  let bgSyncRunning = false;
+  const runBgSync = () => {
+    if (bgSyncRunning) return;
+    bgSyncRunning = true;
+    void familyController.backgroundSync().catch(() => {}).finally(() => { bgSyncRunning = false; });
   };
+  const bgSyncInit = setTimeout(runBgSync, 20_000);
+  const bgSyncTimer = setInterval(runBgSync, 3 * 60_000);
+  bgSyncInit.unref(); bgSyncTimer.unref();
 
   const stopCompactSelfHeal = startCompactHookSelfHealLoop();
   const stopQuotaSync = startAgyQuotaSyncLoop(provider);
   const stopQuotaAlert = startQuotaAlertLoop(provider);
   const stopRemoteResets = startRemoteSharedResetsSyncLoop();
-  const stopAutoUpdate = startSilentAutoUpdateLoop(shutdown);
   const stopBootHook = scheduleBootPostUpdateHook();
-  for (const sig of ["SIGINT", "SIGTERM"] as const) {
-    process.on(sig, shutdown);
-  }
+  const shutdown = () => {
+    clearTimeout(bgSyncInit); clearInterval(bgSyncTimer);
+    stopCompactSelfHeal(); stopQuotaSync(); stopQuotaAlert(); stopRemoteResets(); stopAutoUpdate(); stopBootHook();
+    for (const s of servers) { try { s.close(); } catch { /* ignore */ } }
+    process.exit(0);
+  };
+  const stopAutoUpdate = startSilentAutoUpdateLoop(shutdown);
+  for (const sig of ["SIGINT", "SIGTERM"] as const) process.on(sig, shutdown);
 }
 
 if (isDirectEntryModule(process.argv[1], import.meta.url)) {

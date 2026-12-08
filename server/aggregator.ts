@@ -93,7 +93,7 @@ export function createTelemetryService(
     !isolated || serviceOpts.calibrationsPath
       ? createCalibrationStore(serviceOpts.calibrationsPath)
       : null;
-  const SUMMARY_CACHE_TTL_MS = 15_000, SUMMARY_CACHE_MAX = 10;
+  const SUMMARY_CACHE_TTL_MS = 15_000, SUMMARY_CACHE_MAX = 6;
   let cachedScanVersion = -1, lastLiveSyncedSig = "";
   const summaryCache = new Map<string, { payload: DashboardSummaryPayload; expiresAt: number }>();
   const readMergedLiveQuota = (nowMs: number): Record<string, LivePoolQuotaSnapshot> => {
@@ -240,7 +240,8 @@ export function createTelemetryService(
         return cur;
       };
 
-      const rawStepEntries: Array<{ conv: ConversationDetail; rootConv: ConversationDetail; step: StepUsageRecord; tsMs: number; ttlAnn?: StepCacheTtlAnnotation }> = [];
+      const rawStepEntries: Array<{ conv: ConversationDetail; rootConv: ConversationDetail; step: StepUsageRecord; tsMs: number }> = [];
+      const needTimeline = options.nodeLimit !== 0;
       const todayKey = toLocalBucketKeys(nowMs)?.dayKey ?? "";
       const dayMap = new Map<string, UsageTimeBucket>();
       const modelAgg = new Map<
@@ -288,19 +289,14 @@ export function createTelemetryService(
         if (conv.lastModifiedAt > curWs.lastActiveAt) curWs.lastActiveAt = conv.lastModifiedAt;
         wsAgg.set(wk, curWs);
 
-        // 2.1.1. 基于会话未过滤原始步序判定缓存 TTL（避免筛选单模型或跨日截断误判），再按当前视图过滤观测样本
+        // 2.1.1. 基于会话未过滤原始步序判定缓存 TTL（仅常驻紧凑 observations，不常驻 8 万+ step 的 byStep Map 防止堆膨胀）
         const rawConv = allById.get(conv.conversationId) ?? conv;
-        let convStepTtlMap: Map<StepUsageRecord, StepCacheTtlAnnotation> | undefined;
         if (rawConv.steps.length >= 2) {
           let ttlRes = RAW_TTL_CACHE.get(rawConv.steps);
           if (!ttlRes) {
-            const analyzed = analyzeStepCacheTtl(rawConv.steps, false);
-            const byStep = new Map<StepUsageRecord, StepCacheTtlAnnotation>();
-            rawConv.steps.forEach((st, i) => byStep.set(st, analyzed.annotations[i]));
-            ttlRes = { ...analyzed, byStep };
+            ttlRes = { observations: analyzeStepCacheTtl(rawConv.steps, false).observations };
             RAW_TTL_CACHE.set(rawConv.steps, ttlRes);
           }
-          convStepTtlMap = ttlRes.byStep;
           const convTimeFilter = filterForConv(conv);
           const matchedObs = ttlRes.observations.filter((obs) => {
             const mName = obs.modelName ?? "";
@@ -323,12 +319,12 @@ export function createTelemetryService(
 
         const rootConv = resolveRootConv(conv);
 
-        // 2.2. 逐推理步累加模型、时间桶、今日指标与工具关联（复用预解析毫秒时间戳）
+        // 2.2. 逐推理步累加模型、时间桶、今日指标与工具关联（nodeLimit=0 时免分配 8 万+ rawStepEntries 临时数组）
         const convTsList = getStepsTimestampMs(conv.steps);
         for (let stepIdx = 0; stepIdx < conv.steps.length; stepIdx++) {
           const s = conv.steps[stepIdx];
           const safeTsMs = convTsList[stepIdx];
-          rawStepEntries.push({ conv, rootConv, step: s, tsMs: safeTsMs, ttlAnn: convStepTtlMap?.get(s) });
+          if (needTimeline) rawStepEntries.push({ conv, rootConv, step: s, tsMs: safeTsMs });
           const mk = s.modelName || "Unknown Model";
           const bk = toLocalBucketKeys(safeTsMs);
           if (bk) {
@@ -485,14 +481,30 @@ export function createTelemetryService(
         const sliceStart = Math.max(0, rawStepEntries.length - effLimit);
         let runningAllTokens = 0;
         const runningByFamily = new Map<string, number>();
+        // 仅对最终输出窗内涉及的少量会话按需计算逐 step TTL 标注，用完即随请求释放
+        const emittedTtlMaps = new Map<string, Map<StepUsageRecord, StepCacheTtlAnnotation>>();
+        const getEmittedTtlAnn = (convId: string, step: StepUsageRecord): StepCacheTtlAnnotation | undefined => {
+          let m = emittedTtlMaps.get(convId);
+          if (!m) {
+            m = new Map<StepUsageRecord, StepCacheTtlAnnotation>();
+            const rawC = allById.get(convId);
+            if (rawC && rawC.steps.length >= 2) {
+              const anns = analyzeStepCacheTtl(rawC.steps, false).annotations;
+              for (let i = 0; i < rawC.steps.length; i++) m.set(rawC.steps[i], anns[i]);
+            }
+            emittedTtlMaps.set(convId, m);
+          }
+          return m.get(step);
+        };
         for (let idx = 0; idx < rawStepEntries.length; idx++) {
-          const { conv, rootConv, step, ttlAnn } = rawStepEntries[idx];
+          const { conv, rootConv, step } = rawStepEntries[idx];
           const modelLabel = step.modelName || "Unknown Model";
           const familyKey = modelLabel.replace(/\s*\([^)]*\)\s*$/g, "").trim().toLowerCase();
           runningAllTokens += step.totalTokens;
           const nextModelCum = (runningByFamily.get(familyKey) ?? 0) + step.totalTokens;
           runningByFamily.set(familyKey, nextModelCum);
           if (idx < sliceStart) continue;
+          const ttlAnn = getEmittedTtlAnn(conv.conversationId, step);
           const outputTps =
             step.latencyMs > 0 && step.outputTokens > 0
               ? Number((step.outputTokens / (step.latencyMs / 1000)).toFixed(1))

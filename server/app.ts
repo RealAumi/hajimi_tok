@@ -50,6 +50,7 @@ export interface TelemetryHttpServerOptions {
   enableSwr?: boolean; // 启用 /api/summary 的 Stale-While-Revalidate 非阻塞热回源（常驻服默认开启，单测默认关闭）
   swrFreshMs?: number; // SWR 新鲜直返窗口（默认 4000ms）
   swrStaleMs?: number; // SWR 容忍陈旧窗口（默认 45000ms，期间先回旧快照并后台异步刷新）
+  sharedSwrCache?: Map<string, { payload: unknown; fetchedAt: number }>; // 可选：多监听实例共享的 SWR 缓存，防 127.0.0.1/::1 失效不同步
   onSummaryAccess?: (ctx: { isBrowser: boolean; usageSig: string; onRefreshed: () => void }) => void; // 可选：/api/summary 命中后的非阻塞配额唤醒钩子
   familyController?: LocalFamilyController; // 本地家庭拼车 / 个人预算护栏控制器
 }
@@ -426,10 +427,18 @@ export function createTelemetryHttpServer(
   const enableSwr = Boolean(options?.enableSwr);
   const swrFreshMs = options?.swrFreshMs ?? 4_000;
   const swrStaleMs = options?.swrStaleMs ?? 45_000;
-  const swrCache = new Map<string, { payload: unknown; fetchedAt: number }>();
+  const swrCache = options?.sharedSwrCache ?? new Map<string, { payload: unknown; fetchedAt: number }>();
   const swrInFlight = new Set<string>();
+  const SWR_MAX_ENTRIES = 6;
   const invalidateSwr = () => {
     swrCache.clear();
+  };
+  const putSwr = (key: string, payload: unknown) => {
+    if (swrCache.size >= SWR_MAX_ENTRIES && !swrCache.has(key)) {
+      const oldest = swrCache.keys().next().value;
+      if (oldest !== undefined) swrCache.delete(oldest);
+    }
+    swrCache.set(key, { payload, fetchedAt: Date.now() });
   };
   const resolveSummaryPayload = (filters: TelemetryFilterOptions): unknown => {
     if (!enableSwr || filters.forceRefresh) {
@@ -449,12 +458,7 @@ export function createTelemetryHttpServer(
         swrInFlight.add(key);
         setImmediate(() => {
           try {
-            const refreshed = provider.getSummary({ ...filters, forceRefresh: false });
-            if (swrCache.size >= 12 && !swrCache.has(key)) {
-              const oldest = swrCache.keys().next().value;
-              if (oldest !== undefined) swrCache.delete(oldest);
-            }
-            swrCache.set(key, { payload: refreshed, fetchedAt: Date.now() });
+            putSwr(key, provider.getSummary({ ...filters, forceRefresh: false }));
           } catch { /* 后台静默刷新异常不中断服务 */ }
           finally { swrInFlight.delete(key); }
         });
@@ -462,11 +466,7 @@ export function createTelemetryHttpServer(
       return hit.payload;
     }
     const fresh = provider.getSummary(filters);
-    if (swrCache.size >= 12 && !swrCache.has(key)) {
-      const oldest = swrCache.keys().next().value;
-      if (oldest !== undefined) swrCache.delete(oldest);
-    }
-    swrCache.set(key, { payload: fresh, fetchedAt: Date.now() });
+    putSwr(key, fresh);
     return fresh;
   };
 
@@ -692,8 +692,10 @@ export function createTelemetryHttpServer(
         return;
       }
 
-      // 1.1.5. 本地家庭拼车 / 个人预算护栏读写接口（/api/family*）
-      if (options?.familyController && (await handleLocalFamilyHttpRoute(req, url, options.familyController, readJsonBody, replyJson))) {
+      // 1.1.5. 本地家庭拼车 / 个人预算护栏读写接口（/api/family*，GET /api/family 支持 ETag 304 零宽带轮询）
+      const replyFamilyJson = (statusCode: number, payload: unknown, enableEtag?: boolean) =>
+        sendJson(res, statusCode, payload, undefined, trustedOrigin, enableEtag ? req : undefined, Boolean(enableEtag));
+      if (options?.familyController && (await handleLocalFamilyHttpRoute(req, url, options.familyController, readJsonBody, replyFamilyJson))) {
         return;
       }
 

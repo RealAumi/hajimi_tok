@@ -212,16 +212,29 @@ export function createResetStore(
     return merged.sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
   };
 
+  const fileStatSig = (p: string | null): string => {
+    if (!p) return "";
+    try { const st = fs.statSync(p); return `${st.mtimeMs}:${st.size}`; } catch { return ""; }
+  };
+  let cachedListSig = "";
+  let cachedListValue: QuotaResetEvent[] | null = null;
+  const invalidateListCache = () => { cachedListSig = ""; cachedListValue = null; };
+
   const writeLocalRaw = (list: StoredLocalResetEvent[]): QuotaResetEvent[] => {
     if (!filePath) throw new Error("只读公共重置存储不支持本地写入");
     const normalized = normalizeResetList(list, true);
     writeJsonFileAtomic(filePath, normalized);
+    invalidateListCache();
     return mergeAll(normalized);
   };
 
   return {
     list(): QuotaResetEvent[] {
-      return mergeAll(readLocalSafe());
+      const sig = `${fileStatSig(filePath)}|${fileStatSig(sharedPath)}|${fileStatSig(remoteSharedPath)}`;
+      if (cachedListValue && sig === cachedListSig) return cachedListValue;
+      cachedListValue = mergeAll(readLocalSafe());
+      cachedListSig = sig;
+      return cachedListValue;
     },
     add(input: { timestamp: string; pool: "all" | "gemini" | "claude"; note?: string }): QuotaResetEvent[] {
       const tsMs = Date.parse(input.timestamp);

@@ -659,4 +659,97 @@ describe("Generic Supabase/PostgREST family cloud sync bridge", () => {
     expect(joinCmd).toContain("scripts/join-arena.mjs --bootstrap --join");
     expect(joinCmd).toContain("https://mirror.example.com/mitok.git");
   });
+
+  it("supports /api/family ETag 304, preserves online Arena edits/opt-out in backgroundSync, and sources today_tokens from sumAll", async () => {
+    const tmp = mkTmp("mitok-arena-sync-");
+    const stateRoot = path.join(tmp, "state");
+    const configDir = path.join(tmp, "cfg");
+    const nowIso = new Date().toISOString();
+    let weekTokens = 500_000;
+    const makeSummary = (todayTok: number, totTok: number): DashboardSummaryPayload => ({
+      health: { dataDir: tmp, exists: true, summaryDbAvailable: true, conversationDbCount: 1, transcriptCount: 1, sqliteReadMode: "wal-readonly", scanDurationMs: 1, scannedAt: nowIso, warnings: [] },
+      totals: { conversationCount: 1, subagentCount: 0, callCount: 5, inputTokens: totTok, cacheReadTokens: 0, outputTokens: 10_000, thinkingTokens: 0, responseTokens: 10_000, totalTokens: totTok, cacheHitRate: 0.7, avgLatencyMs: 900, avgTtftMs: 180, avgOutputTps: 60, avgStreamingTps: 120, estimatedCostUsd: 10, cacheSavedUsd: 2, todayTotalTokens: todayTok, todayEstimatedCostUsd: 3 },
+      liveQuota: {}, callTimeline: [], dailyTrend: [], byModel: [], byWorkspace: [], conversations: [], availableWorkspaces: [], availableModels: [],
+    });
+    const mockProvider: TelemetryProvider = {
+      getSummary: (opts) => (opts?.cycle === "all" ? makeSummary(999_000, weekTokens + 1_000_000) : makeSummary(111_000, weekTokens)),
+      getConversationDetail: () => null,
+      getHealth: () => makeSummary(0, 0).health,
+    };
+    let cloudRow: { display_name: string; is_anonymous: boolean; opted_in: boolean } | null = null;
+    const patchBodies: Array<Record<string, unknown>> = [];
+    let postCount = 0;
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+      const method = (init?.method || "GET").toUpperCase();
+      const body = typeof init?.body === "string" && init.body ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+      const jsonRes = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json" } });
+      if (url.pathname === "/auth/v1/user") return jsonRes({ id: "uid-u1", email: "u1@example.com", user_metadata: { name: "本地名" } });
+      if (url.pathname === "/rest/v1/mitok_family_groups") return jsonRes([]);
+      if (url.pathname === "/rest/v1/mitok_arena_entries" && method === "POST") {
+        postCount++;
+        cloudRow = { display_name: String(body.display_name || ""), is_anonymous: Boolean(body.is_anonymous), opted_in: true };
+        return new Response(null, { status: 201 });
+      }
+      if (url.pathname === "/rest/v1/mitok_arena_entries" && method === "PATCH") {
+        patchBodies.push(body);
+        return jsonRes(cloudRow ? [cloudRow] : []);
+      }
+      return jsonRes([], 200);
+    };
+
+    const fc = createLocalFamilyController(mockProvider, { stateRootDir: stateRoot, configDir, fetchImpl: mockFetch });
+    const srv = createTelemetryHttpServer(mockProvider, { familyController: fc });
+    const port = await getFreePort();
+    await new Promise<void>((resolve) => srv.listen(port, "127.0.0.1", () => resolve()));
+    const base = `http://127.0.0.1:${port}`;
+    try {
+      const r1 = await fetch(`${base}/api/family`);
+      const etag = r1.headers.get("etag");
+      expect(r1.status).toBe(200);
+      expect(etag).toBeTruthy();
+      const r304 = await fetch(`${base}/api/family`, { headers: { "If-None-Match": etag || "" } });
+      expect(r304.status).toBe(304);
+
+      await fetch(`${base}/api/family/cloud/config`, {
+        method: "PUT", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: "https://demo.supabase.co", anonKey: "eyJhbGciOiJIUzI1NiJ9.demo-anon-key", authProvider: "sso", providerLabel: "SSO" }),
+      });
+      await fetch(`${base}/api/family/cloud/session`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ accessToken: "fake.jwt.tok", refreshToken: "ref-1" }),
+      });
+      await fetch(`${base}/api/family/cloud/arena`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ optIn: true, anonymous: false, alias: "本地旧名" }),
+      });
+      expect(postCount).toBe(1);
+
+      // 模拟在线上网页改花名并切匿名，且本地有新消耗；backgroundSync 应只 PATCH 指标并把云端花名回写本地
+      cloudRow = { display_name: "线上新花名", is_anonymous: true, opted_in: true };
+      weekTokens = 650_000;
+      const cfgPath = path.join(configDir, "supabase-family.json");
+      await new Promise((r) => setTimeout(r, 5));
+      // 新建 controller 绕过 45s 节流窗，模拟 3 分钟后后台定时触发
+      const fc2 = createLocalFamilyController(mockProvider, { stateRootDir: stateRoot, configDir, fetchImpl: mockFetch });
+      await fc2.backgroundSync();
+      expect(postCount).toBe(1);
+      expect(patchBodies).toHaveLength(1);
+      expect(patchBodies[0].today_tokens).toBe(999_000);
+      expect(patchBodies[0].display_name).toBeUndefined();
+      const savedAfterEdit = JSON.parse(fs.readFileSync(cfgPath, "utf8")) as { arenaAlias?: string; arenaAnonymous?: boolean; arenaOptIn?: boolean };
+      expect(savedAfterEdit.arenaAlias).toBe("线上新花名");
+      expect(savedAfterEdit.arenaAnonymous).toBe(true);
+
+      // 模拟在线上网页点「退出榜单」（云端删行）；后台同步应感知并关停本地 arenaOptIn，绝不复活
+      cloudRow = null;
+      weekTokens = 700_000;
+      const fc3 = createLocalFamilyController(mockProvider, { stateRootDir: stateRoot, configDir, fetchImpl: mockFetch });
+      await fc3.backgroundSync();
+      expect(postCount).toBe(1);
+      expect(JSON.parse(fs.readFileSync(cfgPath, "utf8")).arenaOptIn).toBe(false);
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
+  });
 });

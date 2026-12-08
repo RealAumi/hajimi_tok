@@ -67,6 +67,7 @@ export interface ArenaLeaderboardTabProps {
   isLoggedIn: boolean;
   providerLabel: string;
   podiumAvatars?: Readonly<Record<1 | 2 | 3, PodiumAvatarSet>>;
+  isDark?: boolean;
   busy: boolean;
   onPeriodChange: (p: ArenaPeriod) => void;
   onSortChange: (k: ArenaSortKey) => void;
@@ -95,6 +96,7 @@ export function ArenaLeaderboardTab({
   isLoggedIn,
   providerLabel,
   podiumAvatars = DEFAULT_PODIUM_AVATARS,
+  isDark,
   busy,
   onPeriodChange,
   onSortChange,
@@ -362,18 +364,29 @@ export function ArenaLeaderboardTab({
                   >
                     {/* 领奖台顶部 MiTok 像素 IP 形象 */}
                     <div className="relative z-10 -mb-3 flex flex-col items-center">
-                      <img
-                        src={avatar.light}
-                        alt={`MiTok 第 ${slot.rank} 名形象`}
-                        draggable={false}
-                        className={`block shrink-0 select-none object-contain dark:hidden ${slot.avatarSizeClass} ${row ? slot.glowClass : "opacity-40 grayscale-[45%]"}`}
-                      />
-                      <img
-                        src={avatar.dark}
-                        alt={`MiTok 第 ${slot.rank} 名形象`}
-                        draggable={false}
-                        className={`hidden shrink-0 select-none object-contain dark:block ${slot.avatarSizeClass} ${row ? slot.glowClass : "opacity-40 grayscale-[45%]"}`}
-                      />
+                      {typeof isDark === "boolean" ? (
+                        <img
+                          src={isDark ? avatar.dark : avatar.light}
+                          alt={`MiTok 第 ${slot.rank} 名形象`}
+                          draggable={false}
+                          className={`block shrink-0 select-none object-contain ${slot.avatarSizeClass} ${row ? slot.glowClass : "opacity-40 grayscale-[45%]"}`}
+                        />
+                      ) : (
+                        <>
+                          <img
+                            src={avatar.light}
+                            alt={`MiTok 第 ${slot.rank} 名形象`}
+                            draggable={false}
+                            className={`block shrink-0 select-none object-contain dark:hidden ${slot.avatarSizeClass} ${row ? slot.glowClass : "opacity-40 grayscale-[45%]"}`}
+                          />
+                          <img
+                            src={avatar.dark}
+                            alt={`MiTok 第 ${slot.rank} 名形象`}
+                            draggable={false}
+                            className={`hidden shrink-0 select-none object-contain dark:block ${slot.avatarSizeClass} ${row ? slot.glowClass : "opacity-40 grayscale-[45%]"}`}
+                          />
+                        </>
+                      )}
                     </div>
 
                     {/* 阶梯领奖台底座：1 最高居中，2 居左次高，3 居右 */}

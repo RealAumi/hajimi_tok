@@ -4,7 +4,44 @@
  * Pos: 零物理 .css/.scss 约束下的全局视觉引擎：组装 Tailwind v4 导入、8 套主题变量令牌、基础排版、语义化组件材质与 Tremor/Terminal 专属微调样式（src/lib/themeCss.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
-import { THEME_PRESET_TOKENS_CSS } from "./themePresetTokens";
+import { CLASSIC_THEME_TOKENS_CSS, THEME_PRESET_TOKENS_CSS } from "./themePresetTokens";
+
+/** 线上独立竞技台专用的精简虚拟样式：仅扫描竞技台与共享基础组件并只保留明/暗 Classic 令牌，剔除主看板 7 套冗余主题与无关工具类 */
+export function buildArenaThemeCss(): string {
+  return `
+@import "tailwindcss" source(none);
+@source "./src/arena";
+@source "./src/components/ui/button.tsx";
+@source "./src/components/ui/badge.tsx";
+@source "./src/components/ui/input.tsx";
+@source "./arena-web/index.html";
+@custom-variant dark (&:where(.dark, .dark *));
+${CLASSIC_THEME_TOKENS_CSS}
+@layer base {
+  html {
+    background-color: var(--theme-canvas);
+    color: var(--theme-text);
+    font-family: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+  body { background-color: var(--theme-canvas); color: var(--theme-text); }
+  code, pre, kbd, .font-mono {
+    font-family: "JetBrains Mono", "Geist Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+  ::selection { background-color: var(--theme-accent-soft); color: var(--theme-accent-ink); }
+}
+@layer components {
+  .theme-bg { background-color: var(--theme-canvas); color: var(--theme-text); }
+  .theme-card {
+    background-color: var(--theme-surface);
+    border-color: var(--theme-border);
+    box-shadow: var(--theme-shadow-card);
+  }
+}
+`;
+}
 
 /**
  * 职责：构造包含 Tailwind v4 导入、暗色变体、8 套高辨识度整站级主题（含 Tremor 极净企业报表风）及语义化组件样式的完整样式源码。

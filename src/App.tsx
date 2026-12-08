@@ -166,6 +166,17 @@ export function App() {
   const chartWindowRef = useRef<NodeWindowKey>(chartWindow);
   chartWindowRef.current = chartWindow;
   const [hoveredNodeSeq, setHoveredNodeSeq] = useState<number | null>(null);
+  const hoverRafRef = useRef<number | null>(null);
+  const pendingHoverRef = useRef<number | null>(null);
+  const handleHoverSeq = useCallback((seq: number | null) => {
+    pendingHoverRef.current = seq;
+    if (hoverRafRef.current !== null) return;
+    hoverRafRef.current = window.requestAnimationFrame(() => {
+      hoverRafRef.current = null;
+      setHoveredNodeSeq(pendingHoverRef.current);
+    });
+  }, []);
+  useEffect(() => () => { if (hoverRafRef.current !== null) window.cancelAnimationFrame(hoverRafRef.current); }, []);
   const avatar = useDashboardAvatarMilestone(summary, theme.resolvedMode);
   const viewCacheRef = useRef<ReturnType<typeof createSummaryViewCache> | null>(null);
   if (!viewCacheRef.current) viewCacheRef.current = createSummaryViewCache(32);
@@ -615,7 +626,7 @@ export function App() {
 
               <span className="hidden h-4 w-px bg-[var(--theme-border)] sm:inline-block" />
 
-              <FamilyHeaderButton data={family.data} onClick={() => family.setDialogOpen(true)} />
+              <FamilyHeaderButton data={family.data} onClick={family.openConfig} />
 
               <CompactHookIndicator />
 
@@ -724,7 +735,7 @@ export function App() {
                     dailyTrend={summary.dailyTrend} callTimeline={summary.callTimeline} byModel={summary.byModel} byWorkspace={summary.byWorkspace} cacheTtl={summary.cacheTtl}
                     windowKey={chartWindow} onWindowKeyChange={setChartWindow}
                     granularity={cacheTtlMode ? "ttl" : chartGranularity} manualGranularity={manualGranularity} onGranularityChange={syncGranularity}
-                    hoveredSeq={hoveredNodeSeq} onHoverSeq={setHoveredNodeSeq} onSelectConversationId={setActiveConvId}
+                    hoveredSeq={hoveredNodeSeq} onHoverSeq={handleHoverSeq} onSelectConversationId={setActiveConvId}
                   />
                 </div>
                 <div id="chart-daily-usage" className="grid min-w-0 scroll-mt-24">
@@ -732,31 +743,21 @@ export function App() {
                     dailyTrend={summary.dailyTrend} callTimeline={summary.callTimeline} byModel={summary.byModel}
                     windowKey={chartWindow} onWindowKeyChange={setChartWindow}
                     granularity={chartGranularity} manualGranularity={manualGranularity} onGranularityChange={syncGranularity}
-                    hoveredSeq={hoveredNodeSeq} onHoverSeq={setHoveredNodeSeq} onSelectConversationId={setActiveConvId}
+                    hoveredSeq={hoveredNodeSeq} onHoverSeq={handleHoverSeq} onSelectConversationId={setActiveConvId}
                   />
                 </div>
               </div>
               <div id="chart-output-tps" className="scroll-mt-24">
                 <ModelCallChart
-                  variant="tps"
-                  nodes={summary.callTimeline}
-                  byModel={summary.byModel}
-                  totalCallCount={summary.totals.callCount}
-                  windowKey={chartWindow}
-                  onWindowKeyChange={setChartWindow}
-                  hoveredSeq={hoveredNodeSeq}
-                  onHoverSeq={setHoveredNodeSeq}
-                  onSelectConversationId={setActiveConvId}
+                  variant="tps" nodes={summary.callTimeline} byModel={summary.byModel}
+                  totalCallCount={summary.totals.callCount} windowKey={chartWindow} onWindowKeyChange={setChartWindow}
+                  hoveredSeq={hoveredNodeSeq} onHoverSeq={handleHoverSeq} onSelectConversationId={setActiveConvId}
                 />
               </div>
               <div id="main-conversations" className="scroll-mt-24">
                 <ConversationExplorer
-                  conversations={summary.conversations}
-                  selectedWorkspace={selectedWorkspace}
-                  onWorkspaceChange={setSelectedWorkspace}
-                  selectedModel={selectedModel}
-                  onModelChange={setSelectedModel}
-                  onInspectConversation={handleInspectConversation}
+                  conversations={summary.conversations} selectedWorkspace={selectedWorkspace} onWorkspaceChange={setSelectedWorkspace}
+                  selectedModel={selectedModel} onModelChange={setSelectedModel} onInspectConversation={handleInspectConversation}
                 />
               </div>
             </div>

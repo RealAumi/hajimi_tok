@@ -246,7 +246,7 @@ export function createMultiSourceTelemetryService(
 
   // 多源组合响应缓存：数据版本、重置/校准代际与 live-quota 文件指纹均未变时直接复用同一对象引用（让 HTTP 层 ETag/gzip 零序列化命中）
   const MULTI_CACHE_TTL_MS = 15_000;
-  const MULTI_CACHE_MAX = 12;
+  const MULTI_CACHE_MAX = 6;
   let stateMutationGen = 0;
   const multiSummaryCache = new Map<string, { payload: DashboardSummaryPayload; expiresAt: number }>();
   const weeklyQuotaMemo = new Map<string, DataSourceInfo["weeklyQuota"]>();

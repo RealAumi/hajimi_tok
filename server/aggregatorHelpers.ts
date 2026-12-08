@@ -13,15 +13,12 @@ import type {
   CycleComparisonSummary,
   StepUsageRecord,
 } from "../src/types/telemetry";
-import {
-  analyzeStepCacheTtl,
-  type StepCacheTtlAnnotation,
-} from "../src/lib/cacheTtl";
+import { analyzeStepCacheTtl } from "../src/lib/cacheTtl";
 import { getStepsTimestampMs, matchesModelQuery } from "./quotaCycle";
 
-export type CachedRawTtl = ReturnType<typeof analyzeStepCacheTtl> & {
-  byStep: Map<StepUsageRecord, StepCacheTtlAnnotation>;
-};
+export interface CachedRawTtl {
+  observations: ReturnType<typeof analyzeStepCacheTtl>["observations"];
+}
 
 export const RAW_TTL_CACHE = new WeakMap<StepUsageRecord[], CachedRawTtl>();
 const BUCKET_KEY_CACHE = new Map<number, { dayKey: string; dayLabel: string }>();

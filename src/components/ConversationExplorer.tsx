@@ -4,7 +4,7 @@
  * Pos: 主会话级 Token 汇总、同线程运行与子代理折叠展开及单步详情钻取核心调度容器（src/components/ConversationExplorer.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Archive, ArrowDown, ArrowUp, Download, Flame, Gauge, Network, RotateCcw, Search, TrendingDown, Workflow, X } from "lucide-react";
 import type { ConversationUsageSummary } from "@/types/telemetry";
 import { formatPercent, formatTokens, formatUsd, readStoredJson, writeStoredJson } from "@/lib/format";
@@ -31,6 +31,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 export { groupByMainConversation, type MainConversationGroup };
 
 const INITIAL_VISIBLE_ROWS = 30; // 首屏默认渲染主会话条数，降低移动端与长列表 DOM 压力
+const LOAD_MORE_STEP = 50; // 增量展开步长，避免一次挂载数百行与上千个 Tooltip 阻塞主线程
 const LOW_CACHE_HIT_THRESHOLD = 0.6; // 低缓存异常快筛阈值（<60%）
 const LOW_CACHE_MIN_PROMPT_TOKENS = 10_000; // 低缓存异常快筛最小提示词基线，避免极短寒暄误报
 const OVER_400K_CONTEXT_THRESHOLD = 400_000; // 超 400K 上下文快筛阈值（对齐压缩提醒线）
@@ -99,24 +100,38 @@ export const ConversationExplorer = memo(function ConversationExplorer({
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
   const [expandedRootIds, setExpandedRootIds] = useState<Set<string>>(() => new Set());
-  const [expandedAllChildrenIds, setExpandedAllChildrenIds] = useState<Set<string>>(
-    () => new Set()
+  const [expandedAllChildrenIds, setExpandedAllChildrenIds] = useState<Set<string>>(() => new Set());
+  const [visibleLimit, setVisibleLimit] = useState(INITIAL_VISIBLE_ROWS);
+  const [isDesktop, setIsDesktop] = useState(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(min-width: 768px)").matches
+      : true
   );
-  const [showAllRows, setShowAllRows] = useState(false);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(min-width: 768px)");
+    const onChange = () => setIsDesktop(mq.matches);
+    onChange();
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
 
   useEffect(() => {
     writeStoredJson("agy_conv_explorer_prefs_v1", { sortBy, sortDir, includeArchived, onlyWarm });
   }, [sortBy, sortDir, includeArchived, onlyWarm]);
 
-  const handleToggleSort = (key: ConversationSortKey) => {
-    if (sortBy === key) {
-      setSortDir((d) => (d === "desc" ? "asc" : "desc"));
-    } else {
-      setSortBy(key);
+  const handleToggleSort = useCallback((key: ConversationSortKey) => {
+    setSortBy((prev) => {
+      if (prev === key) {
+        setSortDir((d) => (d === "desc" ? "asc" : "desc"));
+        return prev;
+      }
       setSortDir("desc");
-    }
-  };
+      return key;
+    });
+  }, []);
 
   // 0.1. 按 `/` 快捷键直达搜索框
   useEffect(() => {
@@ -185,34 +200,20 @@ export const ConversationExplorer = memo(function ConversationExplorer({
     const ids = new Set<string>();
     for (const g of allGroups) {
       if (g.root.archived) continue;
-      const w = resolveLiveCacheWarmth(
-        g.rolledLastModifiedAt,
-        g.root.primaryModel,
-        g.root.cacheTtl,
-        nowTick
-      );
-      if (w && (w.state === "warm" || w.state === "borderline")) {
-        ids.add(g.root.conversationId);
-      }
+      const w = resolveLiveCacheWarmth(g.rolledLastModifiedAt, g.root.primaryModel, g.root.cacheTtl, nowTick);
+      if (w && (w.state === "warm" || w.state === "borderline")) ids.add(g.root.conversationId);
     }
     return ids;
   }, [allGroups, nowTick]);
 
   const { lowCacheGroupIds, over400kGroupIds } = useMemo(() => {
-    const lowIds = new Set<string>();
-    const fatIds = new Set<string>();
+    const lowIds = new Set<string>(), fatIds = new Set<string>();
     for (const g of allGroups) {
       const promptSum = g.rolledInputTokens + g.rolledCacheReadTokens;
-      if (
-        g.rolledCallCount >= 2 &&
-        promptSum >= LOW_CACHE_MIN_PROMPT_TOKENS &&
-        g.rolledCacheHitRate < LOW_CACHE_HIT_THRESHOLD
-      ) {
+      if (g.rolledCallCount >= 2 && promptSum >= LOW_CACHE_MIN_PROMPT_TOKENS && g.rolledCacheHitRate < LOW_CACHE_HIT_THRESHOLD) {
         lowIds.add(g.root.conversationId);
       }
-      if (resolveGroupPeakContext(g) >= OVER_400K_CONTEXT_THRESHOLD) {
-        fatIds.add(g.root.conversationId);
-      }
+      if (resolveGroupPeakContext(g) >= OVER_400K_CONTEXT_THRESHOLD) fatIds.add(g.root.conversationId);
     }
     return { lowCacheGroupIds: lowIds, over400kGroupIds: fatIds };
   }, [allGroups]);
@@ -228,33 +229,16 @@ export const ConversationExplorer = memo(function ConversationExplorer({
       if (selectedWorkspace && c.workspaceName !== selectedWorkspace) return false;
       if (!q) return true;
       const inRoot =
-        c.title.toLowerCase().includes(q) ||
-        (c.firstPromptPreview || "").toLowerCase().includes(q) ||
-        c.conversationId.toLowerCase().includes(q) ||
-        c.workspaceName.toLowerCase().includes(q) ||
-        Boolean(c.swarm && "swarm".includes(q)) ||
-        Boolean(c.orchestrator && "orchestrator".includes(q));
-      const inChild = g.children.some(
-        (ch) =>
-          ch.title.toLowerCase().includes(q) ||
-          (ch.runTitle || "").toLowerCase().includes(q) ||
-          ch.agentName.toLowerCase().includes(q) ||
-          ch.conversationId.toLowerCase().includes(q)
+        c.title.toLowerCase().includes(q) || (c.firstPromptPreview || "").toLowerCase().includes(q) ||
+        c.conversationId.toLowerCase().includes(q) || c.workspaceName.toLowerCase().includes(q) ||
+        Boolean(c.swarm && "swarm".includes(q)) || Boolean(c.orchestrator && "orchestrator".includes(q));
+      const inChild = g.children.some((ch) =>
+        ch.title.toLowerCase().includes(q) || (ch.runTitle || "").toLowerCase().includes(q) ||
+        ch.agentName.toLowerCase().includes(q) || ch.conversationId.toLowerCase().includes(q)
       );
       return inRoot || inChild;
     });
-  }, [
-    allGroups,
-    includeArchived,
-    onlyWarm,
-    onlyLowCache,
-    onlyOver400k,
-    warmGroupIds,
-    lowCacheGroupIds,
-    over400kGroupIds,
-    selectedWorkspace,
-    searchQuery,
-  ]);
+  }, [allGroups, includeArchived, onlyWarm, onlyLowCache, onlyOver400k, warmGroupIds, lowCacheGroupIds, over400kGroupIds, selectedWorkspace, searchQuery]);
 
   // 1.2. 汇总 Swarm / Orchestrator / 普通会话横向对比（基于模式筛选前集合，便于点击对比切换）
   const modeBreakdown = useMemo(() => {
@@ -299,16 +283,12 @@ export const ConversationExplorer = memo(function ConversationExplorer({
       if (sortBy === "cost") return (b.rolledCostUsd - a.rolledCostUsd) * dir;
       if (sortBy === "calls") return (b.rolledCallCount - a.rolledCallCount) * dir;
       if (sortBy === "cacheRate") return (b.rolledCacheHitRate - a.rolledCacheHitRate) * dir;
-      return (
-        (new Date(b.rolledLastModifiedAt).getTime() - new Date(a.rolledLastModifiedAt).getTime()) *
-        dir
-      );
+      return b.rolledLastModifiedAt.localeCompare(a.rolledLastModifiedAt) * dir;
     });
   }, [baseGroups, modeFilter, sortBy, sortDir]);
 
   const { maxTokens, maxCostUsd } = useMemo(() => {
-    let tokens = 0;
-    let cost = 0;
+    let tokens = 0, cost = 0;
     for (const g of filteredGroups) {
       if (g.rolledTotalTokens > tokens) tokens = g.rolledTotalTokens;
       if (g.rolledCostUsd > cost) cost = g.rolledCostUsd;
@@ -316,35 +296,31 @@ export const ConversationExplorer = memo(function ConversationExplorer({
     return { maxTokens: tokens, maxCostUsd: cost };
   }, [filteredGroups]);
 
-  const visibleGroups = showAllRows ? filteredGroups : filteredGroups.slice(0, INITIAL_VISIBLE_ROWS);
+  const visibleGroups = useMemo(
+    () => filteredGroups.slice(0, visibleLimit),
+    [filteredGroups, visibleLimit]
+  );
   const hiddenRowCount = Math.max(0, filteredGroups.length - visibleGroups.length);
   const hasActiveFilter = Boolean(
-    searchQuery.trim() ||
-      selectedWorkspace ||
-      selectedModel ||
-      !includeArchived ||
-      onlyWarm ||
-      onlyLowCache ||
-      onlyOver400k ||
-      modeFilter !== "all"
+    searchQuery.trim() || selectedWorkspace || selectedModel || !includeArchived || onlyWarm || onlyLowCache || onlyOver400k || modeFilter !== "all"
   );
 
-  const toggleExpand = (rootId: string) => {
+  const toggleExpand = useCallback((rootId: string) => {
     setExpandedRootIds((prev) => {
       const next = new Set(prev);
       if (next.has(rootId)) next.delete(rootId);
       else next.add(rootId);
       return next;
     });
-  };
+  }, []);
 
-  const expandAllChildrenFor = (rootId: string) => {
+  const expandAllChildrenFor = useCallback((rootId: string) => {
     setExpandedAllChildrenIds((prev) => {
       const next = new Set(prev);
       next.add(rootId);
       return next;
     });
-  };
+  }, []);
 
   const resetAllFilters = () => {
     setSearchQuery("");
@@ -746,51 +722,60 @@ export const ConversationExplorer = memo(function ConversationExplorer({
           <div className="rounded-xl border border-dashed border-[var(--theme-border)] py-10 text-center text-xs text-[var(--theme-text-muted)]">
             暂无匹配会话
           </div>
+        ) : isDesktop ? (
+          <ConversationDesktopTable
+            groups={visibleGroups}
+            sortBy={sortBy}
+            sortDir={sortDir}
+            maxTokens={maxTokens}
+            maxCostUsd={maxCostUsd}
+            selectedWorkspace={selectedWorkspace}
+            expandedRootIds={expandedRootIds}
+            expandedAllChildrenIds={expandedAllChildrenIds}
+            onToggleSort={handleToggleSort}
+            onWorkspaceChange={onWorkspaceChange}
+            onToggleExpand={toggleExpand}
+            onExpandAllChildren={expandAllChildrenFor}
+            onInspectConversation={onInspectConversation}
+          />
         ) : (
-          <>
-            <ConversationMobileList
-              groups={visibleGroups}
-              sortBy={sortBy}
-              maxTokens={maxTokens}
-              maxCostUsd={maxCostUsd}
-              selectedWorkspace={selectedWorkspace}
-              expandedRootIds={expandedRootIds}
-              expandedAllChildrenIds={expandedAllChildrenIds}
-              onWorkspaceChange={onWorkspaceChange}
-              onToggleExpand={toggleExpand}
-              onExpandAllChildren={expandAllChildrenFor}
-              onInspectConversation={onInspectConversation}
-            />
-
-            <ConversationDesktopTable
-              groups={visibleGroups}
-              sortBy={sortBy}
-              sortDir={sortDir}
-              maxTokens={maxTokens}
-              maxCostUsd={maxCostUsd}
-              selectedWorkspace={selectedWorkspace}
-              expandedRootIds={expandedRootIds}
-              expandedAllChildrenIds={expandedAllChildrenIds}
-              onToggleSort={handleToggleSort}
-              onWorkspaceChange={onWorkspaceChange}
-              onToggleExpand={toggleExpand}
-              onExpandAllChildren={expandAllChildrenFor}
-              onInspectConversation={onInspectConversation}
-            />
-          </>
+          <ConversationMobileList
+            groups={visibleGroups}
+            sortBy={sortBy}
+            maxTokens={maxTokens}
+            maxCostUsd={maxCostUsd}
+            selectedWorkspace={selectedWorkspace}
+            expandedRootIds={expandedRootIds}
+            expandedAllChildrenIds={expandedAllChildrenIds}
+            onWorkspaceChange={onWorkspaceChange}
+            onToggleExpand={toggleExpand}
+            onExpandAllChildren={expandAllChildrenFor}
+            onInspectConversation={onInspectConversation}
+          />
         )}
 
         {hiddenRowCount > 0 && (
-          <div className="mt-3 flex justify-center">
+          <div className="mt-3 flex items-center justify-center gap-2">
             <Button
               type="button"
               variant="outline"
               size="xs"
-              onClick={() => setShowAllRows(true)}
+              onClick={() => setVisibleLimit((n) => n + LOAD_MORE_STEP)}
               className="h-8 rounded-lg px-3.5 text-xs"
             >
-              展开剩余 {hiddenRowCount} 条（共 {filteredGroups.length} 条）
+              展开更多 {Math.min(LOAD_MORE_STEP, hiddenRowCount)} 条（剩余 {hiddenRowCount} / 共 {filteredGroups.length} 条）
             </Button>
+            {hiddenRowCount > LOAD_MORE_STEP && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                onClick={() => setVisibleLimit(filteredGroups.length)}
+                className="h-8 rounded-lg px-2.5 text-xs text-[var(--theme-text-muted)]"
+              >
+                全部展开
+              </Button>
+            )}
           </div>
         )}
       </CardContent>

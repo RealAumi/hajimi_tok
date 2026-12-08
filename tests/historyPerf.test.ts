@@ -14,6 +14,7 @@ import zlib from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
 import { createTelemetryService } from "../server/aggregator";
 import { parseSummaryQuery } from "../server/app";
+import { createPersistentScanCache, internStepRecords } from "../server/scanCache";
 import {
   buildSummaryQueryString,
   clearPersistentSummaryCache,
@@ -761,5 +762,38 @@ describe("per-peer isolated view (local aggregator + remote-board server)", () =
     expect(isLoopbackOrigin("[::1]")).toBe(true);
     expect(isLoopbackOrigin("hajimi-board-589771501003.us-central1.run.app")).toBe(false);
     expect(isLoopbackOrigin("board.example.com")).toBe(false);
+  });
+
+  it("persists and reloads compact NDJSON v2 scanCache losslessly with shared interned step strings/tools", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mitok-scancache-v2-"));
+    const cachePath = path.join(tmp, "cache.json.gz");
+    try {
+      const sc = createPersistentScanCache(cachePath, tmp, []);
+      const mkStep = (idx: number) => ({
+        stepIndex: idx, timestamp: "2026-12-08T01:00:00.000Z", modelId: "m-1", modelName: "Model One",
+        inputTokens: 100, cacheReadTokens: 200, outputTokens: 50, thinkingTokens: 10, responseTokens: 40,
+        contextUsed: 300, contextLimit: 1000, latencyMs: 1200, ttftMs: 200,
+        toolNames: ["read_file"], dataSource: "hybrid" as const, callIndex: idx, totalTokens: 350, estimatedCostUsd: 0.01, cacheSavedUsd: 0.02,
+      });
+      const steps = internStepRecords([mkStep(0), mkStep(1)]);
+      expect(steps[0].toolNames).toBe(steps[1].toolNames);
+      const detail = {
+        conversationId: "c-v2", title: "T", firstPromptPreview: "", workspaceUri: "", workspaceName: "w", workspacePath: "",
+        parentConversationId: "", nestingDepth: 0, agentName: "", archived: false, status: "done",
+        createdAt: "2026-12-08T01:00:00.000Z", lastModifiedAt: "2026-12-08T01:00:00.000Z",
+        models: ["Model One"], primaryModel: "Model One", callCount: 2, stepCount: 2,
+        inputTokens: 200, cacheReadTokens: 400, outputTokens: 100, thinkingTokens: 20, responseTokens: 80, totalTokens: 700,
+        cacheHitRate: 0.66, peakContextUsed: 300, contextLimit: 1000, totalLatencyMs: 2400, estimatedCostUsd: 0.02, cacheSavedUsd: 0.04,
+        subagentCount: 0, steps, toolUsageCounts: { read_file: 2 },
+      };
+      sc.scheduleSave(new Map([["c-v2", { fingerprint: "fp-1", readMode: "wal-readonly", detail }]]), true);
+      const reloaded = createPersistentScanCache(cachePath, tmp, []).load();
+      const hit = reloaded.get("c-v2");
+      expect(hit?.detail.steps).toHaveLength(2);
+      expect(hit?.detail.steps[0]).toEqual(detail.steps[0]);
+      expect(hit?.detail.steps[0].toolNames).toBe(hit?.detail.steps[1].toolNames);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

@@ -31,6 +31,7 @@ export interface SupabaseFamilyLocalConfig {
   activeGroupId?: string;
   deviceId?: string;
   arenaOptIn?: boolean;
+  arenaRowCreated?: boolean;
   arenaAlias?: string;
   arenaAnonymous?: boolean;
   arenaUrl?: string;
@@ -108,8 +109,13 @@ export function createSupabaseFamilyBridge(
   const budgetPath = path.join(configDir, "family-budget.json");
   const fetchFn = options.fetchImpl || fetch;
   let lastSyncedAtMs = 0;
+  let lastUsageSig = "";
   let lastArenaSyncedAtMs = 0;
   let lastArenaSig = "";
+  let lastBudgetSig = "";
+  let lastBudgetWriteAt = 0;
+  let lastEmptyGroupsAt = 0;
+  let inFlightRefresh: Promise<SupabaseFamilyLocalConfig | null> | null = null;
 
   function loadCfg(): SupabaseFamilyLocalConfig | null {
     try {
@@ -132,44 +138,50 @@ export function createSupabaseFamilyBridge(
     writeJsonAtomic(configPath, { ...next, url: next.url.replace(/\/+$/, ""), deviceId: next.deviceId || sanitizeDeviceId() });
   }
 
-  async function ensureAccessToken(cfg: SupabaseFamilyLocalConfig): Promise<SupabaseFamilyLocalConfig | null> {
+  async function ensureAccessToken(cfg: SupabaseFamilyLocalConfig, forceRefresh = false): Promise<SupabaseFamilyLocalConfig | null> {
     if (!cfg.accessToken) return null;
     const now = Date.now();
     const jwt = decodeJwtPayload(cfg.accessToken);
     const expMs = cfg.expiresAtMs || (typeof jwt?.exp === "number" ? jwt.exp * 1000 : 0);
-    if (!expMs || expMs - now > 120_000) return cfg;
+    if (!forceRefresh && (!expMs || expMs - now > 120_000)) return cfg;
     if (!cfg.refreshToken) return null;
-
-    try {
-      const res = await fetchFn(`${cfg.url}/auth/v1/token?grant_type=refresh_token`, {
-        method: "POST",
-        headers: { apikey: cfg.anonKey, "Content-Type": "application/json" },
-        body: JSON.stringify({ refresh_token: cfg.refreshToken }),
-        signal: AbortSignal.timeout(10_000),
-      });
-      if (!res.ok) return null;
-      const data = (await res.json()) as { access_token?: string; refresh_token?: string; expires_in?: number; user?: Record<string, unknown> };
-      if (!data.access_token) return null;
-      const u = extractUserFromAuthObj(data.user, data.access_token);
-      const updated: SupabaseFamilyLocalConfig = {
-        ...cfg,
-        accessToken: data.access_token,
-        refreshToken: data.refresh_token || cfg.refreshToken,
-        expiresAtMs: Date.now() + (Number(data.expires_in) || 3600) * 1000,
-        userUid: u.uid || cfg.userUid,
-        userLabel: u.label || cfg.userLabel,
-      };
-      saveCfg(updated);
-      return updated;
-    } catch {
-      return null;
-    }
+    if (inFlightRefresh) return inFlightRefresh;
+    inFlightRefresh = (async () => {
+      try {
+        const res = await fetchFn(`${cfg.url}/auth/v1/token?grant_type=refresh_token`, {
+          method: "POST",
+          headers: { apikey: cfg.anonKey, "Content-Type": "application/json" },
+          body: JSON.stringify({ refresh_token: cfg.refreshToken }),
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (!res.ok) return null;
+        const data = (await res.json()) as { access_token?: string; refresh_token?: string; expires_in?: number; user?: Record<string, unknown> };
+        if (!data.access_token) return null;
+        const u = extractUserFromAuthObj(data.user, data.access_token);
+        const updated: SupabaseFamilyLocalConfig = {
+          ...cfg,
+          accessToken: data.access_token,
+          refreshToken: data.refresh_token || cfg.refreshToken,
+          expiresAtMs: Date.now() + (Number(data.expires_in) || 3600) * 1000,
+          userUid: u.uid || cfg.userUid,
+          userLabel: u.label || cfg.userLabel,
+        };
+        saveCfg(updated);
+        return updated;
+      } catch {
+        return null;
+      } finally {
+        inFlightRefresh = null;
+      }
+    })();
+    return inFlightRefresh;
   }
 
   async function pgFetch(
     cfg: SupabaseFamilyLocalConfig,
     relPath: string,
-    init: { method?: string; body?: unknown; prefer?: string } = {}
+    init: { method?: string; body?: unknown; prefer?: string } = {},
+    allowRetry401 = true
   ): Promise<{ ok: boolean; status: number; data: unknown; error?: string }> {
     const headers: Record<string, string> = {
       apikey: cfg.anonKey,
@@ -178,12 +190,23 @@ export function createSupabaseFamilyBridge(
     };
     if (init.body !== undefined) headers["Content-Type"] = "application/json";
     if (init.prefer) headers.Prefer = init.prefer;
-    const res = await fetchFn(`${cfg.url}/rest/v1/${relPath}`, {
-      method: init.method || "GET",
-      headers,
-      body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
-      signal: AbortSignal.timeout(10_000),
-    });
+    let res: Response;
+    try {
+      res = await fetchFn(`${cfg.url}/rest/v1/${relPath}`, {
+        method: init.method || "GET",
+        headers,
+        body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
+        signal: AbortSignal.timeout(10_000),
+      });
+    } catch (err) {
+      return { ok: false, status: 0, data: null, error: err instanceof Error ? err.message : "网络请求失败" };
+    }
+    if (res.status === 401 && allowRetry401 && cfg.refreshToken) {
+      const refreshed = await ensureAccessToken(cfg, true);
+      if (refreshed?.accessToken && refreshed.accessToken !== cfg.accessToken) {
+        return pgFetch(refreshed, relPath, init, false);
+      }
+    }
     const text = await res.text();
     if (!res.ok) return { ok: false, status: res.status, data: null, error: formatErr(res.status, text) };
     if (!text.trim()) return { ok: true, status: res.status, data: null };
@@ -198,11 +221,8 @@ export function createSupabaseFamilyBridge(
     const live = lqEntries[0];
     const highCtx = (summary.conversations || []).filter((c) => (Number(c.peakContextUsed) || 0) >= HIGH_CONTEXT_THRESHOLD).length;
     const row = {
-      group_id: groupId,
-      user_uid: cfg.userUid,
-      device_id: cfg.deviceId || sanitizeDeviceId(),
-      cycle_key: "7d",
-      pool_key: "all",
+      group_id: groupId, user_uid: cfg.userUid, device_id: cfg.deviceId || sanitizeDeviceId(),
+      cycle_key: "7d", pool_key: "all",
       cost_usd: Math.round((Number(summary.totals.estimatedCostUsd) || 0) * 10000) / 10000,
       today_cost_usd: Math.round((Number(summary.totals.todayEstimatedCostUsd) || 0) * 10000) / 10000,
       total_tokens: Math.round(Number(summary.totals.totalTokens) || 0),
@@ -213,12 +233,12 @@ export function createSupabaseFamilyBridge(
       official_reset_time: live?.resetTime || null,
       synced_at: new Date().toISOString(),
     };
+    const sig = `${groupId}|${row.cost_usd}|${row.today_cost_usd}|${row.total_tokens}|${row.call_count}|${row.cache_hit_rate}|${row.high_context_calls}|${row.official_remaining_pct}|${row.official_reset_time}`;
+    if (!force && sig === lastUsageSig) { lastSyncedAtMs = Date.now(); return; }
     const r = await pgFetch(cfg, "mitok_family_usage?on_conflict=group_id,user_uid,device_id,cycle_key,pool_key", {
-      method: "POST",
-      prefer: "resolution=merge-duplicates,return=minimal",
-      body: row,
+      method: "POST", prefer: "resolution=merge-duplicates,return=minimal", body: row,
     });
-    if (r.ok) lastSyncedAtMs = Date.now();
+    if (r.ok) { lastSyncedAtMs = Date.now(); lastUsageSig = sig; }
   }
 
   function resolveArenaDisplayName(cfg: SupabaseFamilyLocalConfig): string {
@@ -233,45 +253,76 @@ export function createSupabaseFamilyBridge(
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
   }
 
-  async function syncArenaEntry(cfg: SupabaseFamilyLocalConfig, force = false): Promise<boolean> {
+  async function syncArenaEntry(cfg: SupabaseFamilyLocalConfig, force = false, mode: "auto" | "upsert" = "auto"): Promise<boolean> {
     if (!cfg.userUid || !cfg.arenaOptIn) return false;
     if (!force && Date.now() - lastArenaSyncedAtMs < SYNC_THROTTLE_MS) return true;
     const sum7d = provider.getSummary({ source: "all", cycle: "7d" as QuotaCycleMode, nodeLimit: 0 });
     const sumAll = provider.getSummary({ source: "all", cycle: "all" as QuotaCycleMode, nodeLimit: 0 });
-    const weekTps = Number(sum7d.totals.avgOutputTps || 0);
-    const allTps = Number(sumAll.totals.avgOutputTps || 0);
-    const row = {
-      user_uid: cfg.userUid,
-      display_name: resolveArenaDisplayName(cfg),
-      is_anonymous: Boolean(cfg.arenaAnonymous),
-      opted_in: true,
+    const nowIso = new Date().toISOString();
+    // 今日指标优先取 sumAll，避免当天恰好跨 7 天重置点时漏算重置前消耗
+    const metrics = {
       today_date: localDateKey(),
-      today_tokens: Math.round(Number(sum7d.totals.todayTotalTokens) || 0),
-      today_cost_usd: Math.round((Number(sum7d.totals.todayEstimatedCostUsd) || 0) * 10000) / 10000,
+      today_tokens: Math.round(Number(sumAll.totals.todayTotalTokens ?? sum7d.totals.todayTotalTokens) || 0),
+      today_cost_usd: Math.round((Number(sumAll.totals.todayEstimatedCostUsd ?? sum7d.totals.todayEstimatedCostUsd) || 0) * 10000) / 10000,
       week_tokens: Math.round(Number(sum7d.totals.totalTokens) || 0),
       week_cost_usd: Math.round((Number(sum7d.totals.estimatedCostUsd) || 0) * 10000) / 10000,
       week_call_count: Math.round(Number(sum7d.totals.callCount) || 0),
       week_cache_hit_rate: Math.round((Number(sum7d.totals.cacheHitRate) || 0) * 10000) / 10000,
-      week_avg_tps: Math.round(weekTps * 100) / 100,
+      week_avg_tps: Math.round(Number(sum7d.totals.avgOutputTps || 0) * 100) / 100,
       lifetime_tokens: Math.round(Number(sum7d.lifetimeTotalTokens ?? sumAll.totals.totalTokens) || 0),
       lifetime_cache_hit_rate: Math.round((Number(sumAll.totals.cacheHitRate) || 0) * 10000) / 10000,
-      lifetime_avg_tps: Math.round(allTps * 100) / 100,
-      synced_at: new Date().toISOString(),
-      updated_at: new Date().toISOString(),
+      lifetime_avg_tps: Math.round(Number(sumAll.totals.avgOutputTps || 0) * 100) / 100,
+      synced_at: nowIso,
+      updated_at: nowIso,
     };
-    const sig = `${row.today_date}|${row.today_tokens}|${row.week_tokens}|${row.week_call_count}|${row.week_cache_hit_rate}|${row.week_avg_tps}|${row.lifetime_tokens}|${row.display_name}|${row.is_anonymous}`;
-    if (!force && sig === lastArenaSig) {
-      lastArenaSyncedAtMs = Date.now();
-      return true;
+    const metricSig = `${metrics.today_date}|${metrics.today_tokens}|${metrics.week_tokens}|${metrics.week_call_count}|${metrics.week_cache_hit_rate}|${metrics.week_avg_tps}|${metrics.lifetime_tokens}`;
+    const fullSig = mode === "upsert" ? `${metricSig}|${resolveArenaDisplayName(cfg)}|${Boolean(cfg.arenaAnonymous)}` : metricSig;
+    if (!force && fullSig === lastArenaSig) { lastArenaSyncedAtMs = Date.now(); return true; }
+
+    // 自动周期同步优先用 PATCH 只更新数值指标，保留云端改花名/匿名设置，且云端退榜删行后绝不复活
+    if (mode === "auto") {
+      const pRes = await pgFetch(cfg, `mitok_arena_entries?user_uid=eq.${encodeURIComponent(cfg.userUid)}&select=display_name,is_anonymous,opted_in`, {
+        method: "PATCH", prefer: "return=representation", body: metrics,
+      });
+      if (pRes.ok && Array.isArray(pRes.data)) {
+        const updatedRow = pRes.data[0] as { display_name?: string; is_anonymous?: boolean; opted_in?: boolean } | undefined;
+        if (updatedRow) {
+          const nextAlias = typeof updatedRow.display_name === "string" ? updatedRow.display_name : cfg.arenaAlias;
+          const nextAnon = typeof updatedRow.is_anonymous === "boolean" ? updatedRow.is_anonymous : cfg.arenaAnonymous;
+          if (!cfg.arenaRowCreated || nextAlias !== cfg.arenaAlias || nextAnon !== cfg.arenaAnonymous) {
+            cfg.arenaRowCreated = true;
+            cfg.arenaAlias = nextAlias;
+            cfg.arenaAnonymous = nextAnon;
+            saveCfg(cfg);
+          }
+          lastArenaSyncedAtMs = Date.now();
+          lastArenaSig = fullSig;
+          return true;
+        }
+        if (cfg.arenaRowCreated) {
+          cfg.arenaOptIn = false;
+          cfg.arenaRowCreated = false;
+          saveCfg(cfg);
+          lastArenaSyncedAtMs = 0;
+          lastArenaSig = "";
+          return false;
+        }
+      } else if (!pRes.ok) {
+        return false;
+      }
     }
+
+    const row = {
+      user_uid: cfg.userUid, display_name: resolveArenaDisplayName(cfg),
+      is_anonymous: Boolean(cfg.arenaAnonymous), opted_in: true, ...metrics,
+    };
     const r = await pgFetch(cfg, "mitok_arena_entries?on_conflict=user_uid", {
-      method: "POST",
-      prefer: "resolution=merge-duplicates,return=minimal",
-      body: row,
+      method: "POST", prefer: "resolution=merge-duplicates,return=minimal", body: row,
     });
     if (r.ok) {
+      if (!cfg.arenaRowCreated) { cfg.arenaRowCreated = true; saveCfg(cfg); }
       lastArenaSyncedAtMs = Date.now();
-      lastArenaSig = sig;
+      lastArenaSig = fullSig;
     }
     return r.ok;
   }
@@ -315,9 +366,12 @@ export function createSupabaseFamilyBridge(
       return { active: false, cloud: buildCloudMeta({ ...rawCfg, accessToken: undefined, userUid: undefined }) };
     }
     if (cfg.arenaOptIn) {
-      await syncArenaEntry(cfg, Boolean(opts.forceSync));
+      await syncArenaEntry(cfg, Boolean(opts.forceSync), "auto");
     }
-
+    // 仅开启榜单且无活跃家庭组时，5 分钟内免重复查空家庭组表
+    if (!opts.forceSync && !cfg.activeGroupId && lastEmptyGroupsAt > 0 && Date.now() - lastEmptyGroupsAt < 5 * 60_000) {
+      return { active: false, cloud: buildCloudMeta(cfg, { groups: [] }) };
+    }
     const gRes = await pgFetch(cfg, "mitok_family_groups?select=id,name,invite_code,seat_count,owner_uid,owner_label,created_at&order=created_at.desc");
     if (!gRes.ok) {
       return { active: false, cloud: buildCloudMeta(cfg, { error: gRes.error }) };
@@ -330,8 +384,10 @@ export function createSupabaseFamilyBridge(
     }));
     const activeGroup = groups.find((g) => g.id === cfg.activeGroupId) || groups[0] || null;
     if (!activeGroup) {
+      lastEmptyGroupsAt = Date.now();
       return { active: false, cloud: buildCloudMeta(cfg, { groups: groupRefs }) };
     }
+    lastEmptyGroupsAt = 0;
     if (cfg.activeGroupId !== activeGroup.id) {
       cfg.activeGroupId = activeGroup.id;
       saveCfg(cfg);
@@ -419,26 +475,13 @@ export function createSupabaseFamilyBridge(
       else if (action === "warn" || (usedPctOfFairShare !== null && usedPctOfFairShare >= 80)) status = "warn";
 
       return {
-        id: m.user_uid,
-        label: m.display_name,
-        ...(m.role === "owner" ? { isOwner: true } : {}),
-        weight: w,
-        bonusPct: 0,
-        baseSharePct,
-        effectiveSharePct: baseSharePct,
-        action,
-        costUsd,
-        todayCostUsd: Math.round((u?.todayCostUsd || 0) * 10000) / 10000,
-        totalTokens,
-        callCount: u?.callCount || 0,
+        id: m.user_uid, label: m.display_name, ...(m.role === "owner" ? { isOwner: true } : {}),
+        weight: w, bonusPct: 0, baseSharePct, effectiveSharePct: baseSharePct, action,
+        costUsd, todayCostUsd: Math.round((u?.todayCostUsd || 0) * 10000) / 10000,
+        totalTokens, callCount: u?.callCount || 0,
         cacheHitRate: totalTokens > 0 && u ? Math.min(1, u.weightedHit / totalTokens) : 0,
-        highContextCalls: u?.highCtx || 0,
-        shareOfReportedPct,
-        usedPoolPct,
-        usedPctOfFairShare,
-        budgetUsd: null,
-        status,
-        deviceCount: u?.devices.size || 0,
+        highContextCalls: u?.highCtx || 0, shareOfReportedPct, usedPoolPct, usedPctOfFairShare,
+        budgetUsd: null, status, deviceCount: u?.devices.size || 0,
         lastSeenAt: u && u.lastSeenMs > 0 ? new Date(u.lastSeenMs).toISOString() : "",
         offlineHours: u && u.lastSeenMs > 0 ? Math.max(0, Math.round(((nowMs - u.lastSeenMs) / 3600_000) * 10) / 10) : null,
       };
@@ -447,46 +490,32 @@ export function createSupabaseFamilyBridge(
 
     const selfRow = members.find((m) => m.id === cfg.userUid);
     if (selfRow) {
-      try {
-        writeJsonAtomic(budgetPath, {
-          poolName: activeGroup.name,
-          memberId: selfRow.id,
-          memberLabel: selfRow.label,
-          cycle: "7d",
-          usedCostUsd: selfRow.costUsd,
-          usedPoolPct: selfRow.usedPoolPct,
-          fairSharePct: selfRow.effectiveSharePct,
-          usedPctOfShare: selfRow.usedPctOfFairShare,
-          shareOfReportedPct: selfRow.shareOfReportedPct,
-          poolRemainingPct: officialRemainingPct,
-          resetTime: officialResetTime,
-          resetInHours: officialResetInHours,
-          warnPct: 80,
-          limitPct: 100,
-          graceActive,
-          ownerAction: selfRow.action,
-          bonusPct: 0,
-          status: selfRow.status,
-          updatedAt: new Date(nowMs).toISOString(),
-          source: "supabase-cloud",
-        });
-      } catch { /* ignore */ }
+      const budgetBase = {
+        poolName: activeGroup.name, memberId: selfRow.id, memberLabel: selfRow.label, cycle: "7d",
+        usedCostUsd: selfRow.costUsd, usedPoolPct: selfRow.usedPoolPct, fairSharePct: selfRow.effectiveSharePct,
+        usedPctOfShare: selfRow.usedPctOfFairShare, shareOfReportedPct: selfRow.shareOfReportedPct,
+        poolRemainingPct: officialRemainingPct, resetTime: officialResetTime, resetInHours: officialResetInHours,
+        warnPct: 80, limitPct: 100, graceActive, ownerAction: selfRow.action, bonusPct: 0, status: selfRow.status,
+        source: "supabase-cloud",
+      };
+      const bSig = JSON.stringify(budgetBase);
+      if (bSig !== lastBudgetSig || nowMs - lastBudgetWriteAt > 15 * 60_000 || !fs.existsSync(budgetPath)) {
+        try {
+          writeJsonAtomic(budgetPath, { ...budgetBase, updatedAt: new Date(nowMs).toISOString() });
+          lastBudgetSig = bSig; lastBudgetWriteAt = nowMs;
+        } catch { /* ignore */ }
+      }
     }
 
     const cloud = buildCloudMeta(cfg, {
-      activeGroupId: activeGroup.id,
-      activeGroupName: activeGroup.name,
-      inviteCode: activeGroup.invite_code,
-      seatCount: activeGroup.seat_count,
-      isGroupOwner: isOwner,
-      groups: groupRefs,
+      activeGroupId: activeGroup.id, activeGroupName: activeGroup.name, inviteCode: activeGroup.invite_code,
+      seatCount: activeGroup.seat_count, isGroupOwner: isOwner, groups: groupRefs,
     });
-
+    let latestUsageMs = 0;
+    for (const u of usageByUid.values()) if (u.lastSeenMs > latestUsageMs) latestUsageMs = u.lastSeenMs;
+    const poolSyncedAt = latestUsageMs > 0 ? new Date(latestUsageMs).toISOString() : "";
     const payload: FamilyDashboardPayload = {
-      mode: "local",
-      configured: true,
-      canManage: isOwner,
-      cloud,
+      mode: "local", configured: true, canManage: isOwner, cloud,
       config: {
         enabled: true,
         rules: { poolName: activeGroup.name, warnPct: 80, limitPct: 100, graceHoursBeforeReset: 24, graceMinPoolRemainingPct: 40 },
@@ -495,23 +524,11 @@ export function createSupabaseFamilyBridge(
         })),
       },
       pool: {
-        cycle: "7d",
-        model: opts.model || "",
-        reportedTotalCostUsd: Math.round(reportedTotalCostUsd * 10000) / 10000,
-        reportedTotalTokens,
-        reportedCallCount,
-        officialRemainingPct,
-        officialResetTime,
-        officialResetInHours,
-        estimatedPoolCapUsd: null,
-        capSource: "none",
-        impliedPoolUsedUsd: null,
-        unattributedCostUsd: null,
-        unattributedPct: null,
-        graceActive,
-        memberCount: activeGroup.seat_count,
-        activeMemberCount: members.length,
-        syncedAt: new Date(nowMs).toISOString(),
+        cycle: "7d", model: opts.model || "",
+        reportedTotalCostUsd: Math.round(reportedTotalCostUsd * 10000) / 10000, reportedTotalTokens, reportedCallCount,
+        officialRemainingPct, officialResetTime, officialResetInHours,
+        estimatedPoolCapUsd: null, capSource: "none", impliedPoolUsedUsd: null, unattributedCostUsd: null, unattributedPct: null,
+        graceActive, memberCount: activeGroup.seat_count, activeMemberCount: members.length, syncedAt: poolSyncedAt,
       },
       members,
     };
@@ -542,15 +559,20 @@ export function createSupabaseFamilyBridge(
         return true;
       }
       const prev = loadCfg();
-      saveCfg({
+      const nextCfg: SupabaseFamilyLocalConfig = {
         ...(prev && prev.url === rawUrl ? prev : {}),
         url: rawUrl,
         anonKey,
         authProvider: String(body.authProvider ?? prev?.authProvider ?? "").trim(),
         providerLabel: String(body.providerLabel ?? prev?.providerLabel ?? "云端账号").trim() || "云端账号",
         arenaUrl: String(body.arenaUrl ?? prev?.arenaUrl ?? "").trim(),
-        ...(typeof body.arenaOptIn === "boolean" ? { arenaOptIn: body.arenaOptIn } : {}),
-      });
+        ...(typeof body.arenaOptIn === "boolean" ? { arenaOptIn: body.arenaOptIn, ...(body.arenaOptIn ? { arenaRowCreated: false } : {}) } : {}),
+      };
+      saveCfg(nextCfg);
+      if (body.arenaOptIn === true && nextCfg.accessToken && nextCfg.userUid) {
+        const refreshed = await ensureAccessToken(nextCfg);
+        if (refreshed) await syncArenaEntry(refreshed, true, "upsert");
+      }
       const state = await getDashboard({ forceSync: Boolean(body.arenaOptIn) });
       replyJson(200, { ok: true, cloud: state.cloud });
       return true;
@@ -572,12 +594,9 @@ export function createSupabaseFamilyBridge(
       const u = extractUserFromAuthObj(userObj, accessToken);
       const jwt = decodeJwtPayload(accessToken);
       saveCfg({
-        ...cfg,
-        accessToken,
-        refreshToken: refreshToken || cfg.refreshToken,
+        ...cfg, accessToken, refreshToken: refreshToken || cfg.refreshToken,
         expiresAtMs: typeof jwt?.exp === "number" ? jwt.exp * 1000 : Date.now() + 3600_000,
-        userUid: u.uid,
-        userLabel: u.label,
+        userUid: u.uid, userLabel: u.label,
       });
       const state = await getDashboard({ forceSync: true });
       replyJson(200, { ok: true, cloud: state.cloud, dashboard: state.payload || null });
@@ -588,16 +607,12 @@ export function createSupabaseFamilyBridge(
       const cfg = loadCfg();
       if (!cfg) { replyJson(400, { error: "尚未配置云同步地址" }); return true; }
       const body = await readJsonBody(req, 8192);
-      const email = String(body.email || "").trim();
-      const password = String(body.password || "");
-      const signup = Boolean(body.signup);
+      const email = String(body.email || "").trim(), password = String(body.password || "");
       if (!email || password.length < 6) { replyJson(400, { error: "请输入邮箱及至少 6 位密码" }); return true; }
-      const endpoint = signup ? `${cfg.url}/auth/v1/signup` : `${cfg.url}/auth/v1/token?grant_type=password`;
+      const endpoint = body.signup ? `${cfg.url}/auth/v1/signup` : `${cfg.url}/auth/v1/token?grant_type=password`;
       const res = await fetchFn(endpoint, {
-        method: "POST",
-        headers: { apikey: cfg.anonKey, "Content-Type": "application/json" },
-        body: JSON.stringify({ email, password }),
-        signal: AbortSignal.timeout(10_000),
+        method: "POST", headers: { apikey: cfg.anonKey, "Content-Type": "application/json" },
+        body: JSON.stringify({ email, password }), signal: AbortSignal.timeout(10_000),
       });
       const text = await res.text();
       if (!res.ok) { replyJson(res.status, { error: formatErr(res.status, text) }); return true; }
@@ -605,12 +620,8 @@ export function createSupabaseFamilyBridge(
       if (!data.access_token) { replyJson(200, { ok: true, needsConfirm: true, message: "请查收验证邮件后再登录" }); return true; }
       const u = extractUserFromAuthObj(data.user, data.access_token);
       saveCfg({
-        ...cfg,
-        accessToken: data.access_token,
-        refreshToken: data.refresh_token,
-        expiresAtMs: Date.now() + (Number(data.expires_in) || 3600) * 1000,
-        userUid: u.uid,
-        userLabel: u.label,
+        ...cfg, accessToken: data.access_token, refreshToken: data.refresh_token,
+        expiresAtMs: Date.now() + (Number(data.expires_in) || 3600) * 1000, userUid: u.uid, userLabel: u.label,
       });
       const state = await getDashboard({ forceSync: true });
       replyJson(200, { ok: true, cloud: state.cloud, dashboard: state.payload || null });
@@ -623,8 +634,7 @@ export function createSupabaseFamilyBridge(
         saveCfg({ url: cfg.url, anonKey: cfg.anonKey, authProvider: cfg.authProvider, providerLabel: cfg.providerLabel, deviceId: cfg.deviceId, arenaUrl: cfg.arenaUrl });
       }
       clearCloudBudgetSnapshot();
-      lastArenaSyncedAtMs = 0;
-      lastArenaSig = "";
+      lastSyncedAtMs = 0; lastUsageSig = ""; lastArenaSyncedAtMs = 0; lastArenaSig = ""; lastBudgetSig = ""; lastEmptyGroupsAt = 0;
       replyJson(200, { ok: true });
       return true;
     }
@@ -641,10 +651,11 @@ export function createSupabaseFamilyBridge(
       const updated: SupabaseFamilyLocalConfig = { ...cfg, arenaOptIn: optIn, arenaAnonymous: anonymous, arenaAlias: alias };
       saveCfg(updated);
       if (optIn) {
-        const ok = await syncArenaEntry(updated, true);
+        const ok = await syncArenaEntry(updated, true, "upsert");
         if (!ok) { replyJson(502, { error: "同步竞技台失败，请确认数据库已执行最新 schema" }); return true; }
       } else {
         await pgFetch(updated, `mitok_arena_entries?user_uid=eq.${encodeURIComponent(updated.userUid || "")}`, { method: "DELETE" });
+        saveCfg({ ...updated, arenaRowCreated: false });
         lastArenaSyncedAtMs = 0;
         lastArenaSig = "";
       }
@@ -731,6 +742,7 @@ export function createSupabaseFamilyBridge(
       cfg.activeGroupId = undefined;
       saveCfg(cfg);
       clearCloudBudgetSnapshot();
+      lastSyncedAtMs = 0; lastUsageSig = ""; lastBudgetSig = ""; lastEmptyGroupsAt = 0;
       const state = await getDashboard();
       replyJson(200, state.payload || { ok: true, cloud: state.cloud });
       return true;
@@ -760,5 +772,16 @@ export function createSupabaseFamilyBridge(
     return true;
   }
 
-  return { getDashboard, handleCloudHttpRoute };
+  /** 守护进程后台自主低频同步（未开浏览器也能保持榜单/家庭车与 Hook 预算新鲜，无变化时零网络请求） */
+  async function backgroundSync(): Promise<void> {
+    const rawCfg = loadCfg();
+    if (!rawCfg || !rawCfg.accessToken || !rawCfg.userUid) return;
+    if (!rawCfg.arenaOptIn && !rawCfg.activeGroupId) return;
+    const cfg = await ensureAccessToken(rawCfg);
+    if (!cfg || !cfg.userUid) return;
+    if (cfg.arenaOptIn) await syncArenaEntry(cfg, false, "auto");
+    if (cfg.activeGroupId) await syncSelfUsage(cfg, cfg.activeGroupId, false);
+  }
+
+  return { getDashboard, backgroundSync, handleCloudHttpRoute };
 }

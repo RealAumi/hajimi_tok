@@ -371,12 +371,16 @@ export function computeFamilyDashboard({
         ob.ownerFallbackCacheRead += Number(c.cacheReadTokens) || 0;
         if ((Number(c.peakContextUsed) || 0) >= HIGH_CONTEXT_THRESHOLD) ob.ownerFallbackHighCtx += 1;
       }
-      for (const n of nodes) {
-        if (!n || nonOwnerPeerConvIds.has(n.conversationId) || peerOwnedIds.has(n.conversationId)) continue;
-        const ts = Date.parse(n.timestamp || "");
-        if (!Number.isFinite(ts) || ts < startMs || ts >= endMs) continue;
-        if (!matchesModelFilter(n, model)) continue;
-        if (toBjDayKey(ts) === todayKey) ob.ownerFallbackTodayCost += Number(n.estimatedCostUsd) || 0;
+      if (nodes.length === 0 && nonOwnerPeerConvIds.size === 0 && peerOwnedIds.size === 0) {
+        ob.ownerFallbackTodayCost += Number(ownerView?.totals?.todayEstimatedCostUsd) || 0;
+      } else {
+        for (const n of nodes) {
+          if (!n || nonOwnerPeerConvIds.has(n.conversationId) || peerOwnedIds.has(n.conversationId)) continue;
+          const ts = Date.parse(n.timestamp || "");
+          if (!Number.isFinite(ts) || ts < startMs || ts >= endMs) continue;
+          if (!matchesModelFilter(n, model)) continue;
+          if (toBjDayKey(ts) === todayKey) ob.ownerFallbackTodayCost += Number(n.estimatedCostUsd) || 0;
+        }
       }
     }
   }
@@ -552,7 +556,7 @@ export function computeFamilyDashboard({
       graceActive,
       memberCount: members.length,
       activeMemberCount: memberSummaries.filter((m) => m.callCount > 0 || m.deviceCount > 0).length,
-      syncedAt: new Date(nowMs).toISOString(),
+      syncedAt: snap?.syncedAt || snap?.receivedAt || new Date(nowMs).toISOString(),
     },
     members: memberSummaries,
   };

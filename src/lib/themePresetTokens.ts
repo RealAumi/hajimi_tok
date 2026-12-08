@@ -5,8 +5,8 @@
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 
-/** 8 套整站级主题（浅/深双态独立画布色、氛围纹理、卡片材质、圆角几何与 8 色图表色盘） */
-export const THEME_PRESET_TOKENS_CSS = `
+/** Classic 浅/深基础令牌（独立导出供线上竞技台精简样式复用，零主题冗余） */
+export const CLASSIC_THEME_TOKENS_CSS = `
 /* ==========================================================================
    0. 经典原版 (Classic / Default) — 忠实还原原版 Slate 浅灰/深海蓝 + 靛蓝翡翠配色
    ========================================================================== */
@@ -81,6 +81,10 @@ export const THEME_PRESET_TOKENS_CSS = `
   --theme-scrollbar-thumb: rgba(148, 163, 184, 0.25);
   --theme-scrollbar-thumb-hover: rgba(148, 163, 184, 0.44);
 }
+`;
+
+/** 8 套整站级主题（浅/深双态独立画布色、氛围纹理、卡片材质、圆角几何与 8 色图表色盘） */
+export const THEME_PRESET_TOKENS_CSS = `${CLASSIC_THEME_TOKENS_CSS}
 
 /* ==========================================================================
    1. 清灰晴蓝 (Tremor / FinOps Enterprise) — 极净冷灰画布 + 8px 利落圆角 + 1px 细描边 + 晴蓝语义强调

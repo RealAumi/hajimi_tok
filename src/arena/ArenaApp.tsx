@@ -5,9 +5,10 @@
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Check, Copy, ExternalLink, LogIn, Moon, Plus, RefreshCw, Sparkles, Sun, Trophy, Users, Zap } from "lucide-react";
+import { Check, Copy, ExternalLink, LogIn, Moon, Plus, RefreshCw, Sparkles, Sun, Trophy, Users, X, Zap } from "lucide-react";
 import { ARENA_LOGO_SRC, PODIUM_AVATARS } from "virtual:arena-assets";
 import {
+  ARENA_ENTRIES_QUERY,
   buildJoinCommandFromConfig,
   computeArenaBoard,
   consumeOAuthHashIfPresent,
@@ -33,7 +34,6 @@ import {
 import { ArenaFamilyTab } from "@/arena/ArenaFamilyTab";
 import { ArenaLeaderboardTab } from "@/arena/ArenaLeaderboardTab";
 import { Button } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 
 const RETURN_TAB_KEY = "mitok_arena_return_tab_v1";
@@ -73,7 +73,7 @@ export function ArenaApp() {
   const [sortKey, setSortKey] = useState<ArenaSortKey>("tokens");
   const [entries, setEntries] = useState<ArenaRawEntry[]>([]);
   const [groups, setGroups] = useState<OnlineFamilyGroup[]>([]);
-  const [selectedGroupId, setSelectedGroupId] = useState("");
+  const selectedGroupIdRef = useRef("");
   const [familyDetail, setFamilyDetail] = useState<OnlineFamilyDetail | null>(null);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -130,49 +130,83 @@ export function ArenaApp() {
     return () => { cancelled = true; };
   }, [cfg]);
 
-  const refreshAll = useCallback(async (activeSession?: ArenaSession | null, targetGroupId?: string) => {
+  const refreshArena = useCallback(async (activeSession?: ArenaSession | null) => {
+    if (!cfg.url || !cfg.anonKey) return;
+    const rawSession = activeSession === undefined ? session : activeSession;
+    const fresh = rawSession ? await ensureFreshSession(cfg, rawSession) : null;
+    if (rawSession && !fresh) setSession(null);
+    const arenaRows = fresh
+      ? await pgCall<ArenaRawEntry[]>(cfg, fresh, ARENA_ENTRIES_QUERY).catch(() => [])
+      : await pgPublicSelect<ArenaRawEntry[]>(cfg, ARENA_ENTRIES_QUERY).catch(() => []);
+    setEntries(Array.isArray(arenaRows) ? arenaRows : []);
+  }, [cfg, session]);
+
+  const refreshFamily = useCallback(async (activeSession?: ArenaSession | null, targetGroupId?: string) => {
+    if (!cfg.url || !cfg.anonKey) return;
+    const rawSession = activeSession === undefined ? session : activeSession;
+    const fresh = rawSession ? await ensureFreshSession(cfg, rawSession) : null;
+    if (rawSession && !fresh) setSession(null);
+    if (!fresh) {
+      setGroups([]);
+      selectedGroupIdRef.current = "";
+      setFamilyDetail(null);
+      return;
+    }
+    const groupRows = await pgCall<OnlineFamilyGroup[]>(
+      cfg, fresh, "mitok_family_groups?select=id,name,invite_code,seat_count,owner_uid,owner_label&order=created_at.desc"
+    ).catch(() => []);
+    const gList = Array.isArray(groupRows) ? groupRows : [];
+    setGroups(gList);
+    const picked = gList.find((g) => g.id === (targetGroupId ?? selectedGroupIdRef.current)) || gList[0] || null;
+    if (picked) {
+      selectedGroupIdRef.current = picked.id;
+      setFamilyDetail(await fetchOnlineFamilyDetail(cfg, fresh, picked));
+    } else {
+      selectedGroupIdRef.current = "";
+      setFamilyDetail(null);
+    }
+  }, [cfg, session]);
+
+  const refreshAll = useCallback(async (activeSession?: ArenaSession | null, targetGroupId?: string, scope: "current" | "both" = "current") => {
     if (!cfg.url || !cfg.anonKey) return;
     setLoading(true);
     try {
-      const rawSession = activeSession === undefined ? session : activeSession;
-      const fresh = rawSession ? await ensureFreshSession(cfg, rawSession) : null;
-      if (rawSession && !fresh) setSession(null);
-
-      // 榜单竞技台支持免登录直看（仅展示主动 opted_in 的脱敏总值）；家庭车严格要求登录态与 RLS 隔离
-      const arenaRows = fresh
-        ? await pgCall<ArenaRawEntry[]>(cfg, fresh, "mitok_arena_entries?select=*&opted_in=eq.true&order=week_tokens.desc").catch(() => [])
-        : await pgPublicSelect<ArenaRawEntry[]>(cfg, "mitok_arena_entries?select=*&opted_in=eq.true&order=week_tokens.desc").catch(() => []);
-      setEntries(Array.isArray(arenaRows) ? arenaRows : []);
-
-      if (fresh) {
-        const groupRows = await pgCall<OnlineFamilyGroup[]>(
-          cfg, fresh, "mitok_family_groups?select=id,name,invite_code,seat_count,owner_uid,owner_label&order=created_at.desc"
-        ).catch(() => []);
-        const gList = Array.isArray(groupRows) ? groupRows : [];
-        setGroups(gList);
-        const picked = gList.find((g) => g.id === (targetGroupId ?? selectedGroupId)) || gList[0] || null;
-        if (picked) {
-          setSelectedGroupId(picked.id);
-          setFamilyDetail(await fetchOnlineFamilyDetail(cfg, fresh, picked));
-        } else {
-          setSelectedGroupId("");
-          setFamilyDetail(null);
-        }
+      const activeTab = tabRef.current;
+      if (scope === "both") {
+        await Promise.all([refreshArena(activeSession), refreshFamily(activeSession, targetGroupId)]);
+      } else if (activeTab === "family") {
+        await refreshFamily(activeSession, targetGroupId);
       } else {
-        setGroups([]);
-        setSelectedGroupId("");
-        setFamilyDetail(null);
+        await refreshArena(activeSession);
       }
     } catch (err) {
       setNotice({ kind: "err", text: err instanceof Error ? err.message : "加载失败" });
     } finally {
       setLoading(false);
     }
-  }, [cfg, session, selectedGroupId]);
+  }, [cfg, refreshArena, refreshFamily]);
 
+  // 仅按当前所在标签拉取所需数据（消除登录首屏双倍请求与榜单页串行等待家庭车）
   useEffect(() => {
-    if (cfg.url && cfg.anonKey) void refreshAll(session);
-  }, [cfg, session, refreshAll]);
+    if (cfg.url && cfg.anonKey) void refreshAll(session, undefined, "current");
+  }, [cfg, session, tab, refreshAll]);
+
+  // 榜单页开启可见态 60 秒轻量自动刷新，无需手工点刷新即可看到最新排名
+  useEffect(() => {
+    if (!cfg.url || !cfg.anonKey || tab !== "arena") return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void refreshArena();
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, [cfg, tab, refreshArena]);
+
+  // 加入弹窗按 Esc 快捷关闭
+  useEffect(() => {
+    if (!joinOpen) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setJoinOpen(false); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [joinOpen]);
 
   const board = useMemo(
     () => computeArenaBoard(entries, period, sortKey, session?.userUid || ""),
@@ -361,6 +395,7 @@ export function ArenaApp() {
             isLoggedIn={Boolean(session)}
             providerLabel={cfg.providerLabel}
             podiumAvatars={PODIUM_AVATARS}
+            isDark={dark}
             busy={busy}
             onPeriodChange={setPeriod}
             onSortChange={setSortKey}
@@ -390,7 +425,7 @@ export function ArenaApp() {
             groups={groups}
             detail={familyDetail}
             busy={busy}
-            onSelectGroup={(gid) => { setSelectedGroupId(gid); void refreshAll(session, gid); }}
+            onSelectGroup={(gid) => { selectedGroupIdRef.current = gid; void refreshAll(session, gid, "current"); }}
             onCreateGroup={(seatCount) =>
               runAction(async (s) => {
                 await pgCall(cfg, s, "rpc/mitok_create_family_group", { method: "POST", body: { p_name: `${seatCount} 人家庭车`, p_seat_count: seatCount, p_owner_name: s.userLabel } });
@@ -426,53 +461,69 @@ export function ArenaApp() {
         )}
       </main>
 
-      <Dialog open={joinOpen} onOpenChange={setJoinOpen}>
-        <DialogContent className="sm:max-w-lg p-5">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2 pr-8 text-base">
-              <Sparkles className="size-4 text-[var(--theme-accent)]" />
-              加入 Token 榜单竞技台
-            </DialogTitle>
-            <DialogDescription className="text-xs">
-              已装过 GitHub 公开版 MiTok 可直接一键直连，免切分支、免配内网 SSH Key；未安装或版本较旧用下方一条命令即可。
-            </DialogDescription>
-          </DialogHeader>
-
-          <div className="space-y-3">
-            {connectLocalUrl && (
-              <div className="space-y-1.5 rounded-xl border border-[var(--theme-accent-border)] bg-[var(--theme-accent-soft)]/35 p-3">
-                <div className="text-xs font-semibold text-[var(--theme-text)]">方式一：本机已装 MiTok（免命令行 / 0 Token）</div>
-                <Button type="button" size="sm" asChild className="h-9 w-full gap-1.5 text-xs">
-                  <a href={connectLocalUrl} target="_blank" rel="noreferrer">
-                    <Zap className="size-4" />
-                    一键直连本机 MiTok 并上榜
-                    <ExternalLink className="size-3.5 opacity-80" />
-                  </a>
-                </Button>
-                <p className="text-[11px] text-[var(--theme-text-muted)]">
-                  直接跳至本机 <span className="font-mono">127.0.0.1:4318</span> 确认接入并前往 {cfg.providerLabel} 登录，5 秒上榜。
-                </p>
-              </div>
-            )}
-
-            <div className="space-y-2">
-              <div className="text-xs font-semibold text-[var(--theme-text)]">方式二：未安装或需升级（终端 / Agent 一条命令直出）</div>
-              <div className="rounded-xl border border-[var(--theme-border)] bg-[var(--theme-surface-elevated)]/45 p-3 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all text-[var(--theme-text)] select-all">
-                {cfg.joinPrompt}
-              </div>
-
-              <Button type="button" variant="outline" size="sm" onClick={() => void handleCopyPrompt()} className="h-8 w-full gap-1.5 text-xs">
-                {promptCopied ? <Check className="size-3.5 text-emerald-500" /> : <Copy className="size-3.5" />}
-                {promptCopied ? "已复制命令" : "复制命令"}
-              </Button>
+      {joinOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="arena-join-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[2px]"
+          onClick={(e) => { if (e.target === e.currentTarget) setJoinOpen(false); }}
+        >
+          <div className="theme-card relative w-full max-w-lg space-y-4 rounded-2xl border p-5 shadow-xl">
+            <button
+              type="button"
+              aria-label="关闭弹窗"
+              onClick={() => setJoinOpen(false)}
+              className="absolute top-4 right-4 inline-flex size-7 items-center justify-center rounded-lg text-[var(--theme-text-muted)] transition-colors hover:bg-[var(--theme-surface-elevated)] hover:text-[var(--theme-text)]"
+            >
+              <X className="size-4" />
+            </button>
+            <div className="space-y-1 pr-8">
+              <h2 id="arena-join-title" className="flex items-center gap-2 text-base font-semibold text-[var(--theme-text)]">
+                <Sparkles className="size-4 text-[var(--theme-accent)]" />
+                加入 Token 榜单竞技台
+              </h2>
+              <p className="text-xs text-[var(--theme-text-muted)]">
+                已装过 GitHub 公开版 MiTok 可直接一键直连，免切分支、免配内网 SSH Key；未安装或版本较旧用下方一条命令即可。
+              </p>
             </div>
 
-            <div className="rounded-xl border border-[var(--theme-border)] bg-[var(--theme-surface-elevated)]/30 px-3 py-2 text-[11px] leading-relaxed text-[var(--theme-text-muted)]">
-              <strong className="text-[var(--theme-text-secondary)]">隐私承诺：</strong> 仅上报周期脱敏汇总数字（Token、缓存率、TPS），绝不上传对话内容或目录路径；支持自定义匿名花名，随时可下榜。
+            <div className="space-y-3">
+              {connectLocalUrl && (
+                <div className="space-y-1.5 rounded-xl border border-[var(--theme-accent-border)] bg-[var(--theme-accent-soft)]/35 p-3">
+                  <div className="text-xs font-semibold text-[var(--theme-text)]">方式一：本机已装 MiTok（免命令行 / 0 Token）</div>
+                  <Button type="button" size="sm" asChild className="h-9 w-full gap-1.5 text-xs">
+                    <a href={connectLocalUrl} target="_blank" rel="noreferrer">
+                      <Zap className="size-4" />
+                      一键直连本机 MiTok 并上榜
+                      <ExternalLink className="size-3.5 opacity-80" />
+                    </a>
+                  </Button>
+                  <p className="text-[11px] text-[var(--theme-text-muted)]">
+                    直接跳至本机 <span className="font-mono">127.0.0.1:4318</span> 确认接入并前往 {cfg.providerLabel} 登录，5 秒上榜。
+                  </p>
+                </div>
+              )}
+
+              <div className="space-y-2">
+                <div className="text-xs font-semibold text-[var(--theme-text)]">方式二：未安装或需升级（终端 / Agent 一条命令直出）</div>
+                <div className="rounded-xl border border-[var(--theme-border)] bg-[var(--theme-surface-elevated)]/45 p-3 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all text-[var(--theme-text)] select-all">
+                  {cfg.joinPrompt}
+                </div>
+
+                <Button type="button" variant="outline" size="sm" onClick={() => void handleCopyPrompt()} className="h-8 w-full gap-1.5 text-xs">
+                  {promptCopied ? <Check className="size-3.5 text-emerald-500" /> : <Copy className="size-3.5" />}
+                  {promptCopied ? "已复制命令" : "复制命令"}
+                </Button>
+              </div>
+
+              <div className="rounded-xl border border-[var(--theme-border)] bg-[var(--theme-surface-elevated)]/30 px-3 py-2 text-[11px] leading-relaxed text-[var(--theme-text-muted)]">
+                <strong className="text-[var(--theme-text-secondary)]">隐私承诺：</strong> 仅上报周期脱敏汇总数字（Token、缓存率、TPS），绝不上传对话内容或目录路径；支持自定义匿名花名，随时可下榜。
+              </div>
             </div>
           </div>
-        </DialogContent>
-      </Dialog>
+        </div>
+      )}
     </div>
   );
 }

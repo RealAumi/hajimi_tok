@@ -4,7 +4,7 @@
  * Pos: 主看板顶部家庭拼车状态钩子、顶栏入口按钮与极简百分比分摊卡片（src/components/FamilyPoolCard.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
-import { lazy, memo, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   ChevronDown,
@@ -230,19 +230,25 @@ export function useFamilyPoolState(cycle: string, selectedModel: string, active:
     return () => window.clearInterval(timer);
   }, [active, isFamilyActive, queryStr, refresh]);
 
-  return {
+  const openConfig = useCallback(() => setDialogOpen(true), []);
+
+  return useMemo(() => ({
     data,
     setData,
     refresh,
     dialogOpen,
     setDialogOpen,
+    openConfig,
     quickAction,
     pendingConnect,
     connectingArena,
     connectError,
     confirmPendingConnect,
     dismissPendingConnect,
-  };
+  }), [
+    data, refresh, dialogOpen, openConfig, quickAction,
+    pendingConnect, connectingArena, connectError, confirmPendingConnect, dismissPendingConnect,
+  ]);
 }
 
 /** 顶栏右上角紧凑「家庭车」配置入口按钮 */
@@ -282,7 +288,7 @@ export const FamilyHeaderButton = memo(function FamilyHeaderButton({
 });
 
 /** 一站式渲染家庭车分摊卡片、一键直连确认条与按需懒加载配置弹窗 */
-export function FamilyPoolSection({ family }: { family: ReturnType<typeof useFamilyPoolState> }) {
+export const FamilyPoolSection = memo(function FamilyPoolSection({ family }: { family: ReturnType<typeof useFamilyPoolState> }) {
   const pending = family.pendingConnect;
   let pendingHost = "";
   if (pending) {
@@ -317,7 +323,7 @@ export function FamilyPoolSection({ family }: { family: ReturnType<typeof useFam
           </div>
         </section>
       )}
-      <FamilyPoolCard data={family.data} onOpenConfig={() => family.setDialogOpen(true)} onQuickAction={family.quickAction} />
+      <FamilyPoolCard data={family.data} onOpenConfig={family.openConfig} onQuickAction={family.quickAction} />
       {family.dialogOpen && (
         <Suspense fallback={null}>
           <FamilyConfigDialog
@@ -331,7 +337,7 @@ export function FamilyPoolSection({ family }: { family: ReturnType<typeof useFam
       )}
     </>
   );
-}
+});
 
 /** 构造发给拼车成员的一键匿名接入命令 */
 export function buildMemberJoinCommand(remoteUrl: string, token: string, label: string): string {

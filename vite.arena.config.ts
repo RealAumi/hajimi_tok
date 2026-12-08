@@ -9,7 +9,7 @@ import path from "node:path";
 import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
-import { buildVirtualThemeCss } from "./src/lib/themeCss";
+import { buildArenaThemeCss } from "./src/lib/themeCss";
 
 const VIRTUAL_TAILWIND_ID = "virtual:tailwind.css";
 const RESOLVED_VIRTUAL_TAILWIND_ID = "\0virtual:tailwind.css";
@@ -30,18 +30,15 @@ function virtualArenaPlugin(): Plugin {
       return null;
     },
     load(id: string) {
-      if (id === RESOLVED_VIRTUAL_TAILWIND_ID) return buildVirtualThemeCss();
+      if (id === RESOLVED_VIRTUAL_TAILWIND_ID) return buildArenaThemeCss();
       if (id === RESOLVED_VIRTUAL_ASSETS_ID) {
-        // 直接把 public/ 下的 128px 像素 IP 图内联为 Base64，确保单文件 HTML 与任意子路径托管均零断图
-        const assets = {
-          logo: loadPublicPngDataUri("mitok-arena-logo.png"),
-          podium: {
-            1: { light: loadPublicPngDataUri("mitok-logo-3b.png"), dark: loadPublicPngDataUri("mitok-logo-3b-dark.png") },
-            2: { light: loadPublicPngDataUri("mitok-logo-2b.png"), dark: loadPublicPngDataUri("mitok-logo-2b-dark.png") },
-            3: { light: loadPublicPngDataUri("mitok-logo-1_5b.png"), dark: loadPublicPngDataUri("mitok-logo-1_5b-dark.png") },
-          },
+        // 直接把领奖台 128px 像素 IP 图内联为 Base64，logo 复用 <head> 中同一 favicon data URI 避免双份打包
+        const podium = {
+          1: { light: loadPublicPngDataUri("mitok-logo-3b.png"), dark: loadPublicPngDataUri("mitok-logo-3b-dark.png") },
+          2: { light: loadPublicPngDataUri("mitok-logo-2b.png"), dark: loadPublicPngDataUri("mitok-logo-2b-dark.png") },
+          3: { light: loadPublicPngDataUri("mitok-logo-1_5b.png"), dark: loadPublicPngDataUri("mitok-logo-1_5b-dark.png") },
         };
-        return `export const ARENA_LOGO_SRC = ${JSON.stringify(assets.logo)};\nexport const PODIUM_AVATARS = ${JSON.stringify(assets.podium)};\n`;
+        return `export const ARENA_LOGO_SRC = (typeof document !== "undefined" && document.getElementById("mitok-arena-icon")?.getAttribute("href")) || "";\nexport const PODIUM_AVATARS = ${JSON.stringify(podium)};\n`;
       }
       return null;
     },
@@ -49,7 +46,7 @@ function virtualArenaPlugin(): Plugin {
       const iconUri = loadPublicPngDataUri("mitok-arena-logo.png");
       return html.replace(
         "</head>",
-        `    <link rel="icon" type="image/png" href="${iconUri}" />\n  </head>`
+        `    <link id="mitok-arena-icon" rel="icon" type="image/png" href="${iconUri}" />\n  </head>`
       );
     },
     closeBundle() {
@@ -67,6 +64,7 @@ function virtualArenaPlugin(): Plugin {
 
 export default defineConfig({
   base: process.env.PUBLIC_PATH || "./",
+  publicDir: false,
   plugins: [virtualArenaPlugin(), tailwindcss(), react()],
   resolve: {
     alias: {

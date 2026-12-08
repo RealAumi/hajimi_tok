@@ -11,7 +11,7 @@ import path from "node:path";
 import type { ConversationDetail, DataSourceHealth, ModelPriceRate, StepUsageRecord } from "../src/types/telemetry";
 import { calculateStepCost, DEFAULT_MODEL_PRICING, matchModelRate } from "./pricing";
 import { decodeGenMetadata, type ParsedGenMetadata } from "./protobuf";
-import { createPersistentScanCache } from "./scanCache";
+import { createPersistentScanCache, internStepRecords } from "./scanCache";
 import {
   getFileMtimeMs,
   getFileSig,
@@ -234,7 +234,7 @@ export function createTelemetryScanner(
         }
 
         const ownJsonlSteps = inheritedMaxStep >= 0 ? jsonl.steps.filter((s) => s.stepIndex > inheritedMaxStep) : jsonl.steps;
-        const steps = mergeHybridSteps(dbMetas, ownJsonlSteps, fallbackIso, rates), ws = parseWorkspaceUris(sRow?.workspace_uris);
+        const steps = internStepRecords(mergeHybridSteps(dbMetas, ownJsonlSteps, fallbackIso, rates)), ws = parseWorkspaceUris(sRow?.workspace_uris);
         const modelMap = new Map<string, number>(), toolUsageCounts: Record<string, number> = {};
         let inputTokens = 0, cacheReadTokens = 0, outputTokens = 0, thinkingTokens = 0, responseTokens = 0;
         let peakContextUsed = 0, contextLimit = 0, totalLatencyMs = 0, estimatedCostUsd = 0, cacheSavedUsd = 0;

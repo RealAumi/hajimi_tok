@@ -30,6 +30,7 @@ export interface LocalFamilyControllerOptions {
 
 export interface LocalFamilyController {
   getDashboard: (opts?: { cycle?: string; model?: string; forceSync?: boolean }) => Promise<FamilyDashboardPayload>;
+  backgroundSync: () => Promise<void>;
   saveConfig: (body: Record<string, unknown>) => Promise<{ ok: boolean; status: number; payload: unknown }>;
   rotateMemberToken: (memberId: string) => Promise<{ ok: boolean; status: number; payload: unknown }>;
   updateMemberAction: (memberId: string, body: Record<string, unknown>) => Promise<{ ok: boolean; status: number; payload: unknown }>;
@@ -68,24 +69,40 @@ function readEnvValue(filePath: string, key: string): string {
   return "";
 }
 
+const peerFileCache = new Map<string, { sig: string; payload: PeerLedgerPayload }>();
+
 function readLocalPeersState(peersDir: string): { peers: Record<string, PeerLedgerPayload> } {
   const peers: Record<string, PeerLedgerPayload> = {};
   if (!peersDir || !fs.existsSync(peersDir)) return { peers };
+  const seen = new Set<string>();
   try {
     for (const name of fs.readdirSync(peersDir)) {
       if (!name.endsWith(".json") && !name.endsWith(".json.gz")) continue;
+      const fp = path.join(peersDir, name);
+      seen.add(fp);
       try {
-        const raw = fs.readFileSync(path.join(peersDir, name));
+        const st = fs.statSync(fp);
+        const sig = `${st.mtimeMs}:${st.size}`;
+        const hit = peerFileCache.get(fp);
+        if (hit && hit.sig === sig) {
+          peers[hit.payload.peerId] = hit.payload;
+          continue;
+        }
+        const raw = fs.readFileSync(fp);
         const text = name.endsWith(".json.gz") || (raw[0] === 0x1f && raw[1] === 0x8b)
           ? zlib.gunzipSync(raw).toString("utf8")
           : raw.toString("utf8");
         const parsed = JSON.parse(text) as PeerLedgerPayload;
         if (parsed && parsed.peerId && Array.isArray(parsed.accounts)) {
+          peerFileCache.set(fp, { sig, payload: parsed });
           peers[parsed.peerId] = parsed;
         }
       } catch {
         /* 跳过损坏副机文件 */
       }
+    }
+    for (const k of peerFileCache.keys()) {
+      if (k.startsWith(peersDir) && !seen.has(k)) peerFileCache.delete(k);
     }
   } catch {
     /* ignore */
@@ -120,6 +137,8 @@ export function createLocalFamilyController(
   const budgetPath = path.join(configDir, "family-budget.json");
   const peersDir = resolvePeersDir(stateRoot);
   const cloudBridge = createSupabaseFamilyBridge(provider, { configDir, fetchImpl: options.fetchImpl });
+  let lastLocalBudgetSig = "";
+  let lastLocalBudgetWriteAt = 0;
 
   const loadConfig = () => {
     try {
@@ -141,7 +160,14 @@ export function createLocalFamilyController(
   const buildDashboard = (cycle = "7d", model = ""): FamilyDashboardPayload => {
     const cfg = loadConfig();
     const safeCycle = (cycle || "7d") as QuotaCycleMode;
-    const summary = provider.getSummary({ source: "all", cycle: safeCycle, model: model || undefined, nodeLimit: 5000 });
+    const peerState = readLocalPeersState(peersDir);
+    // 无副机账本时今日费用直接复用 totals.todayEstimatedCostUsd，免构建 5000 节点 callTimeline
+    const summary = provider.getSummary({
+      source: "all",
+      cycle: safeCycle,
+      model: model || undefined,
+      nodeLimit: Object.keys(peerState.peers).length > 0 ? 5000 : 0,
+    });
     const calibrations = provider.getCalibrations ? provider.getCalibrations("all") : {};
     const syntheticSnap = {
       syncedAt: summary.health.scannedAt,
@@ -149,7 +175,6 @@ export function createLocalFamilyController(
       calibrations: { all: { calibrations } },
       summaries: { [`all|${safeCycle}|${model}`]: summary },
     };
-    const peerState = readLocalPeersState(peersDir);
     const remoteUrl = detectRemoteUrl();
     const localMemberBudget = readLocalMemberBudget(budgetPath);
     const dashboard = computeFamilyDashboard({
@@ -166,16 +191,23 @@ export function createLocalFamilyController(
       ownerFallbackSummary: summary,
     }) as FamilyDashboardPayload;
 
-    // 单人自用或本地开启车队护栏且非远程成员托管时，自动把本机 owner 预算同步给本地 Hook
+    // 单人自用或本地开启车队护栏且非远程成员托管时，按内容指纹去重同步本机 owner 预算给本地 Hook
     if (dashboard.configured && !isPeerPusherManaged() && safeCycle === "7d" && !model) {
       const owner = (cfg.members || []).find((m: { isOwner?: boolean }) => m.isOwner) || cfg.members?.[0];
       if (owner?.id) {
         const budget = buildMemberBudgetStatus(dashboard, owner.id, remoteUrl);
         if (budget) {
-          try {
-            writeJsonAtomic(budgetPath, { ...budget, source: "local-self" });
-          } catch {
-            /* 不阻断看板查询 */
+          const { updatedAt: _omit, ...stable } = budget;
+          const sig = JSON.stringify(stable);
+          const nowMs = Date.now();
+          if (sig !== lastLocalBudgetSig || nowMs - lastLocalBudgetWriteAt > 15 * 60_000 || !fs.existsSync(budgetPath)) {
+            try {
+              writeJsonAtomic(budgetPath, { ...budget, source: "local-self" });
+              lastLocalBudgetSig = sig;
+              lastLocalBudgetWriteAt = nowMs;
+            } catch {
+              /* 不阻断看板查询 */
+            }
           }
         }
       }
@@ -190,6 +222,7 @@ export function createLocalFamilyController(
       const localDash = buildDashboard(opts?.cycle || "7d", opts?.model || "");
       return { ...localDash, cloud: cloudRes.cloud };
     },
+    backgroundSync: cloudBridge.backgroundSync,
     async saveConfig(body) {
       try {
         const prev = loadConfig();
@@ -244,7 +277,7 @@ export async function handleLocalFamilyHttpRoute(
   url: URL,
   fc: LocalFamilyController,
   readJsonBody: (req: http.IncomingMessage, maxBytes?: number) => Promise<Record<string, unknown>>,
-  replyJson: (statusCode: number, payload: unknown) => void
+  replyJson: (statusCode: number, payload: unknown, enableEtag?: boolean) => void
 ): Promise<boolean> {
   const { pathname } = url;
   if (!pathname.startsWith("/api/family")) return false;
@@ -256,7 +289,7 @@ export async function handleLocalFamilyHttpRoute(
       cycle: url.searchParams.get("cycle")?.trim() || "7d",
       model: url.searchParams.get("model")?.trim() || "",
       forceSync: url.searchParams.get("refresh") === "1",
-    }));
+    }), true);
     return true;
   }
   if (pathname === "/api/family/config" && (req.method === "PUT" || req.method === "POST")) {

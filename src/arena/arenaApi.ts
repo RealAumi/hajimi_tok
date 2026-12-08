@@ -308,30 +308,41 @@ export async function consumeOAuthHashIfPresent(cfg: ArenaClientConfig): Promise
   });
 }
 
+export const ARENA_ENTRIES_QUERY =
+  "mitok_arena_entries?select=user_uid,display_name,is_anonymous,today_date,today_tokens,today_cost_usd,week_tokens,week_cost_usd,week_call_count,week_cache_hit_rate,week_avg_tps,lifetime_tokens,lifetime_cache_hit_rate,lifetime_avg_tps,synced_at&opted_in=eq.true&order=week_tokens.desc&limit=200";
+
+let inFlightSessionRefresh: Promise<ArenaSession | null> | null = null;
+
 export async function ensureFreshSession(cfg: ArenaClientConfig, session: ArenaSession | null): Promise<ArenaSession | null> {
   if (!session) return null;
   if (!session.expiresAtMs || session.expiresAtMs - Date.now() > 120_000) return session;
   if (!session.refreshToken) { clearStoredSession(); return null; }
-  try {
-    const res = await fetch(`${cfg.url}/auth/v1/token?grant_type=refresh_token`, {
-      method: "POST",
-      headers: { apikey: cfg.anonKey, "Content-Type": "application/json" },
-      body: JSON.stringify({ refresh_token: session.refreshToken }),
-    });
-    if (!res.ok) { clearStoredSession(); return null; }
-    const data = (await res.json()) as { access_token?: string; refresh_token?: string; expires_in?: number; user?: Record<string, unknown> };
-    if (!data.access_token) { clearStoredSession(); return null; }
-    const u = extractUser(data.user, data.access_token);
-    return saveSession({
-      accessToken: data.access_token,
-      refreshToken: data.refresh_token || session.refreshToken,
-      expiresAtMs: Date.now() + (Number(data.expires_in) || 3600) * 1000,
-      userUid: u.uid || session.userUid,
-      userLabel: u.label || session.userLabel,
-    });
-  } catch {
-    return null;
-  }
+  if (inFlightSessionRefresh) return inFlightSessionRefresh;
+  inFlightSessionRefresh = (async () => {
+    try {
+      const res = await fetch(`${cfg.url}/auth/v1/token?grant_type=refresh_token`, {
+        method: "POST",
+        headers: { apikey: cfg.anonKey, "Content-Type": "application/json" },
+        body: JSON.stringify({ refresh_token: session.refreshToken }),
+      });
+      if (!res.ok) { clearStoredSession(); return null; }
+      const data = (await res.json()) as { access_token?: string; refresh_token?: string; expires_in?: number; user?: Record<string, unknown> };
+      if (!data.access_token) { clearStoredSession(); return null; }
+      const u = extractUser(data.user, data.access_token);
+      return saveSession({
+        accessToken: data.access_token,
+        refreshToken: data.refresh_token || session.refreshToken,
+        expiresAtMs: Date.now() + (Number(data.expires_in) || 3600) * 1000,
+        userUid: u.uid || session.userUid,
+        userLabel: u.label || session.userLabel,
+      });
+    } catch {
+      return null;
+    } finally {
+      inFlightSessionRefresh = null;
+    }
+  })();
+  return inFlightSessionRefresh;
 }
 
 export async function emailPasswordAuth(cfg: ArenaClientConfig, email: string, password: string, signup: boolean): Promise<{ session?: ArenaSession; message?: string }> {
