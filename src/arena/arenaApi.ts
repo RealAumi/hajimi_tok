@@ -309,7 +309,7 @@ export async function consumeOAuthHashIfPresent(cfg: ArenaClientConfig): Promise
 }
 
 export const ARENA_ENTRIES_QUERY =
-  "mitok_arena_entries?select=user_uid,display_name,is_anonymous,today_date,today_tokens,today_cost_usd,week_tokens,week_cost_usd,week_call_count,week_cache_hit_rate,week_avg_tps,lifetime_tokens,lifetime_cache_hit_rate,lifetime_avg_tps,synced_at&opted_in=eq.true&order=week_tokens.desc&limit=200";
+  "mitok_arena_entries?select=user_uid,display_name,is_anonymous,opted_in,today_date,today_tokens,today_cost_usd,week_tokens,week_cost_usd,week_call_count,week_cache_hit_rate,week_avg_tps,lifetime_tokens,lifetime_cache_hit_rate,lifetime_avg_tps,synced_at&opted_in=eq.true&order=week_tokens.desc&limit=200";
 
 let inFlightSessionRefresh: Promise<ArenaSession | null> | null = null;
 
@@ -422,7 +422,7 @@ export function computeArenaBoard(
   selfUid: string,
   todayDate = localTodayDateKey()
 ): ArenaBoardModel {
-  const opted = entries.filter((e) => e.opted_in);
+  const opted = entries.filter((e) => e.opted_in !== false);
   const rawRows = opted.map((e) => {
     const isTodayFresh = e.today_date === todayDate;
     const tokens =

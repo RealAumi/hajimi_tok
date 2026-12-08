@@ -15,6 +15,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import { createTelemetryHttpServer } from "../server/app";
 import { createLocalFamilyController } from "../server/familyLocal";
 import {
+  ARENA_ENTRIES_QUERY,
   buildArenaTabUrl,
   buildJoinCommandFromConfig,
   computeArenaBoard,
@@ -658,6 +659,8 @@ describe("Generic Supabase/PostgREST family cloud sync bridge", () => {
     expect(joinCmd).toContain("https://github.com/ledondev520/hajimi_tok.git");
     expect(joinCmd).toContain("scripts/join-arena.mjs --bootstrap --join");
     expect(joinCmd).toContain("https://mirror.example.com/mitok.git");
+    expect(ARENA_ENTRIES_QUERY).toContain("opted_in");
+    expect(ARENA_ENTRIES_QUERY).toContain("limit=200");
   });
 
   it("supports /api/family ETag 304, preserves online Arena edits/opt-out in backgroundSync, and sources today_tokens from sumAll", async () => {

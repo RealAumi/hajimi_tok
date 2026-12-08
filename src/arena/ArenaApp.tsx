@@ -125,7 +125,11 @@ export function ArenaApp() {
         return;
       }
       const fresh = await ensureFreshSession(cfg, loadStoredSession());
-      if (!cancelled) setSession(fresh);
+      if (!cancelled) {
+        setSession((prev) =>
+          prev && fresh && prev.accessToken === fresh.accessToken && prev.userUid === fresh.userUid ? prev : fresh
+        );
+      }
     })();
     return () => { cancelled = true; };
   }, [cfg]);
