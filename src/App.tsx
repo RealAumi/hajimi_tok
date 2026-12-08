@@ -21,7 +21,8 @@ import {
 import { buildModelShortcuts, type ModelShortcutItem } from "@/lib/models";
 export { buildModelShortcuts, type ModelShortcutItem };
 import { bindPageResumeLifecycle, fetchWithRetry, isSilentFetchAbort } from "@/lib/resilientFetch";
-import { buildSummaryQueryString, clearPersistentSummaryCache, consumeBootSummaryFetch, createSummaryViewCache, isLoopbackOrigin, isSealedHistoricalCycle, pickPrefetchHistoryCycles, readBootSummarySnapshot, resolveCycleSelectLabels, writeBootSummarySnapshot, writePersistentSummary } from "@/lib/summaryCache";
+import { buildSummaryQueryString, clearPersistentSummaryCache, consumeBootSummaryFetch, consumeInlineSummary, createSummaryViewCache, CYCLE_STORAGE_KEY, isLoopbackOrigin, isSealedHistoricalCycle, pickPrefetchHistoryCycles, readInitialBootSummary, resolveCycleSelectLabels, resolveInitialCycle, syncViewPrefCookie, writeBootSummarySnapshot, writePersistentSummary } from "@/lib/summaryCache";
+import { groupByMainConversation } from "@/lib/conversationGroups";
 import { useDashboardAvatarMilestone } from "@/lib/avatarMilestones";
 import { useThemeState } from "@/lib/theme";
 import { BrandLogo } from "@/components/BrandLogo";
@@ -29,10 +30,6 @@ import { CacheHitRateCard } from "@/components/CacheHitRateCard";
 import { DailyUsageCard } from "@/components/DailyUsageCard";
 import { KpiCards } from "@/components/KpiCards";
 import { ModelCallChart, type NodeWindowKey } from "@/components/ModelCallChart";
-import {
-  ConversationExplorer,
-  groupByMainConversation,
-} from "@/components/ConversationExplorer";
 import { CompactHookIndicator } from "@/components/CompactHookIndicator";
 import { FamilyHeaderButton, FamilyPoolSection, useFamilyPoolState } from "@/components/FamilyPoolCard";
 import { GithubRepoButton } from "@/components/GithubRepoButton";
@@ -41,6 +38,7 @@ import { ThemeSwitcher } from "@/components/ThemeSwitcher";
 
 const loadDetailDialog = () => import("@/components/ConversationDetailDialog");
 const loadResetCalendar = () => import("@/components/ResetCalendarPage");
+const ConversationExplorer = lazy(() => import("@/components/ConversationExplorer").then((m) => ({ default: m.ConversationExplorer })));
 const ConversationDetailDialog = lazy(() => loadDetailDialog().then((m) => ({ default: m.ConversationDetailDialog })));
 const ResetCalendarPage = lazy(() => loadResetCalendar().then((m) => ({ default: m.ResetCalendarPage })));
 import { Badge } from "@/components/ui/badge";
@@ -48,26 +46,6 @@ import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
-
-const CYCLE_STORAGE_KEY = "agy_quota_cycle_v2"; // 本地持久化配额周期选择偏好的键名（默认 7d 周周期）
-const VALID_CYCLE_SET = new Set<QuotaCycleMode>(["7d", "prev-7d", "all"]); // 固定枚举周期集合
-const WINDOW_CYCLE_RE = /^window:\d+:\d+$/; // 任意历史 7 天周期窗口标识正则
-
-/**
- * 职责：读取初始配额周期模式，默认选中「当前 7d 周周期」。
- * 返回值：QuotaCycleMode 枚举值。
- */
-function resolveInitialCycle(): QuotaCycleMode {
-  // 0. 优先读取 localStorage，未设置或非法时默认返回 "7d"
-  try {
-    const saved = window.localStorage.getItem(CYCLE_STORAGE_KEY);
-    return saved && (VALID_CYCLE_SET.has(saved as QuotaCycleMode) || WINDOW_CYCLE_RE.test(saved))
-      ? (saved as QuotaCycleMode)
-      : "7d";
-  } catch {
-    return "7d";
-  }
-}
 
 /**
  * 职责：渲染高密度紧凑版 AntiGravity 会话 Token 统计主视图。
@@ -121,10 +99,13 @@ export function App() {
   const [selectedModel, setSelectedModel] = useState<string>(initSelectedModel);
   const [appliedModel, setAppliedModel] = useState<string>(initSelectedModel);
   const theme = useThemeState();
-  // 首屏秒开快照（SWR）：先瞬显本地缓存的上次视图，无损快照携带 ETag 供启动 304 复验与后续轮询携带 If-None-Match
+  // 首屏秒开快照（SWR）：优先命中服务端 GET / 内联 JSON，否则瞬显本地缓存的上次视图（无损快照携带 ETag 供 304 复验）
   const bootSnapshot = useMemo(() => {
-    const expectedKey = `${initViewPrefs.selectedSource ?? "all"}|${resolveInitialCycle()}|${initViewPrefs.selectedWorkspace ?? ""}|${initSelectedModel}`;
-    return readBootSummarySnapshot(expectedKey);
+    const src = initViewPrefs.selectedSource ?? "all";
+    const cyc = resolveInitialCycle();
+    const ws = initViewPrefs.selectedWorkspace ?? "";
+    const nl = initViewPrefs.chartWindow === "150" ? "150" : initViewPrefs.chartWindow === "all" ? "" : "60";
+    return readInitialBootSummary(`${src}|${cyc}|${ws}|${initSelectedModel}`, buildSummaryQueryString({ source: src, cycle: cyc, workspace: ws, model: initSelectedModel, nodeLimit: nl }));
   }, [initViewPrefs, initSelectedModel]);
   const [summary, setSummary] = useState<DashboardSummaryPayload | null>(bootSnapshot?.data ?? null);
   const summaryRef = useRef<DashboardSummaryPayload | null>(bootSnapshot?.data ?? null);
@@ -195,7 +176,8 @@ export function App() {
       selectedWorkspace,
       chartWindow,
     });
-  }, [selectedSource, selectedModel, selectedWorkspace, chartWindow]);
+    syncViewPrefCookie({ source: selectedSource, cycle, workspace: selectedWorkspace, model: selectedModel, nodeLimit: nodeLimitParam });
+  }, [selectedSource, selectedModel, selectedWorkspace, chartWindow, cycle, nodeLimitParam]);
 
   const applyViewData = useCallback(
     (data: DashboardSummaryPayload, syncSource = false) => {
@@ -269,6 +251,17 @@ export function App() {
           nodeLimit: nodeLimitParam,
           refresh: forceRefresh,
         });
+        const inline = !forceRefresh ? consumeInlineSummary(qs) : null;
+        if (inline?.fresh) {
+          cache.put(cacheKey, inline.data, inline.etag);
+          const resolvedSource = applyViewData(inline.data, true);
+          if (!selectedPeer) {
+            const bootKeep = chartWindowRef.current === "60" ? 60 : chartWindowRef.current === "150" ? 150 : 300;
+            window.setTimeout(() => writeBootSummarySnapshot(`${resolvedSource}|${cycle}|${selectedWorkspace}|${selectedModel}`, inline.data, bootKeep, inline.etag), 0);
+          }
+          setError(null);
+          return;
+        }
         const boot = !forceRefresh ? consumeBootSummaryFetch(qs) : null;
         let bootRes: Response | null = null;
         if (boot) {
@@ -752,10 +745,12 @@ export function App() {
                 />
               </div>
               <div id="main-conversations" className="scroll-mt-24">
-                <ConversationExplorer
-                  conversations={summary.conversations} selectedWorkspace={selectedWorkspace} onWorkspaceChange={setSelectedWorkspace}
-                  selectedModel={selectedModel} onModelChange={setSelectedModel} onInspectConversation={handleInspectConversation}
-                />
+                <Suspense fallback={<div className="h-48 animate-pulse rounded-xl border border-[var(--theme-border)] bg-[var(--theme-surface-solid)]/60" />}>
+                  <ConversationExplorer
+                    conversations={summary.conversations} selectedWorkspace={selectedWorkspace} onWorkspaceChange={setSelectedWorkspace}
+                    selectedModel={selectedModel} onModelChange={setSelectedModel} onInspectConversation={handleInspectConversation}
+                  />
+                </Suspense>
               </div>
             </div>
           ) : null}

@@ -12,7 +12,7 @@ import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { buildEmptyPeerViewShell, createPeerLedgerStore, findPeerConversationDetail, handlePeerLedgerRoute, mergePeerLedgersIntoSources, mergePeerLedgersIntoSummary } from "./peerMerge.mjs";
 import { createAuthLimiter, createWriteQueue, decodeJsonBody, encodeStorageJson, fetchGcsGeneration, gunzipSafe, parseCookies, readBody, readGcsObject, safeDecodeSegment, writeDiskAtomic, writeGcsObject } from "./peerStore.mjs";
-import { applyDeltaSnapshot, applySyncLabel, buildPeerScopedViewShell, buildRemotePeerSyncStatuses, buildSyntheticConversationDetail, filterSummaryInMemory, finalizePeerScopedView, formatBeijingTime, parseSealedWindowBounds, resolveSummaryViewKey, slimSummaryForWire, stampFullViewRevs } from "./snapshotOps.mjs";
+import { applyDeltaSnapshot, applySyncLabel, buildInlineBootHtml, buildPeerScopedViewShell, buildRemotePeerSyncStatuses, buildSummaryQueryStringServer, buildSyntheticConversationDetail, filterSummaryInMemory, finalizePeerScopedView, formatBeijingTime, optimizeAppHtml, parseSealedWindowBounds, parseViewCookie, resolveSummaryViewKey, sendCompressedHtml, slimSummaryForWire, stampFullViewRevs } from "./snapshotOps.mjs";
 import { createFamilyStore, handleFamilyRoute } from "./familyStore.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -47,13 +47,14 @@ const PWA_HEAD_INJECT = `    <meta name="robots" content="noindex, nofollow" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta id="mitok-status-bar" name="apple-mobile-web-app-status-bar-style" content="default" />
     <meta name="apple-mobile-web-app-title" content="MiTok" />
-    <link rel="manifest" href="/manifest.json" />`;
+    <link rel="manifest" href="/manifest.json" crossorigin="use-credentials" />`;
 
 const SW_BOOT_SCRIPT = `<script>(function(){if("serviceWorker"in navigator){navigator.serviceWorker.register("/sw.js",{updateViaCache:"none"}).catch(function(){});}var f=window.fetch;if(typeof f==="function"){window.fetch=function(){return f.apply(this,arguments).then(function(r){if(r&&r.status===401&&"caches"in window){caches.keys().then(function(ks){ks.forEach(function(k){if(k.indexOf("mitok-shell-")===0||k.indexOf("mitok-history-")===0)caches.delete(k);});}).catch(function(){});}return r;});};}})();</script>`;
 
-const APP_HTML_HEAD = RAW_DIST_HTML.includes("<title>MiTok</title>")
-  ? RAW_DIST_HTML.replace("<title>MiTok</title>", `<title>MiTok</title>\n${PWA_HEAD_INJECT}`)
-  : RAW_DIST_HTML.replace("</head>", `${PWA_HEAD_INJECT}\n  </head>`);
+const OPTIMIZED_DIST_HTML = optimizeAppHtml(RAW_DIST_HTML, DIST_DIR);
+const APP_HTML_HEAD = OPTIMIZED_DIST_HTML.includes("<title>MiTok</title>")
+  ? OPTIMIZED_DIST_HTML.replace("<title>MiTok</title>", `<title>MiTok</title>\n${PWA_HEAD_INJECT}`)
+  : OPTIMIZED_DIST_HTML.replace("</head>", `${PWA_HEAD_INJECT}\n  </head>`);
 const APP_HTML = SW_JS && APP_HTML_HEAD.includes("</body>")
   ? APP_HTML_HEAD.replace("</body>", `${SW_BOOT_SCRIPT}\n  </body>`)
   : APP_HTML_HEAD;
@@ -217,7 +218,7 @@ function sendCachedSummary(res, key, bypass, computeFn, req, extraHeaders) {
     const val = computeFn();
     if (!val) return false;
     const body = JSON.stringify(val);
-    entry = { body, gz: body.length >= 4096 ? zlib.gzipSync(body, { level: 3 }) : null };
+    entry = { body, gz: body.length >= 4096 ? zlib.gzipSync(body, { level: 3 }) : null, totals: val.totals || null };
     if (summaryRespCache.size >= 128) summaryRespCache.delete(summaryRespCache.keys().next().value);
     summaryRespCache.set(key, entry);
   }
@@ -288,7 +289,7 @@ async function prewarmHotViews(snap) {
         const payload = computeSummaryPayload(snap, peerState, { ...params, matchedKey: plan.matchedKey });
         if (!payload) continue;
         const body = JSON.stringify(payload);
-        const entry = { body, gz: body.length >= 4096 ? zlib.gzipSync(body, { level: 3 }) : null };
+        const entry = { body, gz: body.length >= 4096 ? zlib.gzipSync(body, { level: 3 }) : null, totals: payload.totals || null };
         if (summaryRespCache.size >= 128) summaryRespCache.delete(summaryRespCache.keys().next().value);
         summaryRespCache.set(plan.etagKey, entry);
       }
@@ -296,9 +297,41 @@ async function prewarmHotViews(snap) {
   } catch { /* 预热失败不阻塞推送主流程 */ }
 }
 
-function sendHtml(res, status, html, extraHeaders = {}) {
-  res.writeHead(status, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", ...extraHeaders });
-  res.end(html);
+const htmlRespCache = new Map();
+const sendHtml = (res, status, html, extraHeaders = {}, req = null, cacheKey = "") =>
+  sendCompressedHtml(res, status, html, extraHeaders, req, htmlRespCache, cacheKey);
+
+/** 构造带预热首屏 JSON 与零 JS 真数值 KPI 预览的 1-RTT 主页 HTML（仅在内存态就绪时内联，绝不阻塞等待冷盘） */
+async function buildAppHtmlForRequest(req) {
+  try {
+    if (!snapshotCache?.summaries || typeof peerStore.isReady !== "function" || !peerStore.isReady()) {
+      return { html: APP_HTML, cacheKey: `base:${BUILD_ID}` };
+    }
+    const peerState = await peerStore.get(false, true);
+    const pref = parseViewCookie(parseCookies(req).mitok_v);
+    const params = {
+      sourceParam: pref.sourceParam, peerParam: "", cycle: pref.cycle, model: pref.model,
+      workspace: pref.workspace, search: "", includeArchived: true,
+      nodeLimit: pref.nodeLimit, rawLimit: pref.rawLimit, isSealedHistory: parseSealedWindowBounds(pref.cycle).isSealed,
+    };
+    const plan = resolveSummaryCachePlan(snapshotCache, peerState, params);
+    if (!plan) return { html: APP_HTML, cacheKey: `base:${BUILD_ID}` };
+    const htmlKey = `app:${BUILD_ID}:${plan.etagKey}`;
+    if (htmlRespCache.has(htmlKey)) return { html: "", cacheKey: htmlKey };
+    let entry = summaryRespCache.get(plan.etagKey);
+    if (!entry) {
+      const val = computeSummaryPayload(snapshotCache, peerState, { ...params, matchedKey: plan.matchedKey });
+      if (!val) return { html: APP_HTML, cacheKey: `base:${BUILD_ID}` };
+      const body = JSON.stringify(val);
+      entry = { body, gz: body.length >= 4096 ? zlib.gzipSync(body, { level: 3 }) : null, totals: val.totals || null };
+      if (summaryRespCache.size >= 128) summaryRespCache.delete(summaryRespCache.keys().next().value);
+      summaryRespCache.set(plan.etagKey, entry);
+    }
+    const qs = buildSummaryQueryStringServer(params);
+    return { html: buildInlineBootHtml(APP_HTML, { qs, etag: plan.etag, bodyJson: entry.body, totals: entry.totals }), cacheKey: htmlKey };
+  } catch {
+    return { html: APP_HTML, cacheKey: `base:${BUILD_ID}` };
+  }
 }
 
 const COMPRESSIBLE_EXTS = new Set([".js", ".mjs", ".css", ".svg", ".json"]);
@@ -534,12 +567,17 @@ const server = http.createServer(async (req, res) => {
 
     if (!isAuthed(req)) {
       if (pathname.startsWith("/api/")) sendJson(res, 401, { error: "Unauthorized" });
-      else sendHtml(res, 200, LOGIN_HTML);
+      else sendHtml(res, 200, LOGIN_HTML, {}, req, "login");
       return;
     }
 
     if ((pathname === "/" || pathname === "/calendar") && req.method === "GET") {
-      sendHtml(res, 200, APP_HTML, { "X-Mitok-App": "1" });
+      if (pathname === "/") {
+        const built = await buildAppHtmlForRequest(req);
+        sendHtml(res, 200, built.html, { "X-Mitok-App": "1", "X-Hamiji-Build": BUILD_ID }, req, built.cacheKey);
+      } else {
+        sendHtml(res, 200, APP_HTML, { "X-Mitok-App": "1", "X-Hamiji-Build": BUILD_ID }, req, `base:${BUILD_ID}`);
+      }
       return;
     }
 
@@ -709,5 +747,5 @@ server.headersTimeout = 66_000;
 server.listen(PORT, HOST, () => {
   const mode = GCS_BUCKET ? `gcs://${GCS_BUCKET}/${GCS_OBJECT}` : `disk:${SNAPSHOT_FILE}`;
   console.log(`[mitok-remote] listening on http://${HOST}:${PORT} (${mode})`);
-  if (!GCS_BUCKET) { void getSnapshot(false); void peerStore.get(false); void familyStore.get(false); }
+  void Promise.all([getSnapshot(false), peerStore.get(false), familyStore.get(false)]).then(([snap]) => prewarmHotViews(snap)).catch(() => {});
 });

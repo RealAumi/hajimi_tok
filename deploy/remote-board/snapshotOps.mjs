@@ -1,10 +1,13 @@
 /**
- * Input: Node 22 内置 crypto、主快照视图对象、增量补丁 payload、副机账本状态、筛选参数与目标会话 ID。
- * Output: 导出 formatBeijingTime、applyViewPatch、applyDeltaSnapshot、applySyncLabel、stampFullViewRevs、parseSealedWindowBounds、resolveSummaryViewKey、getPeerConvIndex、buildPeerScopedViewShell、finalizePeerScopedView、filterSummaryInMemory、slimSummaryForWire、buildRemotePeerSyncStatuses 与 buildSyntheticConversationDetail。
- * Pos: 远程只读镜像的纯函数快照增量合并、单视图指纹、副机步时间戳预索引、单副机视图壳构造、内存筛选、副机健康状态汇总与合成详情模块（deploy/remote-board/snapshotOps.mjs）。
+ * Input: Node 22 内置 crypto/fs/path/zlib、主快照视图对象、增量补丁 payload、副机账本状态、筛选参数与目标会话 ID。
+ * Output: 导出 formatBeijingTime、applyViewPatch、applyDeltaSnapshot、applySyncLabel、stampFullViewRevs、parseSealedWindowBounds、resolveSummaryViewKey、getPeerConvIndex、buildPeerScopedViewShell、finalizePeerScopedView、filterSummaryInMemory、slimSummaryForWire、parseViewCookie、buildSummaryQueryStringServer、optimizeAppHtml、buildInlineBootHtml、sendCompressedHtml、buildRemotePeerSyncStatuses 与 buildSyntheticConversationDetail。
+ * Pos: 远程只读镜像的纯函数快照增量合并、单视图指纹、副机步时间戳预索引、单副机视图壳构造、内存筛选、1-RTT HTML 内联压缩直出、副机健康状态汇总与合成详情模块（deploy/remote-board/snapshotOps.mjs）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import zlib from "node:zlib";
 
 const SEALED_WINDOW_RE = /^window:(\d+):(\d+)$/;
 const SEALED_GRACE_MS = 5 * 60_000;
@@ -434,4 +437,137 @@ export function buildRemotePeerSyncStatuses(peerState, nowMs = Date.now()) {
       };
     })
     .sort((a, b) => a.peerId.localeCompare(b.peerId));
+}
+
+const VALID_COOKIE_CYCLES = new Set(["7d", "prev-7d", "all"]);
+const WINDOW_COOKIE_RE = /^window:\d+:\d+$/;
+
+function safeDecodeCookiePart(raw) {
+  try { return decodeURIComponent(String(raw || "")).trim().slice(0, 128); } catch { return ""; }
+}
+
+/** 解析客户端一方视图偏好 Cookie（mitok_v=source|cycle|workspace|model|nodeLimit），供 GET / 精准内联预热首屏 JSON */
+export function parseViewCookie(rawCookieVal) {
+  const parts = String(rawCookieVal || "").split("|");
+  const sourceParam = safeDecodeCookiePart(parts[0]) || "all";
+  const rawCycle = safeDecodeCookiePart(parts[1]);
+  const cycle = VALID_COOKIE_CYCLES.has(rawCycle) || WINDOW_COOKIE_RE.test(rawCycle) ? rawCycle : "7d";
+  const workspace = safeDecodeCookiePart(parts[2]);
+  const rawModel = safeDecodeCookiePart(parts[3]);
+  const model = rawModel === "orchestrator" ? "" : rawModel;
+  const lim = safeDecodeCookiePart(parts[4]);
+  const rawLimit = lim === "150" ? "150" : lim === "all" || lim === "" && parts.length >= 5 ? "" : "60";
+  const nodeLimit = rawLimit ? Number(rawLimit) : NaN;
+  return { sourceParam, cycle, workspace, model, rawLimit, nodeLimit };
+}
+
+/** 与前端 buildSummaryQueryString 100% 同序构造 /api/summary 查询串 */
+export function buildSummaryQueryStringServer({ sourceParam, cycle, workspace, model, rawLimit }) {
+  const params = new URLSearchParams();
+  if (sourceParam) params.set("source", sourceParam);
+  params.set("cycle", cycle || "7d");
+  if (workspace) params.set("workspace", workspace);
+  if (model) params.set("model", model);
+  if (rawLimit) params.set("nodeLimit", rawLimit);
+  return params.toString();
+}
+
+function escapeJsonForScript(jsonStr) {
+  return String(jsonStr || "null")
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e")
+    .replace(/&/g, "\\u0026")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
+}
+
+function fmtCompactTok(n) {
+  const v = Number(n) || 0;
+  if (v >= 1e9) return `${(v / 1e9).toFixed(2)}B`;
+  if (v >= 1e6) return `${(v / 1e6).toFixed(2)}M`;
+  if (v >= 1e3) return `${(v / 1e3).toFixed(1)}K`;
+  return String(Math.round(v));
+}
+
+function fmtCompactUsd(n) {
+  const v = Number(n) || 0;
+  return `$${v >= 100 ? v.toFixed(2) : v.toFixed(2)}`;
+}
+
+/** 剥离同源 /assets/* 上的 crossorigin（避免 Safari 为匿名连接重做跨洋第二次 TLS 握手）并内联主 CSS 消除样式外链 RTT */
+export function optimizeAppHtml(rawHtml, distDir) {
+  let out = rawHtml.replace(/(<(?:script|link)\b[^>]*?)\s+crossorigin(?:="[^"]*")?([^>]*?\b(?:src|href)="\/assets\/[^>]*>)/gi, "$1$2");
+  out = out.replace(/<link\b[^>]*rel="stylesheet"[^>]*href="(\/assets\/index-[^"]+\.css)"[^>]*>/i, (full, href) => {
+    try {
+      const abs = path.resolve(distDir, href.replace(/^\/+/, ""));
+      if (!abs.startsWith(distDir + path.sep)) return full;
+      const css = fs.readFileSync(abs, "utf8");
+      if (css.length > 262_144) return full;
+      return `<style>${css.replace(/<\/style/gi, "<\\/style")}</style>`;
+    } catch {
+      return full;
+    }
+  });
+  return out;
+}
+
+/** 按客户端 Accept-Encoding 以 Brotli/Gzip 压缩并缓存 HTML 响应，避免大内联 HTML 未压缩跨洋传输 */
+export function sendCompressedHtml(res, status, html, extraHeaders = {}, req = null, htmlCache = null, cacheKey = "") {
+  const baseHeaders = { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", ...extraHeaders };
+  const ae = String(req?.headers?.["accept-encoding"] || "");
+  const wantBr = /\bbr\b/i.test(ae);
+  const wantGz = !wantBr && /\bgzip\b/i.test(ae);
+  if (htmlCache && cacheKey) {
+    let hit = htmlCache.get(cacheKey);
+    if (!hit) {
+      hit = { raw: Buffer.from(html, "utf8"), br: null, gz: null };
+      if (htmlCache.size >= 24) htmlCache.delete(htmlCache.keys().next().value);
+      htmlCache.set(cacheKey, hit);
+    }
+    if (wantBr) {
+      if (!hit.br) hit.br = zlib.brotliCompressSync(hit.raw, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } });
+      res.writeHead(status, { ...baseHeaders, "Content-Encoding": "br", Vary: "Accept-Encoding", "Content-Length": String(hit.br.length) });
+      res.end(hit.br);
+      return;
+    }
+    if (wantGz) {
+      if (!hit.gz) hit.gz = zlib.gzipSync(hit.raw, { level: 4 });
+      res.writeHead(status, { ...baseHeaders, "Content-Encoding": "gzip", Vary: "Accept-Encoding", "Content-Length": String(hit.gz.length) });
+      res.end(hit.gz);
+      return;
+    }
+    res.writeHead(status, { ...baseHeaders, Vary: "Accept-Encoding", "Content-Length": String(hit.raw.length) });
+    res.end(hit.raw);
+    return;
+  }
+  const raw = Buffer.from(html, "utf8");
+  if (wantBr && raw.length >= 1024) {
+    const br = zlib.brotliCompressSync(raw, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } });
+    res.writeHead(status, { ...baseHeaders, "Content-Encoding": "br", Vary: "Accept-Encoding", "Content-Length": String(br.length) });
+    res.end(br);
+    return;
+  }
+  if (wantGz && raw.length >= 1024) {
+    const gz = zlib.gzipSync(raw, { level: 4 });
+    res.writeHead(status, { ...baseHeaders, "Content-Encoding": "gzip", Vary: "Accept-Encoding", "Content-Length": String(gz.length) });
+    res.end(gz);
+    return;
+  }
+  res.writeHead(status, { ...baseHeaders, "Content-Length": String(raw.length) });
+  res.end(raw);
+}
+
+/** 将首屏预热 JSON 与零 JS 真数值 KPI 预览注入 GET / HTML，实现 1-RTT 极速首屏直出（严格转义防脚本注入） */
+export function buildInlineBootHtml(baseHtml, { qs, etag, bodyJson, totals }) {
+  if (!baseHtml || !bodyJson) return baseHtml;
+  const inlineScript = `<script id="mitok-inline-data">window.__mitokInlineSummary={"qs":${escapeJsonForScript(JSON.stringify(qs))},"etag":${escapeJsonForScript(JSON.stringify(etag || ""))},"fresh":true,"data":${escapeJsonForScript(bodyJson)}};</script>`;
+  let html = baseHtml.includes("</title>")
+    ? baseHtml.replace("</title>", `</title>\n    ${inlineScript}`)
+    : baseHtml.replace("</head>", `    ${inlineScript}\n  </head>`);
+  if (totals && html.includes('<div id="root"></div>')) {
+    const hitPct = `${((Number(totals.cacheHitRate) || 0) * 100).toFixed(1)}%`;
+    const preview = `<div id="root"><div style="max-width:80rem;margin:0 auto;padding:12px;font-family:system-ui,-apple-system,sans-serif"><div style="display:flex;align-items:center;justify-content:space-between;height:40px;margin-bottom:12px"><span style="font-weight:700;font-size:15px">MiTok</span><span style="font-size:12px;opacity:.55">同步中...</span></div><div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1px;border-radius:14px;overflow:hidden;border:1px solid rgba(148,163,184,.25);background:rgba(148,163,184,.18)"><div style="padding:14px 16px;background:var(--theme-surface-solid,#fff)"><div style="font-size:11px;opacity:.6">总消耗 Token</div><div style="font-size:24px;font-weight:700;margin-top:4px;font-variant-numeric:tabular-nums">${fmtCompactTok(totals.totalTokens)}</div></div><div style="padding:14px 16px;background:var(--theme-surface-solid,#fff)"><div style="font-size:11px;opacity:.6">缓存命中率</div><div style="font-size:24px;font-weight:700;margin-top:4px;font-variant-numeric:tabular-nums">${hitPct}</div></div><div style="padding:14px 16px;background:var(--theme-surface-solid,#fff)"><div style="font-size:11px;opacity:.6">输出与速率</div><div style="font-size:24px;font-weight:700;margin-top:4px;font-variant-numeric:tabular-nums">${fmtCompactTok(totals.outputTokens)}</div></div><div style="padding:14px 16px;background:var(--theme-surface-solid,#fff)"><div style="font-size:11px;opacity:.6">等效成本</div><div style="font-size:24px;font-weight:700;margin-top:4px;font-variant-numeric:tabular-nums">${fmtCompactUsd(totals.estimatedCostUsd)}</div></div></div></div></div>`;
+    html = html.replace('<div id="root"></div>', preview);
+  }
+  return html;
 }

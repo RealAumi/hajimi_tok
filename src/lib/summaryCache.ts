@@ -1,10 +1,26 @@
 /**
  * Input: DashboardSummaryPayload / QuotaCycleOption 类型与浏览器原生 CacheStorage API。
- * Output: 导出 isLoopbackOrigin、isSealedHistoricalCycle、buildSummaryQueryString、resolveCycleSelectLabels、pickPrefetchHistoryCycles、readPersistentSummary、writePersistentSummary、clearPersistentSummaryCache、createSummaryViewCache（内存 LRU + CacheStorage + 预热在途请求合并）与 readBootSummarySnapshot、writeBootSummarySnapshot、consumeBootSummaryFetch（首屏秒开快照无损 ETag 持久化与 index.html 内联早启动 fetch 一次性复用）。
- * Pos: 前端运行源判定、历史周期持久化缓存（Cache API）、首屏秒开快照、查询串构建与下拉预热调度模块（src/lib/summaryCache.ts）。
+ * Output: 导出 isLoopbackOrigin、isSealedHistoricalCycle、buildSummaryQueryString、resolveCycleSelectLabels、pickPrefetchHistoryCycles、readPersistentSummary、writePersistentSummary、clearPersistentSummaryCache、createSummaryViewCache（内存 LRU + CacheStorage + 预热在途请求合并）与 readBootSummarySnapshot、readInitialBootSummary、writeBootSummarySnapshot、consumeInlineSummary、consumeBootSummaryFetch、syncViewPrefCookie（1-RTT HTML 内联数据复用、无损 ETag 持久化与视图偏好 Cookie 同步）。
+ * Pos: 前端运行源判定、历史周期持久化缓存（Cache API）、1-RTT 首屏秒开数据复用、查询串构建与下拉预热调度模块（src/lib/summaryCache.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
-import type { DashboardSummaryPayload, QuotaCycleOption } from "@/types/telemetry";
+import type { DashboardSummaryPayload, QuotaCycleMode, QuotaCycleOption } from "@/types/telemetry";
+
+export const CYCLE_STORAGE_KEY = "agy_quota_cycle_v2";
+const VALID_CYCLE_SET = new Set<QuotaCycleMode>(["7d", "prev-7d", "all"]);
+const WINDOW_CYCLE_RE = /^window:\d+:\d+$/;
+
+/** 读取初始配额周期模式（优先 localStorage，非法时回退当前 7d 周周期） */
+export function resolveInitialCycle(): QuotaCycleMode {
+  try {
+    const saved = window.localStorage.getItem(CYCLE_STORAGE_KEY);
+    return saved && (VALID_CYCLE_SET.has(saved as QuotaCycleMode) || WINDOW_CYCLE_RE.test(saved))
+      ? (saved as QuotaCycleMode)
+      : "7d";
+  } catch {
+    return "7d";
+  }
+}
 
 export const HISTORY_CACHE_NAME = "mitok-history-v1";
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
@@ -114,7 +130,61 @@ interface BootSnapshotRecord {
 declare global {
   interface Window {
     __mitokBootFetch?: { qs: string; etag: string; promise: Promise<Response | null> };
+    __mitokInlineSummary?: { qs: string; etag?: string; fresh?: boolean; data: DashboardSummaryPayload };
   }
+}
+
+let lastViewCookieVal = "";
+
+/** 同步当前视图筛选至轻量一方 Cookie（mitok_v），供远程服务端 GET / 精准内联预热 JSON（零敏感信息） */
+export function syncViewPrefCookie(opts: {
+  source: string;
+  cycle: string;
+  workspace: string;
+  model: string;
+  nodeLimit: string;
+}): void {
+  try {
+    if (typeof document === "undefined" || isLoopbackOrigin()) return;
+    const val = [
+      encodeURIComponent(opts.source || "all"),
+      encodeURIComponent(opts.cycle || "7d"),
+      encodeURIComponent(opts.workspace || ""),
+      encodeURIComponent(opts.model || ""),
+      encodeURIComponent(opts.nodeLimit || "all"),
+    ].join("|");
+    if (val === lastViewCookieVal) return;
+    lastViewCookieVal = val;
+    document.cookie = `mitok_v=${val}; Path=/; Max-Age=7776000; SameSite=Lax`;
+  } catch {
+    /* 忽略受限存储环境 */
+  }
+}
+
+/** 优先读取服务端 GET / 内联直出的首屏汇总（0ms），未命中时回退至 localStorage 秒开快照 */
+export function readInitialBootSummary(expectedKey: string, initQs: string): PersistentSummaryRecord | null {
+  try {
+    if (typeof window !== "undefined") {
+      const inl = window.__mitokInlineSummary;
+      if (inl && inl.qs === initQs && inl.data?.totals) {
+        return { data: inl.data, ...(inl.etag ? { etag: inl.etag } : {}) };
+      }
+    }
+  } catch {
+    /* 忽略异常并回退 */
+  }
+  return readBootSummarySnapshot(expectedKey);
+}
+
+/** 一次性消费服务端 GET / 内联的 __mitokInlineSummary（查询串匹配才采纳，消费后必删） */
+export function consumeInlineSummary(qs: string): { data: DashboardSummaryPayload; etag?: string; fresh: boolean } | null {
+  if (typeof window === "undefined") return null;
+  const entry = window.__mitokInlineSummary;
+  delete window.__mitokInlineSummary;
+  if (entry && entry.qs === qs && entry.data?.totals) {
+    return { data: entry.data, etag: entry.etag || undefined, fresh: entry.fresh === true };
+  }
+  return null;
 }
 
 /** 读取 localStorage 首屏秒开快照（校验键匹配与 totals 完整；仅无损快照携带 ETag 供 304 复验） */

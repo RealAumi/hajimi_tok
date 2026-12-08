@@ -71,16 +71,25 @@
           if (mitokMod) mitokParams.set("model", mitokMod);
           if (mitokNl) mitokParams.set("nodeLimit", mitokNl);
           var mitokQs = mitokParams.toString();
-          var mitokSnap = null;
-          try { mitokSnap = JSON.parse(localStorage.getItem("agy_dashboard_boot_snap_v1") || "null"); } catch (_) {}
-          var mitokExpectedKey = mitokSrc + "|" + mitokCyc + "|" + mitokWs + "|" + mitokMod;
-          var mitokEtag = mitokSnap && mitokSnap.key === mitokExpectedKey && mitokSnap.full === true && mitokSnap.data && mitokSnap.data.totals && typeof mitokSnap.etag === "string" && mitokSnap.etag ? mitokSnap.etag : "";
-          var mitokOpts = mitokEtag ? { headers: { "If-None-Match": mitokEtag } } : undefined;
-          window.__mitokBootFetch = {
-            qs: mitokQs,
-            etag: mitokEtag,
-            promise: fetch("/api/summary?" + mitokQs, mitokOpts).catch(function () { return null; })
-          };
+          var mitokInl = window.__mitokInlineSummary;
+          var mitokInlMatch = Boolean(mitokInl && mitokInl.qs === mitokQs && mitokInl.data && mitokInl.data.totals);
+          if (!(mitokInlMatch && mitokInl.fresh === true)) {
+            var mitokSnap = null;
+            try { mitokSnap = JSON.parse(localStorage.getItem("agy_dashboard_boot_snap_v1") || "null"); } catch (_) {}
+            var mitokExpectedKey = mitokSrc + "|" + mitokCyc + "|" + mitokWs + "|" + mitokMod;
+            var mitokEtag =
+              mitokInlMatch && typeof mitokInl.etag === "string" && mitokInl.etag
+                ? mitokInl.etag
+                : mitokSnap && mitokSnap.key === mitokExpectedKey && mitokSnap.full === true && mitokSnap.data && mitokSnap.data.totals && typeof mitokSnap.etag === "string" && mitokSnap.etag
+                  ? mitokSnap.etag
+                  : "";
+            var mitokOpts = mitokEtag ? { headers: { "If-None-Match": mitokEtag } } : undefined;
+            window.__mitokBootFetch = {
+              qs: mitokQs,
+              etag: mitokEtag,
+              promise: fetch("/api/summary?" + mitokQs, mitokOpts).catch(function () { return null; })
+            };
+          }
         }
       } catch (_) {}
     </script>
