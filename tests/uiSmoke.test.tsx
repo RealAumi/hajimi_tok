@@ -17,7 +17,7 @@ import type {
   StepUsageRecord,
   UsageTimeBucket,
 } from "@/types/telemetry";
-import { analyzeStepCacheTtl } from "@/lib/cacheTtl";
+import { analyzeStepCacheTtl, resolveCallNodeCacheMeta } from "@/lib/cacheTtl";
 import { buildModelCallChartData } from "@/lib/callChartModel";
 import { matchesModelQuery, resolveModelPool } from "@/lib/models";
 import { THEME_PRESETS } from "@/lib/theme";
@@ -689,5 +689,45 @@ describe("core UI components SSR smoke render", () => {
     expect(soloHtml).toContain("抢占 #2");
     expect(soloHtml).toContain("抢占 #3");
     expect(soloHtml).not.toContain('aria-label="Token 排行榜"');
+  });
+
+  it("does not misclassify high prefix-retention steps diluted by large new inputs as cache misses", () => {
+    const mkStep = (callIndex: number, offsetSec: number, inputTokens: number, cacheReadTokens: number): StepUsageRecord => ({
+      callIndex, stepIndex: callIndex * 2 + 1, timestamp: new Date(Date.parse("2026-12-08T03:17:56.000Z") + offsetSec * 1000).toISOString(),
+      modelId: "gemini-4-neon", modelName: "Gemini 4 Neon (XHigh)", inputTokens, cacheReadTokens, outputTokens: 350, thinkingTokens: 175, responseTokens: 175,
+      totalTokens: inputTokens + cacheReadTokens + 350, contextUsed: inputTokens + cacheReadTokens, contextLimit: 512_000,
+      latencyMs: 10_000, ttftMs: 500, estimatedCostUsd: 0.17, cacheSavedUsd: 0.01, toolNames: [], dataSource: "hybrid",
+    });
+
+    // 复现子代理第 2 轮（20.7K 前缀 100% 命中 + 55.3K 新输入 → 占比 27.3%）、>=2m 稀释、真实部分掉缓存与同家族切思考档位
+    const steps = [
+      mkStep(0, 0, 20_745, 0),
+      mkStep(1, 8, 55_310, 20_746),     // +8s: 留存 100%，占比 27.3% -> normal（不得报 short-miss）
+      mkStep(2, 138, 190_000, 76_057),  // +130s: 留存 100%，占比 28.6% -> kept（不得报 expired）
+      mkStep(3, 155, 238_000, 28_000),  // +17s: 留存 10.5%（真掉缓存仅剩系统提示词）-> short-miss
+      { ...mkStep(4, 185, 266_500, 0), modelName: "Gemini 4 Neon (High)" }, // +30s: 同家族 XHigh->High 切档位清缓存 -> model-switch
+    ];
+    const { annotations, summary } = analyzeStepCacheTtl(steps, false);
+    expect(annotations.map((a) => a.status)).toEqual(["normal", "normal", "kept", "short-miss", "model-switch"]);
+    expect([summary.sampleCount, summary.expiredCount, summary.maxKeptGapMs]).toEqual([1, 0, 130_000]);
+
+    // 覆盖折线归因：同窗稀释、跨窗稀释、前步 <10K 稀释均不得涂红；真实短失效仍标 miss
+    const mkNode = (over: Partial<CallNodePoint>): CallNodePoint => ({
+      seq: 3233, conversationId: "conv-sub", conversationTitle: "子代理", rootConversationId: "conv-root", rootConversationTitle: "主会话",
+      callIndex: 0, timestamp: "2026-12-08T03:17:56.000Z", modelName: "Gemini 4 Neon (XHigh)",
+      inputTokens: 20_745, cacheReadTokens: 0, outputTokens: 350, totalTokens: 21_095, cumulativeTokens: 21_095, modelCumulativeTokens: 21_095,
+      latencyMs: 8_000, ttftMs: 500, outputTps: 40, estimatedCostUsd: 0.17, ...over,
+    });
+    const subFirst = mkNode({});
+    const subDiluted = mkNode({ seq: 3235, callIndex: 1, timestamp: "2026-12-08T03:18:04.000Z", inputTokens: 55_310, cacheReadTokens: 20_746, prevStepGapMs: 8_000 });
+    const smallPrev = mkNode({ seq: 100, conversationId: "conv-small", timestamp: "2026-11-30T09:00:40.000Z", inputTokens: 6_959 });
+    const smallDiluted = mkNode({ seq: 101, conversationId: "conv-small", callIndex: 1, timestamp: "2026-11-30T09:00:50.000Z", inputTokens: 56_224, cacheReadTokens: 6_960, prevStepGapMs: 10_000 });
+    const realShortMiss = mkNode({ seq: 3239, callIndex: 3, timestamp: "2026-12-08T03:20:31.000Z", inputTokens: 238_000, cacheReadTokens: 28_000, prevStepGapMs: 17_000, cacheTtlStatus: "short-miss" });
+
+    expect(resolveCallNodeCacheMeta([subFirst, subDiluted], [subFirst, subDiluted]).map((m) => m.kind)).toEqual(["cold-start", "normal"]);
+    expect(resolveCallNodeCacheMeta([subDiluted], [subDiluted])[0].kind).toBe("normal");
+    expect(resolveCallNodeCacheMeta([smallPrev, smallDiluted], [smallDiluted])[0].kind).toBe("normal");
+    expect(resolveCallNodeCacheMeta([smallDiluted], [smallDiluted])[0].kind).toBe("normal");
+    expect(resolveCallNodeCacheMeta([realShortMiss], [realShortMiss])[0]).toEqual({ kind: "miss", gapMs: 17_000, ttlStatus: "short-miss" });
   });
 });

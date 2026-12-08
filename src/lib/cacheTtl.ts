@@ -57,15 +57,12 @@ const TTL_BUCKET_DEFS: ReadonlyArray<{
 ];
 
 /**
- * 职责：归一化模型家族名称，用于判断相邻两步是否切换了不同模型（排除切模型导致的误报掉缓存）。
- * 参数：modelName — 原始模型名称。
- * 返回值：小写模型家族键。
+ * 职责：归一化模型与思考档位标识，用于判断相邻两步是否切换了不同模型或推理档位（排除切模/切档位导致 KV 缓存清空的误报）。
+ * 参数：modelName — 原始模型名称（如 "Gemini 4 Hydrogen (Low)"）。
+ * 返回值：规范化小写模型档位键。
  */
-function normalizeModelFamily(modelName: string): string {
-  return (modelName || "")
-    .replace(/\s*\([^)]*\)\s*$/g, "")
-    .trim()
-    .toLowerCase();
+function normalizeModelKey(modelName: string): string {
+  return (modelName || "").replace(/\s+/g, " ").trim().toLowerCase();
 }
 
 /**
@@ -225,16 +222,16 @@ export function analyzeStepCacheTtl(
   } | null = null;
 
   for (const step of steps) {
-    const promptTokens =
-      Math.max(0, step.inputTokens || 0) + Math.max(0, step.cacheReadTokens || 0);
+    const cacheReadTokens = Math.max(0, step.cacheReadTokens || 0);
+    const promptTokens = Math.max(0, step.inputTokens || 0) + cacheReadTokens;
     const tsMs = Date.parse(step.timestamp);
     if (promptTokens <= 0 || !Number.isFinite(tsMs) || tsMs <= 0) {
       annotations.push({ gapMs: null, modelSwitched: false, status: "normal" });
       continue;
     }
 
-    const hitRate = Math.max(0, step.cacheReadTokens || 0) / promptTokens;
-    const family = normalizeModelFamily(step.modelName || step.modelId);
+    const hitRate = cacheReadTokens / promptTokens;
+    const family = normalizeModelKey(step.modelName || step.modelId);
 
     if (!prevValid) {
       annotations.push({ gapMs: null, modelSwitched: false, status: "normal" });
@@ -265,12 +262,14 @@ export function analyzeStepCacheTtl(
       !isCompacted &&
       prevValid.promptTokens >= MIN_PREV_PROMPT_TOKENS
     ) {
+      // 结合上步前缀留存率避免单轮大量新输入把已命中缓存稀释误报为失效
+      const effectiveHitRate = Math.max(hitRate, Math.min(1, cacheReadTokens / prevValid.promptTokens));
       if (gapMs >= MIN_SAMPLE_GAP_MS) {
-        const kept = hitRate >= KEPT_HIT_THRESHOLD;
-        const expired = hitRate < EXPIRED_HIT_THRESHOLD;
+        const kept = effectiveHitRate >= KEPT_HIT_THRESHOLD;
+        const expired = effectiveHitRate < EXPIRED_HIT_THRESHOLD;
         observations.push({
           gapMs,
-          hitRate,
+          hitRate: effectiveHitRate,
           kept,
           expired,
           timestamp: step.timestamp,
@@ -282,7 +281,7 @@ export function analyzeStepCacheTtl(
         } else if (kept && gapMs >= EVENT_REPORT_GAP_MS) {
           status = "kept";
         }
-      } else if (hitRate < EXPIRED_HIT_THRESHOLD && promptTokens >= MIN_PREV_PROMPT_TOKENS) {
+      } else if (effectiveHitRate < EXPIRED_HIT_THRESHOLD && promptTokens >= MIN_PREV_PROMPT_TOKENS) {
         status = "short-miss";
       }
     }
@@ -322,11 +321,12 @@ export function resolveCallNodeCacheMeta(
   const prevByConv = new Map<string, { tsMs: number; family: string; promptTokens: number }>();
 
   for (const n of allNodes) {
-    const promptTokens = Math.max(0, n.inputTokens || 0) + Math.max(0, n.cacheReadTokens || 0);
+    const cacheReadTokens = Math.max(0, n.cacheReadTokens || 0);
+    const promptTokens = Math.max(0, n.inputTokens || 0) + cacheReadTokens;
     const tsMs = Date.parse(n.timestamp);
     if (promptTokens <= 0 || !Number.isFinite(tsMs) || tsMs <= 0) continue;
-    const hitRate = Math.max(0, n.cacheReadTokens || 0) / promptTokens;
-    const family = normalizeModelFamily(n.modelName);
+    const hitRate = cacheReadTokens / promptTokens;
+    const family = normalizeModelKey(n.modelName);
     const prev = n.callIndex === 0 ? undefined : prevByConv.get(n.conversationId);
     if (prev) {
       const rawGap = tsMs - prev.tsMs;
@@ -342,10 +342,11 @@ export function resolveCallNodeCacheMeta(
             ? "compacted"
             : "normal";
         if (!modelSwitched && !isCompacted && prev.promptTokens >= MIN_PREV_PROMPT_TOKENS) {
+          const effectiveHitRate = Math.max(hitRate, Math.min(1, cacheReadTokens / prev.promptTokens));
           if (rawGap >= MIN_SAMPLE_GAP_MS) {
-            if (hitRate < EXPIRED_HIT_THRESHOLD) ttlStatus = "expired";
-            else if (hitRate >= KEPT_HIT_THRESHOLD && rawGap >= EVENT_REPORT_GAP_MS) ttlStatus = "kept";
-          } else if (hitRate < EXPIRED_HIT_THRESHOLD && promptTokens >= MIN_PREV_PROMPT_TOKENS) {
+            if (effectiveHitRate < EXPIRED_HIT_THRESHOLD) ttlStatus = "expired";
+            else if (effectiveHitRate >= KEPT_HIT_THRESHOLD && rawGap >= EVENT_REPORT_GAP_MS) ttlStatus = "kept";
+          } else if (effectiveHitRate < EXPIRED_HIT_THRESHOLD && promptTokens >= MIN_PREV_PROMPT_TOKENS) {
             ttlStatus = "short-miss";
           }
         }
@@ -363,11 +364,19 @@ export function resolveCallNodeCacheMeta(
     const gapMs = hasServerGap ? n.prevStepGapMs! : (fb?.gapMs ?? null);
     const ttlStatus: StepCacheTtlAnnotation["status"] =
       n.cacheTtlStatus ?? (hasServerGap ? "normal" : (fb?.ttlStatus ?? "normal"));
+    // 仅在缺失服务端状态或旧快照短间隔未标注时才允许回退判 miss，避免覆盖服务端正常稀释判定
+    const legacyShortMiss =
+      ttlStatus === "normal" &&
+      fb !== undefined &&
+      fb.ttlStatus === "short-miss" &&
+      (!hasServerGap || fb.gapMs === n.prevStepGapMs);
+    const unverifiedLegacyMiss =
+      !hasServerGap && !fb && rate < EXPIRED_HIT_THRESHOLD && prompt >= MIN_PREV_PROMPT_TOKENS;
     let kind: CallCacheKind = "normal";
     if (n.callIndex === 0 && rate < KEPT_HIT_THRESHOLD) kind = "cold-start";
     else if (ttlStatus === "compacted" && rate < KEPT_HIT_THRESHOLD) kind = "compacted";
     else if (ttlStatus === "model-switch" && rate < KEPT_HIT_THRESHOLD) kind = "model-switch";
-    else if (isCacheMissStatus(ttlStatus) || (rate < EXPIRED_HIT_THRESHOLD && prompt >= MIN_PREV_PROMPT_TOKENS)) kind = "miss";
+    else if (isCacheMissStatus(ttlStatus) || legacyShortMiss || unverifiedLegacyMiss) kind = "miss";
     return { kind, gapMs, ttlStatus };
   });
 }
