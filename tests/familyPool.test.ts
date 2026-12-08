@@ -662,6 +662,12 @@ describe("Generic Supabase/PostgREST family cloud sync bridge", () => {
     expect(joinCmd).toContain("https://mirror.example.com/mitok.git");
     expect(ARENA_ENTRIES_QUERY).toContain("opted_in");
     expect(ARENA_ENTRIES_QUERY).toContain("limit=200");
+    // 校验 schema.sql 防恶意刷榜硬护栏（表级 CHECK、JSONB 校验、黑名单 RLS/RPC 与 devices 回收直写）
+    const schemaSql = fs.readFileSync(path.resolve("deploy/supabase-family/schema.sql"), "utf8");
+    for (const token of ["mitok_arena_bans", "chk_arena_entries_sanity", "chk_arena_devices_sanity", "week_call_count::bigint * 2000000", "mitok_models_sane(", "mitok_is_arena_banned(", "Too many devices", "REVOKE ALL ON public.mitok_arena_bans", "REVOKE INSERT, UPDATE, DELETE ON public.mitok_arena_devices"]) {
+      expect(schemaSql).toContain(token);
+    }
+    expect(schemaSql.match(/mitok_is_arena_banned/g)?.length).toBeGreaterThanOrEqual(6);
   });
 
   it("supports /api/family ETag 304, preserves online Arena edits/opt-out in backgroundSync, and sources today_tokens from sumAll", async () => {

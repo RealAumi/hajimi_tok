@@ -114,6 +114,93 @@ ALTER TABLE public.mitok_arena_devices ADD COLUMN IF NOT EXISTS today_models jso
 ALTER TABLE public.mitok_arena_devices ADD COLUMN IF NOT EXISTS week_models jsonb NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE public.mitok_arena_devices ADD COLUMN IF NOT EXISTS lifetime_models jsonb NOT NULL DEFAULT '[]'::jsonb;
 
+-- 3d. 竞技台防恶意刷榜黑名单与物理合理性护栏（仅 service_role/管理员可读写黑名单；表级 CHECK 同时拦截直写与 RPC）
+CREATE TABLE IF NOT EXISTS public.mitok_arena_bans (
+  user_uid uuid PRIMARY KEY,
+  reason text NOT NULL DEFAULT '',
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE OR REPLACE FUNCTION public.mitok_is_arena_banned(p_uid uuid)
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM public.mitok_arena_bans WHERE user_uid = p_uid
+  );
+$$;
+
+CREATE OR REPLACE FUNCTION public.mitok_models_sane(
+  p_models jsonb,
+  p_max_tokens bigint,
+  p_max_cost numeric
+)
+RETURNS boolean
+LANGUAGE sql
+IMMUTABLE
+SET search_path = public
+AS $$
+  SELECT
+    jsonb_typeof(p_models) = 'array'
+    AND jsonb_array_length(p_models) <= 20
+    AND NOT EXISTS (
+      SELECT 1
+      FROM jsonb_array_elements(p_models) AS elem
+      WHERE jsonb_typeof(elem) <> 'object'
+         OR NOT (CASE WHEN jsonb_typeof(elem->'m') = 'string' THEN length(elem->>'m') BETWEEN 1 AND 64 ELSE false END)
+         OR NOT (CASE WHEN jsonb_typeof(elem->'t') = 'number' THEN (elem->>'t')::numeric BETWEEN 0 AND p_max_tokens::numeric ELSE false END)
+         OR NOT (CASE WHEN NOT (elem ? 'c') THEN true WHEN jsonb_typeof(elem->'c') = 'number' THEN (elem->>'c')::numeric BETWEEN 0 AND p_max_cost ELSE false END)
+         OR NOT (CASE WHEN NOT (elem ? 'n') THEN true WHEN jsonb_typeof(elem->'n') = 'number' THEN (elem->>'n')::numeric BETWEEN 0 AND 5000000 ELSE false END)
+         OR NOT (CASE WHEN NOT (elem ? 'h') THEN true WHEN jsonb_typeof(elem->'h') = 'number' THEN (elem->>'h')::numeric BETWEEN 0 AND 1 ELSE false END)
+         OR NOT (CASE WHEN NOT (elem ? 'tps') THEN true WHEN jsonb_typeof(elem->'tps') = 'number' THEN (elem->>'tps')::numeric BETWEEN 0 AND 1000 ELSE false END)
+    );
+$$;
+
+ALTER TABLE public.mitok_arena_entries
+  DROP CONSTRAINT IF EXISTS chk_arena_entries_sanity,
+  ADD CONSTRAINT chk_arena_entries_sanity CHECK (
+    length(display_name) <= 64
+    AND length(today_date) <= 16
+    AND today_tokens BETWEEN 0 AND 15000000000
+    AND week_tokens BETWEEN 0 AND 60000000000
+    AND lifetime_tokens BETWEEN 0 AND 500000000000
+    AND today_cost_usd BETWEEN 0 AND 5000
+    AND week_cost_usd BETWEEN 0 AND 25000
+    AND week_call_count BETWEEN 0 AND 500000
+    AND week_cache_hit_rate BETWEEN 0 AND 1
+    AND lifetime_cache_hit_rate BETWEEN 0 AND 1
+    AND week_avg_tps BETWEEN 0 AND 1000
+    AND lifetime_avg_tps BETWEEN 0 AND 1000
+    AND (week_tokens = 0 OR (week_call_count > 0 AND week_tokens <= week_call_count::bigint * 2000000))
+    AND public.mitok_models_sane(today_models, 15000000000, 5000)
+    AND public.mitok_models_sane(week_models, 60000000000, 25000)
+    AND public.mitok_models_sane(lifetime_models, 500000000000, 250000)
+  );
+
+ALTER TABLE public.mitok_arena_devices
+  DROP CONSTRAINT IF EXISTS chk_arena_devices_sanity,
+  ADD CONSTRAINT chk_arena_devices_sanity CHECK (
+    length(device_id) <= 64
+    AND length(today_date) <= 16
+    AND today_tokens BETWEEN 0 AND 15000000000
+    AND week_tokens BETWEEN 0 AND 60000000000
+    AND lifetime_tokens BETWEEN 0 AND 500000000000
+    AND today_cost_usd BETWEEN 0 AND 5000
+    AND week_cost_usd BETWEEN 0 AND 25000
+    AND week_call_count BETWEEN 0 AND 500000
+    AND week_cache_hit_rate BETWEEN 0 AND 1
+    AND lifetime_cache_hit_rate BETWEEN 0 AND 1
+    AND week_avg_tps BETWEEN 0 AND 1000
+    AND lifetime_avg_tps BETWEEN 0 AND 1000
+    AND (week_tokens = 0 OR (week_call_count > 0 AND week_tokens <= week_call_count::bigint * 2000000))
+    AND public.mitok_models_sane(today_models, 15000000000, 5000)
+    AND public.mitok_models_sane(week_models, 60000000000, 25000)
+    AND public.mitok_models_sane(lifetime_models, 500000000000, 250000)
+  );
+
 -- 4. RLS 辅助判定函数（SECURITY DEFINER 避免自引用死循环）
 CREATE OR REPLACE FUNCTION public.mitok_is_group_member(p_group_id uuid)
 RETURNS boolean
@@ -280,7 +367,7 @@ AS $$
         GREATEST(0, COALESCE((elem->>'c')::numeric, 0)) AS c,
         GREATEST(0, COALESCE((elem->>'n')::integer, 0)) AS n,
         LEAST(1, GREATEST(0, COALESCE((elem->>'h')::numeric, 0))) AS h,
-        GREATEST(0, COALESCE((elem->>'tps')::numeric, 0)) AS tps
+        LEAST(1000, GREATEST(0, COALESCE((elem->>'tps')::numeric, 0))) AS tps
       FROM jsonb_array_elements(CASE WHEN jsonb_typeof(p_arrays) = 'array' THEN p_arrays ELSE '[]'::jsonb END) arr,
            LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(arr) = 'array' THEN arr ELSE '[]'::jsonb END) elem
       WHERE jsonb_typeof(elem) = 'object'
@@ -342,6 +429,9 @@ BEGIN
   IF v_uid IS NULL THEN
     RAISE EXCEPTION 'Unauthorized';
   END IF;
+  IF public.mitok_is_arena_banned(v_uid) THEN
+    RAISE EXCEPTION 'Forbidden';
+  END IF;
 
   IF p_upsert_entry THEN
     INSERT INTO public.mitok_arena_entries (user_uid, display_name, is_anonymous, opted_in, synced_at, updated_at)
@@ -363,6 +453,14 @@ BEGIN
   SELECT * INTO v_entry FROM public.mitok_arena_entries WHERE user_uid = v_uid;
   IF NOT FOUND OR NOT v_entry.opted_in THEN
     RETURN jsonb_build_object('exists', false);
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM public.mitok_arena_devices WHERE user_uid = v_uid AND device_id = v_dev
+  ) AND (
+    SELECT count(*) FROM public.mitok_arena_devices WHERE user_uid = v_uid
+  ) >= 10 THEN
+    RAISE EXCEPTION 'Too many devices';
   END IF;
 
   INSERT INTO public.mitok_arena_devices (
@@ -468,6 +566,7 @@ ALTER TABLE public.mitok_family_members ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.mitok_family_usage ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.mitok_arena_entries ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.mitok_arena_devices ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.mitok_arena_bans ENABLE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS mitok_groups_select ON public.mitok_family_groups;
 CREATE POLICY mitok_groups_select ON public.mitok_family_groups
@@ -519,23 +618,23 @@ CREATE POLICY mitok_usage_delete_self ON public.mitok_family_usage
 DROP POLICY IF EXISTS mitok_arena_select_public ON public.mitok_arena_entries;
 CREATE POLICY mitok_arena_select_public ON public.mitok_arena_entries
   FOR SELECT TO anon
-  USING (opted_in = true);
+  USING (opted_in = true AND NOT public.mitok_is_arena_banned(user_uid));
 
 DROP POLICY IF EXISTS mitok_arena_select ON public.mitok_arena_entries;
 CREATE POLICY mitok_arena_select ON public.mitok_arena_entries
   FOR SELECT TO authenticated
-  USING (opted_in = true OR user_uid = auth.uid());
+  USING ((opted_in = true OR user_uid = auth.uid()) AND NOT public.mitok_is_arena_banned(user_uid));
 
 DROP POLICY IF EXISTS mitok_arena_insert_self ON public.mitok_arena_entries;
 CREATE POLICY mitok_arena_insert_self ON public.mitok_arena_entries
   FOR INSERT TO authenticated
-  WITH CHECK (user_uid = auth.uid());
+  WITH CHECK (user_uid = auth.uid() AND NOT public.mitok_is_arena_banned(auth.uid()));
 
 DROP POLICY IF EXISTS mitok_arena_update_self ON public.mitok_arena_entries;
 CREATE POLICY mitok_arena_update_self ON public.mitok_arena_entries
   FOR UPDATE TO authenticated
-  USING (user_uid = auth.uid())
-  WITH CHECK (user_uid = auth.uid());
+  USING (user_uid = auth.uid() AND NOT public.mitok_is_arena_banned(auth.uid()))
+  WITH CHECK (user_uid = auth.uid() AND NOT public.mitok_is_arena_banned(auth.uid()));
 
 DROP POLICY IF EXISTS mitok_arena_delete_self ON public.mitok_arena_entries;
 CREATE POLICY mitok_arena_delete_self ON public.mitok_arena_entries
@@ -544,18 +643,23 @@ CREATE POLICY mitok_arena_delete_self ON public.mitok_arena_entries
 
 DROP POLICY IF EXISTS mitok_arena_devices_self ON public.mitok_arena_devices;
 CREATE POLICY mitok_arena_devices_self ON public.mitok_arena_devices
-  FOR ALL TO authenticated
-  USING (user_uid = auth.uid())
-  WITH CHECK (user_uid = auth.uid());
+  FOR SELECT TO authenticated
+  USING (user_uid = auth.uid());
 
 -- 9. 授权（标准 Supabase 角色；兼容平台如使用带实例后缀的角色名，部署时替换角色后缀即可）
+REVOKE ALL ON public.mitok_arena_bans FROM PUBLIC, anon, authenticated;
+REVOKE INSERT, UPDATE, DELETE ON public.mitok_arena_devices FROM authenticated;
 GRANT SELECT, UPDATE, DELETE ON public.mitok_family_groups TO authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.mitok_family_members TO authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.mitok_family_usage TO authenticated;
 GRANT SELECT ON public.mitok_arena_entries TO anon;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.mitok_arena_entries TO authenticated;
-GRANT SELECT, INSERT, UPDATE, DELETE ON public.mitok_arena_devices TO authenticated;
-GRANT ALL ON public.mitok_family_groups, public.mitok_family_members, public.mitok_family_usage, public.mitok_arena_entries, public.mitok_arena_devices TO service_role;
+GRANT SELECT ON public.mitok_arena_devices TO authenticated;
+GRANT ALL ON public.mitok_family_groups, public.mitok_family_members, public.mitok_family_usage, public.mitok_arena_entries, public.mitok_arena_devices, public.mitok_arena_bans TO service_role;
+GRANT EXECUTE ON FUNCTION
+  public.mitok_is_arena_banned(uuid),
+  public.mitok_models_sane(jsonb, bigint, numeric)
+TO anon, authenticated, service_role;
 GRANT EXECUTE ON FUNCTION
   public.mitok_is_group_member(uuid),
   public.mitok_is_group_owner(uuid),
