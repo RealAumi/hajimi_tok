@@ -21,10 +21,14 @@ interface HookModule {
   REMINDER_MARKER: string;
   STOP_REMINDER_MARKER: string;
   CARD_HEADING_PREFIX: string;
-  handlePreInvocation: (payload: Record<string, unknown>) => Record<string, unknown>;
-  handleStop: (payload: Record<string, unknown>) => Record<string, unknown>;
+  handlePreInvocation: (payload: Record<string, unknown>, extraOpts?: { optOutPath?: string | null }) => Record<string, unknown>;
+  handleStop: (payload: Record<string, unknown>, extraOpts?: { optOutPath?: string | null }) => Record<string, unknown>;
   installCompactReminderHook: (opts?: { hooksPath?: string; expectedCmd?: string; auto?: boolean; optOutPath?: string | null }) => {
     installed: boolean;
+    reason: string;
+  };
+  disableCompactReminderHook: (opts?: { optOutPath?: string }) => {
+    disabled: boolean;
     reason: string;
   };
   uninstallCompactReminderHook: (opts?: { hooksPath?: string; expectedCmd?: string; optOutPath?: string | null }) => {
@@ -528,6 +532,7 @@ describe("400K Context Compact Soft-Reminder Hook", () => {
         return sampleHealth;
       },
       repairCompactHook: () => ({ ...sampleHealth, repaired, message: repaired ? "已修复" : "自定义未覆盖" }),
+      disableCompactHook: () => ({ ...sampleHealth, status: "disabled", canRepair: true, repaired: true, message: "已关闭" }),
     });
     await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
     const port = (srv.address() as AddressInfo).port;
@@ -547,19 +552,41 @@ describe("400K Context Compact Soft-Reminder Hook", () => {
       repaired = false;
       const r2 = await fetch(`http://127.0.0.1:${port}/api/hook/compact/repair`, { method: "POST" });
       expect(r2.status).toBe(409);
+
+      const d1 = await fetch(`http://127.0.0.1:${port}/api/hook/compact/disable`, { method: "POST" });
+      expect(d1.status).toBe(200);
+      expect((await d1.json()).status).toBe("disabled");
     } finally {
       await new Promise<void>((r) => srv.close(() => r()));
     }
 
-    // 未配置回调时（如远程/最小实例）status 返 404、repair 返 501
+    // 未配置回调时（如远程/最小实例）status 返 404、repair/disable 返 501
     const bare = createTelemetryHttpServer(provider);
     await new Promise<void>((r) => bare.listen(0, "127.0.0.1", r));
     const barePort = (bare.address() as AddressInfo).port;
     try {
       expect((await fetch(`http://127.0.0.1:${barePort}/api/hook/compact/status`)).status).toBe(404);
       expect((await fetch(`http://127.0.0.1:${barePort}/api/hook/compact/repair`, { method: "POST" })).status).toBe(501);
+      expect((await fetch(`http://127.0.0.1:${barePort}/api/hook/compact/disable`, { method: "POST" })).status).toBe(501);
     } finally {
       await new Promise<void>((r) => bare.close(() => r()));
     }
+  });
+
+  it("silences PreInvocation and Stop immediately without restarting Antigravity when opt-out marker exists", async () => {
+    const mod = (await import(pathToFileURL(SCRIPT_ABS).href)) as HookModule;
+    const dir = mkTmp("hamiji-compact-optout-");
+    const optOutPath = path.join(dir, "compact-hook-disabled");
+    const crossPath = writeJsonl(dir, "cross.jsonl", [
+      { type: "PLANNER_RESPONSE", input_tokens: 5_000, cache_read_tokens: 410_000 },
+    ]);
+
+    expect(mod.disableCompactReminderHook({ optOutPath }).disabled).toBe(true);
+    expect(mod.handlePreInvocation({ transcriptPath: crossPath, modelName: "gemini-4-neon" }, { optOutPath })).toEqual({});
+    expect(mod.handleStop({ transcriptPath: crossPath, terminationReason: "NO_TOOL_CALL" }, { optOutPath })).toEqual({});
+
+    fs.rmSync(optOutPath, { force: true });
+    expect(mod.handlePreInvocation({ transcriptPath: crossPath, modelName: "gemini-4-neon" }, { optOutPath })).toHaveProperty("injectSteps");
+    expect(mod.handleStop({ transcriptPath: crossPath, terminationReason: "NO_TOOL_CALL" }, { optOutPath })).toHaveProperty("decision", "continue");
   });
 });

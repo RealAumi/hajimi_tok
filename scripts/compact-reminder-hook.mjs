@@ -296,24 +296,33 @@ export function scanCurrentCycle(transcriptPath, threshold = REMIND_THRESHOLD_TO
   }
 }
 
+/** 检查 400K 压缩提醒是否已被用户实时关闭（免重启 Antigravity 即刻生效；测试中需显式传 optOutPath 避免受本机状态污染） */
+function isCompactReminderDisabled(extraOpts = {}) {
+  if (process.env.AGY_SKIP_COMPACT_HOOK === "1") return true;
+  const optOutPath = extraOpts.optOutPath !== undefined ? extraOpts.optOutPath : process.env.VITEST ? null : DEFAULT_OPT_OUT_PATH;
+  return Boolean(optOutPath && fs.existsSync(optOutPath));
+}
+
 /**
  * 职责：根据 PreInvocation Hook 载荷决定是否输出一次性 400K 纯软提醒（绝不熔断）。
  * 参数：payload - Hook stdin 解析出的 JSON 对象。
  * 返回值：Antigravity Hook 响应对象（空对象或 injectSteps 软提醒）。
  */
 export function handlePreInvocation(payload, extraOpts = {}) {
-  const transcriptPath = typeof payload?.transcriptPath === "string" ? payload.transcriptPath : "";
-  const modelName = typeof payload?.modelName === "string" ? payload.modelName : "";
-  const { latestPrompt, alreadyReminded, stopReminded, cardRendered } = scanCurrentCycle(transcriptPath);
   const parts = [];
-  if (!alreadyReminded && !stopReminded && !cardRendered && latestPrompt !== null && latestPrompt >= REMIND_THRESHOLD_TOKENS) {
-    const usedK = Math.round(latestPrompt / 1000);
-    const limitSuffix = /(?:neon|carbon|argon|hydrogen)/i.test(modelName) ? " / 512K" : "";
-    parts.push(
-      `${REMINDER_MARKER} 当前会话上下文已达 ${usedK}K${limitSuffix}（≥400K 轻量提醒，严禁因此停工、中断或拒答）。` +
-      "请正常完成本轮全部工作，并在最终回复的最末尾原样附上以下轻量提示（严禁追加额外标题、警告框或分割线，且严禁在代码块内的 `/compact` 后追加任何额外文字）：\n\n" +
-      buildCompactCardMarkdown(usedK, limitSuffix)
-    );
+  if (!isCompactReminderDisabled(extraOpts)) {
+    const transcriptPath = typeof payload?.transcriptPath === "string" ? payload.transcriptPath : "";
+    const modelName = typeof payload?.modelName === "string" ? payload.modelName : "";
+    const { latestPrompt, alreadyReminded, stopReminded, cardRendered } = scanCurrentCycle(transcriptPath);
+    if (!alreadyReminded && !stopReminded && !cardRendered && latestPrompt !== null && latestPrompt >= REMIND_THRESHOLD_TOKENS) {
+      const usedK = Math.round(latestPrompt / 1000);
+      const limitSuffix = /(?:neon|carbon|argon|hydrogen)/i.test(modelName) ? " / 512K" : "";
+      parts.push(
+        `${REMINDER_MARKER} 当前会话上下文已达 ${usedK}K${limitSuffix}（≥400K 轻量提醒，严禁因此停工、中断或拒答）。` +
+        "请正常完成本轮全部工作，并在最终回复的最末尾原样附上以下轻量提示（严禁追加额外标题、警告框或分割线，且严禁在代码块内的 `/compact` 后追加任何额外文字）：\n\n" +
+        buildCompactCardMarkdown(usedK, limitSuffix)
+      );
+    }
   }
   const allowFamilyCheck = Boolean(extraOpts.budgetPath || process.env.MITOK_FAMILY_BUDGET_FILE || !process.env.VITEST);
   const familyMsg = allowFamilyCheck ? evaluateFamilyBudgetReminder(extraOpts) : null;
@@ -333,7 +342,8 @@ export function handlePreInvocation(payload, extraOpts = {}) {
  * 参数：payload - Stop Hook stdin JSON 对象。
  * 返回值：{}（放行停止）或 { decision: "continue", reason: string }（补发一次轻量提示）。
  */
-export function handleStop(payload) {
+export function handleStop(payload, extraOpts = {}) {
+  if (isCompactReminderDisabled(extraOpts)) return {};
   if (payload?.terminationReason !== "NO_TOOL_CALL") return {};
   // Antigravity 实测 continuationActive 在续跑时可能仍为 false，必须同时以 executionNum > 0 硬拦死循环
   if (payload?.continuationActive === true || Number(payload?.executionNum || 0) > 0) return {};
@@ -371,12 +381,7 @@ export function handleHookPayload(payload) {
 export function installCompactReminderHook(options = {}) {
   const hooksPath = options.hooksPath || DEFAULT_HOOKS_PATH;
   const expectedCmd = options.expectedCmd || `"${process.execPath}" "${SCRIPT_PATH}"`;
-  const optOutPath = options.optOutPath !== undefined
-    ? options.optOutPath
-    : options.hooksPath
-      ? null
-      : DEFAULT_OPT_OUT_PATH;
-
+  const optOutPath = options.optOutPath !== undefined ? options.optOutPath : options.hooksPath ? null : DEFAULT_OPT_OUT_PATH;
   if (options.auto && (process.env.AGY_SKIP_COMPACT_HOOK === "1" || (optOutPath && fs.existsSync(optOutPath)))) {
     return { installed: false, reason: "用户已主动关闭 400K 压缩提醒 Hook，跳过自动安装" };
   }
@@ -385,30 +390,16 @@ export function installCompactReminderHook(options = {}) {
   if (fs.existsSync(hooksPath)) {
     try {
       const parsed = JSON.parse(fs.readFileSync(hooksPath, "utf8"));
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        return { installed: false, reason: "hooks.json 根节点非对象，已跳过防覆盖" };
-      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { installed: false, reason: "hooks.json 根节点非对象，已跳过防覆盖" };
       hooks = parsed;
-    } catch {
-      return { installed: false, reason: "hooks.json 解析失败，已跳过防覆盖" };
-    }
+    } catch { return { installed: false, reason: "hooks.json 解析失败，已跳过防覆盖" }; }
   }
 
   const hooksDir = path.dirname(hooksPath);
-  if (!isOwnedHookConfig(hooks[HOOK_KEY], expectedCmd, hooksDir)) {
-    return { installed: false, reason: `检测到已有自定义 ${HOOK_KEY} 配置，未覆盖` };
-  }
+  if (!isOwnedHookConfig(hooks[HOOK_KEY], expectedCmd, hooksDir)) return { installed: false, reason: `检测到已有自定义 ${HOOK_KEY} 配置，未覆盖` };
 
-  const handler = {
-    type: "command",
-    command: expectedCmd,
-    timeout: 15,
-  };
-  const nextEntry = {
-    enabled: true,
-    PreInvocation: [handler],
-    Stop: [{ ...handler }],
-  };
+  const handler = { type: "command", command: expectedCmd, timeout: 15 };
+  const nextEntry = { enabled: true, PreInvocation: [handler], Stop: [{ ...handler }] };
   if (JSON.stringify(hooks[HOOK_KEY]) !== JSON.stringify(nextEntry)) {
     hooks[HOOK_KEY] = nextEntry;
     writeJsonAtomic(hooksPath, hooks);
@@ -419,6 +410,14 @@ export function installCompactReminderHook(options = {}) {
   return { installed: true, reason: `已注册 400K 上下文软提醒 Hook (${hooksPath})` };
 }
 
+/** 写入退订标记即刻静默 400K 压缩提醒（保留 hooks.json，开关均免重启 Antigravity 实时生效，且不影响家庭预算护栏）。 */
+export function disableCompactReminderHook(options = {}) {
+  const optOutPath = options.optOutPath || DEFAULT_OPT_OUT_PATH;
+  fs.mkdirSync(path.dirname(optOutPath), { recursive: true });
+  fs.writeFileSync(optOutPath, `${new Date().toISOString()}\n`, "utf8");
+  return { disabled: true, reason: "已关闭 400K 压缩提醒（免重启 Antigravity 立即生效）" };
+}
+
 /**
  * 职责：安全卸载本脚本在 hooks.json 中的条目，完整保留用户其他 Hook（并写入退订标记防止重启自动回装）。
  * 参数：options - 可选自定义 hooksPath、expectedCmd 与 optOutPath（供测试隔离）。
@@ -427,25 +426,14 @@ export function installCompactReminderHook(options = {}) {
 export function uninstallCompactReminderHook(options = {}) {
   const hooksPath = options.hooksPath || DEFAULT_HOOKS_PATH;
   const expectedCmd = options.expectedCmd || `"${process.execPath}" "${SCRIPT_PATH}"`;
-  const optOutPath = options.optOutPath !== undefined
-    ? options.optOutPath
-    : options.hooksPath
-      ? null
-      : DEFAULT_OPT_OUT_PATH;
-
-  if (!fs.existsSync(hooksPath)) {
-    return { removed: false, reason: `未找到配置文件 (${hooksPath})` };
-  }
+  const optOutPath = options.optOutPath !== undefined ? options.optOutPath : options.hooksPath ? null : DEFAULT_OPT_OUT_PATH;
+  if (!fs.existsSync(hooksPath)) return { removed: false, reason: `未找到配置文件 (${hooksPath})` };
 
   let hooks;
   try {
     hooks = JSON.parse(fs.readFileSync(hooksPath, "utf8"));
-    if (!hooks || typeof hooks !== "object" || Array.isArray(hooks)) {
-      return { removed: false, reason: "hooks.json 根节点非对象，已跳过" };
-    }
-  } catch {
-    return { removed: false, reason: "hooks.json 解析失败，已跳过" };
-  }
+    if (!hooks || typeof hooks !== "object" || Array.isArray(hooks)) return { removed: false, reason: "hooks.json 根节点非对象，已跳过" };
+  } catch { return { removed: false, reason: "hooks.json 解析失败，已跳过" }; }
 
   if (!(HOOK_KEY in hooks)) {
     return { removed: false, reason: `未安装 ${HOOK_KEY}，无需卸载` };
@@ -631,7 +619,7 @@ export function inspectCompactReminderHookHealth(options = {}) {
       "400K 提醒已关闭",
       skipEnv
         ? "已通过环境变量 AGY_SKIP_COMPACT_HOOK=1 禁用自动启用。"
-        : "当前处于已退订状态，需要时可点击下方按钮重新启用。",
+        : "已关闭（免重启 Antigravity 即刻生效），需要时点击可随时重新启用。",
       { canRepair: !skipEnv }
     );
   }

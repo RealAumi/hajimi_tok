@@ -58,11 +58,16 @@ export function CompactHookIndicator() {
   }
 
   const isOk = health.status === "ok";
+  const isDisabled = health.status === "disabled";
   const handleClick = async () => {
     if (busy) return;
     setBusy(true);
     try {
-      if (!isOk && health.canRepair) {
+      if (isOk) {
+        const res = await fetch("/api/hook/compact/disable", { method: "POST" });
+        const data = (await res.json()) as CompactHookHealth;
+        if (data && typeof data.status === "string") setHealth(data);
+      } else if (health.canRepair) {
         const res = await fetch("/api/hook/compact/repair", { method: "POST" });
         const data = (await res.json()) as CompactHookHealth;
         if (data && typeof data.status === "string") setHealth(data);
@@ -77,25 +82,27 @@ export function CompactHookIndicator() {
   };
 
   const statusLabel = isOk
-    ? "正常"
-    : health.status === "disabled"
+    ? "已开启"
+    : isDisabled
       ? "已关闭"
       : health.status === "warn"
         ? "需注意"
         : "异常";
-  const tooltipTitle = `400K 上下文压缩提醒 Hook · ${statusLabel}`;
+  const tooltipTitle = `400K /compact 提醒 · ${statusLabel}`;
   const tooltipDetail = isOk
-    ? "单会话上下文达 400K 时自动提醒 /compact · 点击复检"
-    : health.lastErrorSnippet
-      ? `${health.summary}：${health.lastErrorSnippet}`
-      : health.summary;
-  const tooltipAction = isOk
+    ? "上下文达 400K 时提醒压缩 · 点击关闭"
+    : isDisabled
+      ? health.canRepair
+        ? "点击重新开启（即刻生效）"
+        : "已通过环境变量禁用"
+      : health.lastErrorSnippet
+        ? `${health.summary}：${health.lastErrorSnippet}`
+        : health.summary;
+  const tooltipAction = isOk || isDisabled
     ? null
     : health.canRepair
-      ? health.status === "disabled"
-        ? "点击重新启用 · 单会话达 400K 自动提醒 /compact"
-        : "点击一键修复 · 单会话达 400K 自动提醒 /compact"
-      : "单会话达 400K 自动提醒 /compact · 点击复检";
+      ? "点击一键修复"
+      : "点击复检";
   const ariaLabel = tooltipAction
     ? `${tooltipTitle}，${tooltipDetail}，${tooltipAction}`
     : `${tooltipTitle}，${tooltipDetail}`;
@@ -113,18 +120,22 @@ export function CompactHookIndicator() {
           className={`h-7 w-7 shrink-0 gap-1.5 rounded-lg p-0 text-[11px] font-medium tabular-nums sm:h-8 sm:w-auto sm:px-2 ${
             isOk
               ? "border-emerald-500/35 bg-emerald-500/8 text-emerald-700 hover:bg-emerald-500/12 dark:text-emerald-300"
-              : "border-red-500/45 bg-red-500/10 text-red-700 hover:bg-red-500/15 dark:text-red-300"
+              : isDisabled
+                ? "border-orange-500/45 bg-orange-500/10 text-orange-700 hover:bg-orange-500/15 dark:text-orange-300"
+                : "border-red-500/45 bg-red-500/10 text-red-700 hover:bg-red-500/15 dark:text-red-300"
           }`}
         >
           <span className="relative flex size-2 shrink-0 items-center justify-center">
-            {!isOk && (
+            {!isOk && !isDisabled && (
               <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-red-400 opacity-75" />
             )}
             <span
               className={`relative inline-flex size-2 rounded-full ${
                 isOk
                   ? "bg-emerald-500 shadow-[0_0_6px_rgba(16,185,129,0.55)]"
-                  : "bg-red-500 shadow-[0_0_6px_rgba(239,68,68,0.65)]"
+                  : isDisabled
+                    ? "bg-orange-500 shadow-[0_0_6px_rgba(249,115,22,0.6)]"
+                    : "bg-red-500 shadow-[0_0_6px_rgba(239,68,68,0.65)]"
               }`}
             />
           </span>

@@ -122,8 +122,10 @@ export function App() {
       ? initViewPrefs.chartWindow
       : "60"
   );
-  // 跨图联动「按日 / 今日」视图：任意图表点击按日或今日时，缓存率与每日消耗同步切换
-  const [chartGranularity, setChartGranularity] = useState<"7d" | "today">(() => readStoredJson<string>("agy_chart_granularity_v2", "7d") === "today" ? "today" : "7d");
+  // 跨图联动「按日 / 今日」视图：任意图表点击按日或今日时，缓存率与每日消耗同步切换；切周期或历史周期首屏自动落回「按日」避免今日空图
+  const [chartGranularity, setChartGranularity] = useState<"7d" | "today">(() =>
+    !isSealedHistoricalCycle(cycle) && cycle !== "prev-7d" && readStoredJson<string>("agy_chart_granularity_v2", "7d") === "today" ? "today" : "7d"
+  );
   const [manualGranularity, setManualGranularity] = useState(false);
   const [cacheTtlMode, setCacheTtlMode] = useState(false);
   const syncGranularity = useCallback((next: "7d" | "today" | "ttl") => {
@@ -131,6 +133,13 @@ export function App() {
     if (next === "ttl") { setCacheTtlMode(true); return; }
     setCacheTtlMode(false); setChartGranularity(next); writeStoredJson("agy_chart_granularity_v2", next);
   }, []);
+  const handleCycleChange = useCallback((next: QuotaCycleMode) => {
+    setCycle(next);
+    if (next !== cycle && chartGranularity === "today") {
+      setChartGranularity("7d");
+      writeStoredJson("agy_chart_granularity_v2", "7d");
+    }
+  }, [cycle, chartGranularity]);
   const chartWindowRef = useRef<NodeWindowKey>(chartWindow);
   chartWindowRef.current = chartWindow;
   const [hoveredNodeSeq, setHoveredNodeSeq] = useState<number | null>(null);
@@ -521,7 +530,7 @@ export function App() {
                   (availableCycles.length > 0 ? availableCycles.some((opt) => opt.key === cycle) : cycle === "7d" || cycle === "prev-7d");
                 const { fallbackCycleLabel, compactCycleLabel } = resolveCycleSelectLabels(cycle, summary?.quotaWindow?.label, formatDateTime);
                 return (
-                  <Select value={cycle} onValueChange={(v) => setCycle(v as QuotaCycleMode)} onOpenChange={handleCycleMenuOpenChange}>
+                  <Select value={cycle} onValueChange={(v) => handleCycleChange(v as QuotaCycleMode)} onOpenChange={handleCycleMenuOpenChange}>
                     <SelectTrigger
                       size="sm"
                       className="h-7 min-w-0 flex-1 rounded-lg px-2 text-xs font-medium tabular-nums sm:h-8 sm:w-auto sm:flex-none sm:min-w-[172px] sm:max-w-[258px] sm:px-2.5"
