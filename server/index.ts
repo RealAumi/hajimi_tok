@@ -17,6 +17,7 @@ import { createMultiSourceTelemetryService } from "./multiSource";
 import { startQuotaAlertLoop } from "./quotaAlert";
 import { createWakeQuotaRefresher, getLatestQuotaFileMtimeMs } from "./quotaWake";
 import { fetchAndCacheRemoteSharedResets, readLiveQuotaSnapshots } from "./resetStore";
+import { fetchCrowdSharedResets, reportOfficialResetsToSupabase } from "./sharedResetSync";
 import { discoverLocalDataSources, sanitizeSourceSlug } from "./sources";
 
 const PORT = Number(process.env.PORT || 4318); // 主 HTTP 监听端口
@@ -571,6 +572,7 @@ function startAgyQuotaSyncLoop(provider: TelemetryProvider): () => void {
           usageSig: signal.usageSig,
           nowMs: startedAtMs,
         });
+        if (succeededCount > 0) void reportOfficialResetsToSupabase();
         scheduleNext(computeJitteredDelayMs(intervalMs));
         return;
       }
@@ -703,12 +705,15 @@ function startRemoteSharedResetsSyncLoop(): () => void {
   const runOnce = () => {
     if (disposed || running) return;
     running = true;
-    fetchAndCacheRemoteSharedResets({ etag })
-      .then((res) => {
+    void (async () => {
+      try {
+        const extraEntries = await fetchCrowdSharedResets();
+        const res = await fetchAndCacheRemoteSharedResets({ etag, extraEntries });
         etag = res.etag;
-        if (res.updated) console.log(`[MiTok] Synced remote shared-resets.json (${res.count} entries)`);
-      })
-      .finally(() => { running = false; });
+        if (res.updated) console.log(`[MiTok] Synced remote shared-resets (${res.count} entries, crowd=${extraEntries.length})`);
+        await reportOfficialResetsToSupabase();
+      } finally { running = false; }
+    })();
   };
   const initTimer = setTimeout(runOnce, 8_000);
   const pollTimer = setInterval(runOnce, REMOTE_RESETS_INTERVAL_MS);

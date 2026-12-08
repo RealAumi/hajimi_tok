@@ -21,3 +21,4 @@
 - `familyPool.test.ts`｜家庭拼车纯 7d 总池百分比平分、校准黑洞反推、重置前余量宽限期、远程看板成员令牌越权拦截与强制匿名、Token 轮换及本地 PreInvocation 百分比提醒去重集成测试
 - `fastBoot.test.ts`｜远程看板 1-RTT 极速首屏直出（剥离同源 `crossorigin` 消除 Safari 双 TLS 握手、主 CSS 内联、Brotli HTML 压缩、按 `mitok_v` Cookie 内联预热首屏 JSON 与 XSS 转义、以及前端一次性消费复用）回归测试
 - `incrementalScan.test.ts`｜`transcript.jsonl` 增量尾部/半行/截断解析、SQLite `gen_metadata` 主键尾部增量扫描、`GET /api/sources?lite=1` 与根静态 PNG `ETag`/304 缓存回归测试
+- `resetCrowdSync.test.ts`｜本机官方 `live-quota` 锚点优先覆盖 18h 公共偏移、远端/共建重置表 12h 择早归并，以及 Supabase 全网共建重置日历匿名拉取与已登录脱敏上报单测

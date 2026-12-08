@@ -560,6 +560,131 @@ BEGIN
 END;
 $$;
 
+-- 7c. 全网共建公共重置日历表与安全共识 RPC（零隐私：仅收经证实的“老周期提前打断”事件，拦截新增用户与自然 7 天到期，底表禁止直查，至少 3 个独立账号共识才对外公开）
+CREATE TABLE IF NOT EXISTS public.mitok_reset_reports (
+  user_uid uuid NOT NULL,
+  pool text NOT NULL CHECK (pool IN ('gemini', 'claude')),
+  day_bucket text NOT NULL,
+  cycle_start_at timestamptz NOT NULL,
+  prev_cycle_start_at timestamptz NOT NULL,
+  reported_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (user_uid, pool, day_bucket)
+);
+
+ALTER TABLE public.mitok_reset_reports ADD COLUMN IF NOT EXISTS prev_cycle_start_at timestamptz;
+
+CREATE INDEX IF NOT EXISTS idx_mitok_reset_reports_pool_start
+  ON public.mitok_reset_reports (pool, cycle_start_at DESC);
+
+DROP FUNCTION IF EXISTS public.mitok_report_quota_reset(text, timestamptz);
+CREATE OR REPLACE FUNCTION public.mitok_report_quota_reset(
+  p_pool text,
+  p_cycle_start_at timestamptz,
+  p_prev_cycle_start_at timestamptz
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_uid uuid := auth.uid();
+  v_pool text := lower(trim(COALESCE(p_pool, '')));
+  v_day text;
+  v_gap interval;
+BEGIN
+  IF v_uid IS NULL THEN
+    RAISE EXCEPTION 'Unauthorized';
+  END IF;
+  IF public.mitok_is_arena_banned(v_uid) THEN
+    RAISE EXCEPTION 'Forbidden';
+  END IF;
+  IF v_pool NOT IN ('gemini', 'claude') THEN
+    RAISE EXCEPTION 'Invalid pool';
+  END IF;
+  IF p_cycle_start_at IS NULL
+     OR p_prev_cycle_start_at IS NULL
+     OR p_cycle_start_at < now() - interval '7 days 1 hour'
+     OR p_cycle_start_at > now() + interval '10 minutes' THEN
+    RAISE EXCEPTION 'Out of range reset timestamps';
+  END IF;
+  v_gap := p_cycle_start_at - p_prev_cycle_start_at;
+  -- 硬门禁：仅接收 3 小时 ~ 6 天 18 小时之间的中途提前重置，彻底过滤新增用户与自然 7 天到期重置
+  IF v_gap < interval '3 hours' OR v_gap > interval '6 days 18 hours' THEN
+    RAISE EXCEPTION 'Not an early reset';
+  END IF;
+  v_day := to_char(p_cycle_start_at AT TIME ZONE 'UTC', 'YYYY-MM-DD');
+  INSERT INTO public.mitok_reset_reports (user_uid, pool, day_bucket, cycle_start_at, prev_cycle_start_at, reported_at)
+  VALUES (v_uid, v_pool, v_day, p_cycle_start_at, p_prev_cycle_start_at, now())
+  ON CONFLICT (user_uid, pool, day_bucket) DO UPDATE SET
+    cycle_start_at = EXCLUDED.cycle_start_at,
+    prev_cycle_start_at = EXCLUDED.prev_cycle_start_at,
+    reported_at = now()
+  WHERE abs(EXTRACT(EPOCH FROM (mitok_reset_reports.cycle_start_at - EXCLUDED.cycle_start_at))) > 300;
+  RETURN jsonb_build_object('ok', true, 'pool', v_pool, 'cycle_start_at', p_cycle_start_at);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.mitok_public_shared_resets(
+  p_min_reporters integer DEFAULT 3
+)
+RETURNS TABLE (
+  id text,
+  "timestamp" timestamptz,
+  pool text,
+  note text,
+  reporter_count integer
+)
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  WITH ordered AS (
+    SELECT
+      user_uid,
+      pool,
+      cycle_start_at,
+      CASE
+        WHEN LAG(cycle_start_at) OVER (PARTITION BY pool ORDER BY cycle_start_at) IS NULL
+          OR cycle_start_at - LAG(cycle_start_at) OVER (PARTITION BY pool ORDER BY cycle_start_at) > interval '12 hours'
+        THEN 1 ELSE 0
+      END AS is_new_wave
+    FROM public.mitok_reset_reports
+    WHERE cycle_start_at >= now() - interval '180 days'
+      AND prev_cycle_start_at IS NOT NULL
+      AND (cycle_start_at - prev_cycle_start_at) BETWEEN interval '3 hours' AND interval '6 days 18 hours'
+  ),
+  waves AS (
+    SELECT user_uid, pool, cycle_start_at,
+      SUM(is_new_wave) OVER (PARTITION BY pool ORDER BY cycle_start_at) AS wave_id
+    FROM ordered
+  ),
+  stats AS (
+    SELECT
+      pool,
+      wave_id,
+      COUNT(DISTINCT user_uid)::integer AS reporter_count,
+      PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY EXTRACT(EPOCH FROM cycle_start_at)) AS median_epoch
+    FROM waves
+    GROUP BY pool, wave_id
+    HAVING COUNT(DISTINCT user_uid) >= GREATEST(3, COALESCE(p_min_reporters, 3))
+  )
+  SELECT
+    'crowd:' || s.pool || ':' || to_char(MIN(w.cycle_start_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS id,
+    MIN(w.cycle_start_at) AS "timestamp",
+    s.pool,
+    '全网共识重置（' || s.reporter_count || ' 人同步）' AS note,
+    s.reporter_count
+  FROM stats s
+  JOIN waves w
+    ON w.pool = s.pool
+   AND w.wave_id = s.wave_id
+   AND EXTRACT(EPOCH FROM w.cycle_start_at) >= s.median_epoch - 21600
+  GROUP BY s.pool, s.wave_id, s.reporter_count
+  ORDER BY MIN(w.cycle_start_at) ASC;
+$$;
+
 -- 8. 启用 RLS 与严格组内隔离策略
 ALTER TABLE public.mitok_family_groups ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.mitok_family_members ENABLE ROW LEVEL SECURITY;
@@ -567,6 +692,7 @@ ALTER TABLE public.mitok_family_usage ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.mitok_arena_entries ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.mitok_arena_devices ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.mitok_arena_bans ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.mitok_reset_reports ENABLE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS mitok_groups_select ON public.mitok_family_groups;
 CREATE POLICY mitok_groups_select ON public.mitok_family_groups
@@ -647,7 +773,7 @@ CREATE POLICY mitok_arena_devices_self ON public.mitok_arena_devices
   USING (user_uid = auth.uid());
 
 -- 9. 授权（标准 Supabase 角色；兼容平台如使用带实例后缀的角色名，部署时替换角色后缀即可）
-REVOKE ALL ON public.mitok_arena_bans FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON public.mitok_arena_bans, public.mitok_reset_reports FROM PUBLIC, anon, authenticated;
 REVOKE INSERT, UPDATE, DELETE ON public.mitok_arena_devices FROM authenticated;
 GRANT SELECT, UPDATE, DELETE ON public.mitok_family_groups TO authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.mitok_family_members TO authenticated;
@@ -655,10 +781,11 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON public.mitok_family_usage TO authenticat
 GRANT SELECT ON public.mitok_arena_entries TO anon;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.mitok_arena_entries TO authenticated;
 GRANT SELECT ON public.mitok_arena_devices TO authenticated;
-GRANT ALL ON public.mitok_family_groups, public.mitok_family_members, public.mitok_family_usage, public.mitok_arena_entries, public.mitok_arena_devices, public.mitok_arena_bans TO service_role;
+GRANT ALL ON public.mitok_family_groups, public.mitok_family_members, public.mitok_family_usage, public.mitok_arena_entries, public.mitok_arena_devices, public.mitok_arena_bans, public.mitok_reset_reports TO service_role;
 GRANT EXECUTE ON FUNCTION
   public.mitok_is_arena_banned(uuid),
-  public.mitok_models_sane(jsonb, bigint, numeric)
+  public.mitok_models_sane(jsonb, bigint, numeric),
+  public.mitok_public_shared_resets(integer)
 TO anon, authenticated, service_role;
 GRANT EXECUTE ON FUNCTION
   public.mitok_is_group_member(uuid),
@@ -667,7 +794,8 @@ GRANT EXECUTE ON FUNCTION
   public.mitok_join_family_group(text, text),
   public.mitok_rotate_invite_code(uuid),
   public.mitok_merge_model_stats(jsonb),
-  public.mitok_sync_arena_device(text, text, bigint, numeric, bigint, numeric, integer, numeric, numeric, bigint, numeric, numeric, boolean, text, boolean, jsonb, jsonb, jsonb)
+  public.mitok_sync_arena_device(text, text, bigint, numeric, bigint, numeric, integer, numeric, numeric, bigint, numeric, numeric, boolean, text, boolean, jsonb, jsonb, jsonb),
+  public.mitok_report_quota_reset(text, timestamptz, timestamptz)
 TO authenticated, service_role;
 
 NOTIFY pgrst, 'reload schema';

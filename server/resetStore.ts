@@ -18,6 +18,9 @@ import type {
 const VALID_POOLS = new Set<QuotaResetEvent["pool"]>(["all", "gemini", "claude"]); // 合法配额池枚举
 const SEVEN_DAYS_MS = 7 * 86_400_000;
 const AUTO_RESET_JITTER_MS = 30 * 60_000; // 官方 resetTime 跨采样抖动去重阈值（30 分钟）
+const LOCAL_OVERRIDE_SHARED_WINDOW_MS = 18 * 3_600_000; // 本机官方锚点覆盖同周期公共重置的时间窗（18 小时）
+const EARLY_RESET_MIN_GAP_MS = 3 * 3_600_000; // 判定官方中途提前重置的最短间隔（3 小时）
+const EARLY_RESET_MAX_GAP_MS = SEVEN_DAYS_MS - 6 * 3_600_000; // 判定官方提前重置的最长间隔（6 天 18 小时，排除自然 7 天到期）
 const AUTO_LIVE_ID_PREFIX = "auto-live:"; // 由 live-quota.json 自动检测落盘的重置 ID 前缀
 export const DEFAULT_REMOTE_SHARED_RESETS_URL =
   "https://raw.githubusercontent.com/ledondev520/hajimi_tok/main/shared-resets.json";
@@ -27,9 +30,10 @@ const DEFAULT_SHARED_RESETS_PATH = path.resolve(
   "shared-resets.json"
 ); // 仓库内置全员强制重置公共种子文件路径
 
-/** 本机 resets.json 落盘条目（兼容旧格式，新增可选 dismissed 墓碑以支持个人隐藏某条公共重置） */
+/** 本机 resets.json 落盘条目（兼容旧格式，含可选 dismissed 墓碑与经证实提前重置的 prevTimestamp） */
 interface StoredLocalResetEvent extends QuotaResetEvent {
   dismissed?: boolean;
+  prevTimestamp?: string;
 }
 
 /** 严格读取并解析 JSON 文件（文件损坏时抛带路径的清晰错误以阻断误覆盖） */
@@ -111,7 +115,15 @@ function normalizeResetList(raw: unknown, keepDismissed = false): StoredLocalRes
     seen.add(dedupeKey);
     const id = typeof obj.id === "string" && obj.id.trim() ? obj.id.trim() : crypto.randomUUID();
     const note = typeof obj.note === "string" ? obj.note.trim().slice(0, 120) : "";
-    out.push(dismissed ? { id, timestamp: iso, pool, note: "", dismissed: true } : { id, timestamp: iso, pool, note });
+    const prevMs = typeof obj.prevTimestamp === "string" ? Date.parse(obj.prevTimestamp.trim()) : Number.NaN;
+    const prevTimestamp = keepDismissed && Number.isFinite(prevMs) && prevMs > 0 ? new Date(prevMs).toISOString() : undefined;
+    out.push(
+      dismissed
+        ? { id, timestamp: iso, pool, note: "", dismissed: true }
+        : prevTimestamp
+          ? { id, timestamp: iso, pool, note, prevTimestamp }
+          : { id, timestamp: iso, pool, note }
+    );
   }
   return out.sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
 }
@@ -200,13 +212,20 @@ export function createResetStore(
       }
     }
 
+    const localActiveList = [...localActiveByKey.values()];
     const merged: QuotaResetEvent[] = [];
     for (const s of shared) {
       const key = `${s.timestamp}|${s.pool}`;
       if (dismissedKeys.has(key) || localActiveByKey.has(key)) continue;
+      // 同池存在 18 小时内的本机官方/手动锚点时，优先使用本机精确时间替代公共偏移时间
+      const sMs = Date.parse(s.timestamp);
+      const overriddenByLocal = localActiveList.some(
+        (l) => l.pool === s.pool && Math.abs(Date.parse(l.timestamp) - sMs) <= LOCAL_OVERRIDE_SHARED_WINDOW_MS
+      );
+      if (overriddenByLocal) continue;
       merged.push(s);
     }
-    for (const l of localActiveByKey.values()) {
+    for (const l of localActiveList) {
       merged.push(l);
     }
     return merged.sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
@@ -305,6 +324,7 @@ export function createResetStore(
       } catch {
         return mergeAll(readLocalSafe());
       }
+      const shared = readShared();
       const merged = mergeAll(localRaw);
       let changed = false;
       for (const [poolKey, snap] of Object.entries(liveSnapshots)) {
@@ -317,43 +337,62 @@ export function createResetStore(
         const cycleStartMs = resetMs - SEVEN_DAYS_MS;
         if (cycleStartMs <= 0 || cycleStartMs > nowMs + 60_000) continue;
 
-        const nearExisting =
-          merged.some((r) => (r.pool === pool || r.pool === "all") && Math.abs(Date.parse(r.timestamp) - cycleStartMs) <= AUTO_RESET_JITTER_MS) ||
-          localRaw.some((r) => r.dismissed && (r.pool === pool || r.pool === "all") && Math.abs(Date.parse(r.timestamp) - cycleStartMs) <= AUTO_RESET_JITTER_MS);
-        if (nearExisting) continue;
+        // 仅对本机已有条目与墓碑做 ±30 分钟去重，允许本机官方锚点精准覆盖附近公共表时间
+        const nearLocal = localRaw.some(
+          (r) => (r.pool === pool || r.pool === "all") && Math.abs(Date.parse(r.timestamp) - cycleStartMs) <= AUTO_RESET_JITTER_MS
+        );
+        if (nearLocal) continue;
 
-        let latestActiveMs = 0;
-        for (const r of merged) {
-          if (r.pool !== pool && r.pool !== "all") continue;
-          const t = Date.parse(r.timestamp);
-          if (t <= nowMs + 60_000 && t > latestActiveMs) latestActiveMs = t;
-        }
-        const computedActiveStartMs = activePoolWindowStarts?.[pool] ?? 0;
-        const effectiveAnchorMs =
-          Number.isFinite(computedActiveStartMs) && computedActiveStartMs > latestActiveMs && computedActiveStartMs <= nowMs + 60_000
-            ? computedActiveStartMs
-            : latestActiveMs;
-        if (effectiveAnchorMs > 0 && cycleStartMs <= effectiveAnchorMs + AUTO_RESET_JITTER_MS) continue;
+        const matchingShared = shared.find(
+          (s) => s.pool === pool && Math.abs(Date.parse(s.timestamp) - cycleStartMs) <= LOCAL_OVERRIDE_SHARED_WINDOW_MS
+        );
+        const exactSharedMatch = Boolean(matchingShared && Math.abs(Date.parse(matchingShared.timestamp) - cycleStartMs) <= 60_000);
+        if (exactSharedMatch) continue;
 
         const iso = new Date(cycleStartMs).toISOString();
-        const isEarly = effectiveAnchorMs > 0 && cycleStartMs < effectiveAnchorMs + SEVEN_DAYS_MS - AUTO_RESET_JITTER_MS;
-        // 已有旧重置且已自然到期超过 7 天（且非活跃自然周期中途提前重置）时无需补写冗余锚点
-        if (effectiveAnchorMs > 0 && !isEarly) continue;
+        const computedActiveStartMs = activePoolWindowStarts?.[pool] ?? 0;
+        const verifiedPrevMs =
+          Number.isFinite(computedActiveStartMs) && computedActiveStartMs > 0 && computedActiveStartMs <= nowMs + 60_000
+            ? computedActiveStartMs
+            : 0;
+        const verifiedGapMs = verifiedPrevMs > 0 ? cycleStartMs - verifiedPrevMs : 0;
+        // 仅当本机旧活跃周期有真实消耗（非新增用户）且在 3h~6d18h 被提前打断（非自然 7d 到期）时，标记 prevTimestamp 供共建上报
+        const verifiedPrevIso =
+          verifiedGapMs >= EARLY_RESET_MIN_GAP_MS && verifiedGapMs <= EARLY_RESET_MAX_GAP_MS
+            ? new Date(verifiedPrevMs).toISOString()
+            : undefined;
+        let note = "官方周周期重置（自动检测）";
+        if (matchingShared) {
+          note = "官方重置（本机校准）";
+        } else {
+          let latestActiveMs = 0;
+          for (const r of merged) {
+            if (r.pool !== pool && r.pool !== "all") continue;
+            const t = Date.parse(r.timestamp);
+            if (t <= nowMs + 60_000 && t > latestActiveMs) latestActiveMs = t;
+          }
+          const effectiveAnchorMs = verifiedPrevMs > latestActiveMs ? verifiedPrevMs : latestActiveMs;
+          if (effectiveAnchorMs > 0 && cycleStartMs <= effectiveAnchorMs + AUTO_RESET_JITTER_MS) continue;
+          const isEarly = effectiveAnchorMs > 0 && cycleStartMs < effectiveAnchorMs + SEVEN_DAYS_MS - AUTO_RESET_JITTER_MS;
+          // 已有旧重置且已自然到期超过 7 天（且非活跃自然周期中途提前重置）时无需补写冗余锚点
+          if (effectiveAnchorMs > 0 && !isEarly) continue;
+          note = isEarly ? "官方提前重置（自动检测）" : "官方周周期重置（自动检测）";
+        }
         const entry: StoredLocalResetEvent = {
           id: `${AUTO_LIVE_ID_PREFIX}${pool}:${iso}`,
           timestamp: iso,
           pool,
-          note: isEarly ? "官方提前重置（自动检测）" : "官方周周期重置（自动检测）",
+          note,
+          ...(verifiedPrevIso ? { prevTimestamp: verifiedPrevIso } : {}),
         };
         localRaw.push(entry);
-        merged.push({ ...entry, source: "local" });
         changed = true;
       }
       if (!changed) return merged;
       try {
         return writeLocalRaw(localRaw);
       } catch {
-        return merged;
+        return mergeAll(localRaw);
       }
     },
   };
@@ -674,41 +713,61 @@ export function mergeLiveQuotaSnapshots(
   return out;
 }
 
-/** 静默从远端公共仓库按 ETag 拉取最新 shared-resets.json 并原子缓存到本地（离线/异常零报错降级）。 */
+/** 静默从远端公共仓库（及可选额外共建源）拉取最新公共重置列表并原子缓存到本地（离线/异常零报错降级）。 */
 export async function fetchAndCacheRemoteSharedResets(options?: {
   url?: string;
   cachePath?: string;
   etag?: string;
   timeoutMs?: number;
+  extraEntries?: unknown[];
 }): Promise<{ updated: boolean; count: number; etag: string }> {
-  const url = (options?.url || process.env.MITOK_SHARED_RESETS_URL || DEFAULT_REMOTE_SHARED_RESETS_URL).trim();
+  const url = (options?.url !== undefined ? options.url : (process.env.MITOK_SHARED_RESETS_URL || DEFAULT_REMOTE_SHARED_RESETS_URL)).trim();
   const cachePath = resolveRemoteSharedResetsPath(options?.cachePath);
   const prevEtag = options?.etag || "";
-  if (!url) return { updated: false, count: 0, etag: prevEtag };
-  try {
-    const res = await fetch(url, {
-      headers: prevEtag ? { "If-None-Match": prevEtag } : {},
-      signal: AbortSignal.timeout(options?.timeoutMs ?? 10_000),
-    });
-    const nextEtag = res.headers.get("etag") || prevEtag;
-    if (res.status === 304 || !res.ok) return { updated: false, count: 0, etag: nextEtag };
-    const parsed: unknown = await res.json();
-    if (!Array.isArray(parsed)) return { updated: false, count: 0, etag: nextEtag };
-    const normalized = normalizeResetList(parsed, false);
-    if (normalized.length === 0) return { updated: false, count: 0, etag: nextEtag };
-    const nextText = JSON.stringify(normalized, null, 2);
-    if (fs.existsSync(cachePath)) {
-      try {
-        if (fs.readFileSync(cachePath, "utf8") === nextText) {
-          return { updated: false, count: normalized.length, etag: nextEtag };
-        }
-      } catch {
-        /* 继续覆写 */
+  const extra = Array.isArray(options?.extraEntries) ? options.extraEntries : [];
+  let fetched: unknown[] | null = null;
+  let nextEtag = prevEtag;
+  if (url) {
+    try {
+      const res = await fetch(url, {
+        headers: prevEtag ? { "If-None-Match": prevEtag } : {},
+        signal: AbortSignal.timeout(options?.timeoutMs ?? 10_000),
+      });
+      nextEtag = res.headers.get("etag") || prevEtag;
+      if (res.ok && res.status !== 304) {
+        const parsed: unknown = await res.json();
+        if (Array.isArray(parsed)) fetched = parsed;
       }
+    } catch {
+      /* 远端 GitHub 离线时保留已有缓存并继续合并共建源 */
     }
-    writeJsonFileAtomic(cachePath, normalized);
-    return { updated: true, count: normalized.length, etag: nextEtag };
-  } catch {
-    return { updated: false, count: 0, etag: prevEtag };
   }
+  if (!fetched && extra.length === 0) return { updated: false, count: 0, etag: nextEtag };
+  let existing: unknown[] = [];
+  if (!fetched && fs.existsSync(cachePath)) {
+    try {
+      const cur: unknown = JSON.parse(fs.readFileSync(cachePath, "utf8"));
+      if (Array.isArray(cur)) existing = cur;
+    } catch { /* ignore */ }
+  }
+  const mergedRaw = [...(fetched ?? existing), ...extra];
+  // 同池 12 小时内的远端公共/共建条目归并保留更早时间戳（更接近官方真实放水时刻）
+  const deduped: StoredLocalResetEvent[] = [];
+  for (const item of normalizeResetList(mergedRaw, false)) {
+    const itemMs = Date.parse(item.timestamp);
+    const dupIdx = deduped.findIndex((d) => d.pool === item.pool && Math.abs(Date.parse(d.timestamp) - itemMs) <= 12 * 3_600_000);
+    if (dupIdx === -1) deduped.push(item);
+    else if (itemMs < Date.parse(deduped[dupIdx].timestamp)) deduped[dupIdx] = item;
+  }
+  if (deduped.length === 0) return { updated: false, count: 0, etag: nextEtag };
+  const nextText = JSON.stringify(deduped, null, 2);
+  if (fs.existsSync(cachePath)) {
+    try {
+      if (fs.readFileSync(cachePath, "utf8") === nextText) {
+        return { updated: false, count: deduped.length, etag: nextEtag };
+      }
+    } catch { /* 继续覆写 */ }
+  }
+  writeJsonFileAtomic(cachePath, deduped);
+  return { updated: true, count: deduped.length, etag: nextEtag };
 }
