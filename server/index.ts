@@ -748,12 +748,15 @@ function bootstrapServer(): void {
   const primary = makeServer();
   servers.push(primary);
   primary.listen(PORT, HOST, () => {
-    const health = provider.getHealth();
-    const sources = provider.getSources?.() ?? [];
+    const sources = provider.getSourceMetas?.() ?? [];
     console.log(`[MiTok] Local server listening at http://${HOST}:${PORT} (and http://localhost:${PORT})`);
-    console.log(`[MiTok] Data source: ${health.dataDir} (convs=${health.conversationDbCount}, transcripts=${health.transcriptCount})`);
     if (sources.length > 1) console.log(`[MiTok] Sources: ${sources.map((s) => `${s.label}(${s.id})`).join(", ")}`);
-    setImmediate(() => { try { provider.getSummary({ source: "all", cycle: "7d", nodeLimit: 60 }); } catch { /* ignore */ } });
+    setImmediate(() => {
+      try {
+        const s = provider.getSummary({ source: "all", cycle: "7d", nodeLimit: 60 });
+        console.log(`[MiTok] Data source: ${s.health.dataDir} (convs=${s.health.conversationDbCount}, transcripts=${s.health.transcriptCount})`);
+      } catch { /* ignore */ }
+    });
   });
   if (HOST === "127.0.0.1") servers.push(listenOptionalMirror(makeServer, PORT, "::1"));
 
