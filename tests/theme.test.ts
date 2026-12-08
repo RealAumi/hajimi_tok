@@ -248,9 +248,10 @@ describe("theme system & virtual CSS tokens", () => {
     const closeBraces = (betweenComponentsAndTremor.match(/\}/g) || []).length;
     expect(openBraces).toBe(closeBraces);
 
-    // 移动端 / 触屏顶栏改为不透明实体色且移除 backdrop-filter，确保 iOS Safari 26 顶部状态栏采样与主题一致
+    // 顶栏全端移除 backdrop-filter 防滚动重绘卡顿，移动端 / 触屏改用不透明画布色与 iOS Safari 顶部状态栏采样一致
     expect(css).toContain("@media (max-width: 639px), (hover: none)");
-    expect(css).toContain("backdrop-filter: none");
+    expect(css).toContain(".theme-header { background-color: var(--theme-canvas); }");
+    expect(css).not.toMatch(/\.theme-header\s*\{[^}]*backdrop-filter/);
   });
 
   it("keeps index.html FOUC bgMap in exact sync with all THEME_PRESETS swatches", () => {

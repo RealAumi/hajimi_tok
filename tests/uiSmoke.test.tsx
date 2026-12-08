@@ -710,6 +710,10 @@ describe("core UI components SSR smoke render", () => {
     const { annotations, summary } = analyzeStepCacheTtl(steps, false);
     expect(annotations.map((a) => a.status)).toEqual(["normal", "normal", "kept", "short-miss", "model-switch"]);
     expect([summary.sampleCount, summary.expiredCount, summary.maxKeptGapMs]).toEqual([1, 0, 130_000]);
+    const stepChartHtml = renderToStaticMarkup(
+      <ConversationCacheRateChart steps={steps} annotations={annotations} ttlSummary={summary} overallCacheHitRate={0.5} onSelectCallIndex={() => {}} />
+    );
+    expect(stepChartHtml).toContain("#f59e0b");
 
     // 覆盖折线归因：同窗稀释、跨窗稀释、前步 <10K 稀释均不得涂红；真实短失效仍标 miss
     const mkNode = (over: Partial<CallNodePoint>): CallNodePoint => ({

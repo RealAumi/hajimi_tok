@@ -372,7 +372,7 @@ export const ConversationCacheRateChart = memo(function ConversationCacheRateCha
             const isHovered = hoveredIdx === idx;
             const isExpired = isCacheMissStatus(pt.ttl.status);
             const isCompacted = pt.ttl.status === "compacted";
-            const isModelSwitch = chart.hasMultiModel && pt.ttl.modelSwitched;
+            const isModelSwitch = pt.ttl.status === "model-switch";
             // 点数超过 80 时仅渲染异常/切模/悬停点，消除 500+ 轮会话 1,000+ SVG circle 悬停重排卡顿
             if (chart.plotted.length > 80 && !isHovered && !isExpired && !isCompacted && !isModelSwitch) {
               return null;
@@ -381,9 +381,11 @@ export const ConversationCacheRateChart = memo(function ConversationCacheRateCha
               ? "#f43f5e"
               : isCompacted
                 ? "#8b5cf6"
-                : chart.hasMultiModel
-                  ? pt.modelColor
-                  : "#10b981";
+                : isModelSwitch && !chart.hasMultiModel
+                  ? "#f59e0b"
+                  : chart.hasMultiModel
+                    ? pt.modelColor
+                    : "#10b981";
             return (
               <g key={`${pt.step.callIndex}-${pt.step.stepIndex}`}>
                 {(isHovered || isExpired || isCompacted || isModelSwitch) && (
