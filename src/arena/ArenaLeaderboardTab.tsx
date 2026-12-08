@@ -213,7 +213,7 @@ export function ArenaLeaderboardTab({
             {benchmarks.avgTps > 0 ? `${benchmarks.avgTps}` : "--"} <span className="text-xs font-normal text-[var(--theme-text-muted)]">tok/s</span>
           </div>
           <div className="mt-0.5 text-[11px] text-[var(--theme-text-muted)]">
-            实时生成 TPS 基准
+            端到端有效 TPS 基准
           </div>
         </div>
       </section>

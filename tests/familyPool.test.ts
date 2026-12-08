@@ -574,7 +574,7 @@ describe("Generic Supabase/PostgREST family cloud sync bridge", () => {
       expect(lastArena?.is_anonymous).toBe(true);
       expect(lastArena?.week_tokens).toBe(210_000);
       expect(lastArena?.week_cache_hit_rate).toBe(0.6);
-      expect(lastArena?.week_avg_tps).toBe(25);
+      expect(lastArena?.week_avg_tps).toBe(22);
       expect(JSON.stringify(lastArena)).not.toContain("Secret Plan");
 
       await fetch(`${base}/api/family/cloud/arena`, {

@@ -237,8 +237,8 @@ export function createSupabaseFamilyBridge(
     if (!force && Date.now() - lastArenaSyncedAtMs < SYNC_THROTTLE_MS) return true;
     const sum7d = provider.getSummary({ source: "all", cycle: "7d" as QuotaCycleMode, nodeLimit: 0 });
     const sumAll = provider.getSummary({ source: "all", cycle: "all" as QuotaCycleMode, nodeLimit: 0 });
-    const weekTps = Number(sum7d.totals.avgStreamingTps || sum7d.totals.avgOutputTps || 0);
-    const allTps = Number(sumAll.totals.avgStreamingTps || sumAll.totals.avgOutputTps || 0);
+    const weekTps = Number(sum7d.totals.avgOutputTps || 0);
+    const allTps = Number(sumAll.totals.avgOutputTps || 0);
     const row = {
       user_uid: cfg.userUid,
       display_name: resolveArenaDisplayName(cfg),
