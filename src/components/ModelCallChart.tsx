@@ -1,7 +1,7 @@
 /**
  * Input: React 钩子、CallNodePoint 类型、@/lib/callChartModel 数据建模器、@/lib/format、@/lib/cacheTtl、SvgChartPrimitives、@/components/ui 与 lucide-react 图标。
  * Output: 导出 ModelCallChart 模型调用节点折线图组件与 resolveModelStyle 模型图例样式解析器。
- * Pos: 看板中部紧凑趋势可视化层，将每次增量读取的模型推理调用渲染为可交互 Token、缓存率或 TPS 折线节点（src/components/ModelCallChart.tsx）。
+ * Pos: 看板中部紧凑趋势可视化层，将每次增量读取的模型推理调用渲染为可交互 Token、缓存率或 TPS 折线节点，卡片头部为统一响应式布局（移动端双行 grid、桌面端单行 flex）（src/components/ModelCallChart.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { memo, type ReactNode, useEffect, useMemo, useState } from "react";
@@ -188,28 +188,37 @@ export const ModelCallChart = memo(function ModelCallChart({
   const isSparse = visibleNodes.length <= 28;
 
   return (
-    <Card className="h-full min-w-0 gap-3 py-4">
-      <CardHeader className="space-y-2.5 px-5 pb-0">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex min-w-0 flex-wrap items-center gap-2">
+    <Card className="h-full min-w-0 gap-2.5 py-3.5 sm:py-4">
+      <CardHeader className="space-y-2 px-4 pb-0 sm:px-5">
+        <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-2 sm:flex sm:flex-wrap sm:items-center sm:gap-2">
+          <div className="order-1 flex min-w-0 items-center gap-1.5">
             {isCacheRate ? (
-              <Percent className="size-3.5 text-[var(--theme-text-muted)]" />
+              <Percent className="size-3.5 shrink-0 text-[var(--theme-text-muted)]" />
             ) : isTps ? (
-              <Gauge className="size-3.5 text-[var(--theme-text-muted)]" />
+              <Gauge className="size-3.5 shrink-0 text-[var(--theme-text-muted)]" />
             ) : (
-              <TrendingUp className="size-3.5 text-[var(--theme-text-muted)]" />
+              <TrendingUp className="size-3.5 shrink-0 text-[var(--theme-text-muted)]" />
             )}
-            <CardTitle className="text-[13.5px] font-semibold tracking-tight text-[var(--theme-text)]">
+            <CardTitle className="truncate text-[13.5px] font-semibold tracking-tight text-[var(--theme-text)]">
               {titleOverride ??
                 (isCacheRate ? "单次缓存率" : isTps ? "生成速率 TPS" : "单次消耗")}
             </CardTitle>
+          </div>
+
+          <div
+            className={
+              leadingTabsSlot
+                ? "order-3 flex min-w-0 flex-wrap items-center gap-1.5 sm:order-2"
+                : "order-3 col-span-2 flex min-w-0 flex-wrap items-center gap-2 sm:order-2 sm:col-span-1"
+            }
+          >
             <span className="font-mono text-[11px] text-[var(--theme-text-muted)] tabular-nums">
               {visibleNodes.length === totalCallCount
                 ? `${totalCallCount} 次`
                 : `${visibleNodes.length} / ${totalCallCount}`}
             </span>
             {isTps && chartData.windowAvgTps > 0 && (
-              <span className="hidden items-center gap-2 border-l border-[var(--theme-border)] pl-2 font-mono text-[11px] text-[var(--theme-text-muted)] tabular-nums sm:inline-flex">
+              <span className="inline-flex items-center gap-2 border-l border-[var(--theme-border)] pl-2 font-mono text-[11px] text-[var(--theme-text-muted)] tabular-nums">
                 <span>
                   均 <strong className="font-medium text-[var(--theme-text-secondary)]">{chartData.windowAvgTps.toFixed(1)}/s</strong>
                 </span>
@@ -229,7 +238,13 @@ export const ModelCallChart = memo(function ModelCallChart({
             )}
           </div>
 
-          <div className="flex flex-wrap items-center gap-1.5">
+          <div
+            className={
+              leadingTabsSlot
+                ? "order-4 justify-self-end sm:order-3 sm:ml-auto"
+                : "order-2 justify-self-end sm:order-3 sm:ml-auto"
+            }
+          >
             <Tabs
               value={windowKey}
               onValueChange={(v) => setWindowKey(v as NodeWindowKey)}
@@ -241,8 +256,11 @@ export const ModelCallChart = memo(function ModelCallChart({
                 <TabsTrigger value="all" className="h-6 rounded-md px-2 py-0 text-[11px]">全部</TabsTrigger>
               </TabsList>
             </Tabs>
-            {leadingTabsSlot}
           </div>
+
+          {leadingTabsSlot && (
+            <div className="order-2 justify-self-end sm:order-4">{leadingTabsSlot}</div>
+          )}
         </div>
 
         {/* 第二行：Vercel / OpenRouter 风格扁平内联图例（告别繁杂灰底胶囊堆砌） */}

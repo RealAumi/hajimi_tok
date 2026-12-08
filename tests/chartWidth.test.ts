@@ -284,16 +284,20 @@ describe("SVG chart overflow safeguards", () => {
     expect(cacheRateHtml).toContain("max-w-full");
 
     const dailyHtml = renderToStaticMarkup(
-      createElement(DailyUsageCard, {
-        dailyTrend: sampleDaily,
-        callTimeline: sampleNodes,
-        byModel: sampleModels,
-        windowKey: "60",
-        onWindowKeyChange: () => {},
-        hoveredSeq: null,
-        onHoverSeq: () => {},
-        onSelectConversationId: () => {},
-      })
+      createElement(
+        TooltipProvider,
+        null,
+        createElement(DailyUsageCard, {
+          dailyTrend: sampleDaily,
+          callTimeline: sampleNodes,
+          byModel: sampleModels,
+          windowKey: "60",
+          onWindowKeyChange: () => {},
+          hoveredSeq: null,
+          onHoverSeq: () => {},
+          onSelectConversationId: () => {},
+        })
+      )
     );
     expect(dailyHtml).toContain('viewBox="0 0 560 196"');
     expect(dailyHtml).toContain("max-w-full");

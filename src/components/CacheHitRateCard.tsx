@@ -1,10 +1,11 @@
 /**
  * Input: UsageTimeBucket 每日趋势序列、CallNodePoint 调用节点序列、WorkspaceUsageBreakdown、CacheTtlSummary、DailyUsageCard 共享日期归并工具、ModelCallChart、CacheTtlPanel、SvgChartPrimitives 容器宽度钩子与 @/components/ui 组件。
  * Output: 导出 CacheHitRateCard 缓存命中率趋势折线卡片（默认展示「今日」单次节点缓存率，支持与「按日」分模型及「TTL 衰减」一键切换，按日仅含今日单活跃日时默认切至「今日」）。
- * Pos: 看板中部趋势可视化扩展卡片，专门追踪 Prompt 缓存命中率波动与实测缓存 TTL 衰减曲线（src/components/CacheHitRateCard.tsx）。
+ * Pos: 看板中部趋势可视化扩展卡片，专门追踪 Prompt 缓存命中率波动与实测缓存 TTL 衰减曲线，头部为统一响应式布局（移动端双行 grid、桌面端单行 flex，移动端 TTL 标签页简写为 TTL）（src/components/CacheHitRateCard.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { memo, useEffect, useMemo, useState } from "react";
+import { Percent } from "lucide-react";
 import type {
   CacheTtlSummary,
   CallNodePoint,
@@ -272,14 +273,14 @@ export const CacheHitRateCard = memo(function CacheHitRateCard({
       aria-label="缓存率趋势与 TTL 衰减视图切换"
     >
       <TabsList className="!h-7 rounded-lg p-0.5">
-        <TabsTrigger value="7d" className="h-6 rounded-md px-2.5 py-0 text-[11px]">
+        <TabsTrigger value="7d" className="h-6 rounded-md px-2 py-0 text-[11px] sm:px-2.5">
           按日
         </TabsTrigger>
-        <TabsTrigger value="today" className="h-6 rounded-md px-2.5 py-0 text-[11px]">
+        <TabsTrigger value="today" className="h-6 rounded-md px-2 py-0 text-[11px] sm:px-2.5">
           今日
         </TabsTrigger>
-        <TabsTrigger value="ttl" className="h-6 rounded-md px-2.5 py-0 text-[11px]">
-          TTL 衰减
+        <TabsTrigger value="ttl" className="h-6 rounded-md px-2 py-0 text-[11px] sm:px-2.5">
+          TTL<span className="hidden sm:inline"> 衰减</span>
         </TabsTrigger>
       </TabsList>
     </Tabs>
@@ -372,18 +373,19 @@ export const CacheHitRateCard = memo(function CacheHitRateCard({
   const activeX = hoveredDay && hoveredDayIdx !== null ? toX(hoveredDayIdx) : 0;
 
   return (
-    <Card className="min-w-0 gap-2.5 py-4">
-      <CardHeader className="space-y-2 px-5 pb-0">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex min-w-0 items-baseline gap-2.5">
-            <CardTitle className="text-[13.5px] font-semibold tracking-tight text-[var(--theme-text)]">
+    <Card className="min-w-0 gap-2.5 py-3.5 sm:py-4">
+      <CardHeader className="space-y-2 px-4 pb-0 sm:px-5">
+        <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1.5 sm:flex sm:flex-wrap sm:items-center sm:gap-2">
+          <div className="order-1 flex min-w-0 items-center gap-1.5">
+            <Percent className="size-3.5 shrink-0 text-[var(--theme-text-muted)]" />
+            <CardTitle className="truncate text-[13.5px] font-semibold tracking-tight text-[var(--theme-text)]">
               缓存命中率
             </CardTitle>
-            <span className="truncate font-mono text-[11px] text-[var(--theme-text-muted)] tabular-nums">
-              {days.length} 活跃日 · 均 {formatPercent(periodCacheRate)}
-            </span>
           </div>
-          <div className="flex items-center gap-1.5">{granularityTabs}</div>
+          <div className="order-2 justify-self-end sm:order-3 sm:ml-auto">{granularityTabs}</div>
+          <div className="order-3 col-span-2 truncate font-mono text-[11px] text-[var(--theme-text-muted)] tabular-nums sm:order-2 sm:col-span-1">
+            {days.length} 活跃日 · 均 {formatPercent(periodCacheRate)}
+          </div>
         </div>
 
         {/* 扁平内联交互图例 */}

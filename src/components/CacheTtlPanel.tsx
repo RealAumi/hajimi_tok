@@ -1,7 +1,7 @@
 /**
  * Input: CacheTtlSummary 与 WorkspaceUsageBreakdown 类型、@/lib/cacheTtl 格式化函数、@/lib/format 工具、SvgChartPrimitives 共享绘图原语与 @/components/ui 组件。
  * Output: 导出 CacheTtlPanel 缓存 TTL 衰减折线图与各项目上一次有效时长速览组件。
- * Pos: 挂载于 CacheHitRateCard「TTL 衰减」标签页下的专项可视化视图（src/components/CacheTtlPanel.tsx）。
+ * Pos: 挂载于 CacheHitRateCard「TTL 衰减」标签页下的专项可视化视图，头部为统一响应式布局（移动端双行 grid、桌面端单行 flex）（src/components/CacheTtlPanel.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { useEffect, useMemo, useState } from "react";
@@ -124,14 +124,19 @@ export function CacheTtlPanel({
   }, [activeSummary]);
 
   return (
-    <Card className="h-full min-w-0 gap-2.5 py-4">
-      <CardHeader className="px-5 pb-0">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex min-w-0 flex-wrap items-center gap-2">
+    <Card className="h-full min-w-0 gap-2.5 py-3.5 sm:py-4">
+      <CardHeader className="space-y-2 px-4 pb-0 sm:px-5">
+        <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1.5 sm:flex sm:flex-wrap sm:items-center sm:gap-2">
+          <div className="order-1 flex min-w-0 items-center gap-1.5">
             <Timer className="size-3.5 shrink-0 text-emerald-500" />
-            <CardTitle className="text-[13.5px] font-semibold tracking-tight text-[var(--theme-text)]">
+            <CardTitle className="truncate text-[13.5px] font-semibold tracking-tight text-[var(--theme-text)]">
               缓存 TTL
             </CardTitle>
+          </div>
+          {leadingTabsSlot && (
+            <div className="order-2 justify-self-end sm:order-3 sm:ml-auto">{leadingTabsSlot}</div>
+          )}
+          <div className="order-3 col-span-2 flex min-w-0 flex-wrap items-center gap-1.5 sm:order-2 sm:col-span-1">
             <Badge variant="secondary" className="h-4 px-1.5 font-mono text-[11px] tabular-nums">
               {summaryBadgeText}
             </Badge>
@@ -154,11 +159,10 @@ export function CacheTtlPanel({
               </span>
             )}
           </div>
-          {leadingTabsSlot}
         </div>
       </CardHeader>
 
-      <CardContent className="space-y-1.5 px-4 pt-0">
+      <CardContent className="space-y-1.5 px-4 pt-0 sm:px-5">
         {!activeSummary || activeSummary.sampleCount === 0 || validPts.length === 0 ? (
           <ChartEmptyBox message="暂无有效间隔样本" />
         ) : (

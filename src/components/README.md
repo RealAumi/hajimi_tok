@@ -8,10 +8,10 @@
 - `KpiCards.tsx`｜一体化建筑级四列核心指标条（含 7d 周期环比徽标、真实内联 Sparkline、3px 占比条、本机/远端同步极简图标拆解、前三格点击跳转至对应图表与周剩余 `%` 手动刷新/满额反算）
 - `KpiWeeklyQuotaBar.tsx`｜KpiCards 配套子组件，承载极简周期环比徽标 `WowDeltaPill` 与单池 7d 周剩余校准、官方刷新及满额反算单行底栏
 - `SvgChartPrimitives.tsx`｜SVG 折线图共享底座（容器宽度监听、路径构造、网格坐标轴、渐变定义、准星与防溢出浮窗）
-- `DailyUsageCard.tsx`｜按日分模型堆叠圆角柱状图（支持 Token / 费用切换）与今日单次消耗折线
-- `CacheHitRateCard.tsx`｜缓存命中率（今日 / 按日 / TTL 衰减切换，按日仅含今日单活跃日时默认切至今日，含无冲突模型配色与扁平图例）
-- `CacheTtlPanel.tsx`｜实测缓存 TTL 衰减曲线与各项目速览
-- `ModelCallChart.tsx`｜单次节点折线（消耗 / 缓存率含冷启动、压缩紫点、切模型与距上步 TTL 浮窗 / TPS，大空窗断线、多系列去重叠面积与模型色彩去重器）
+- `DailyUsageCard.tsx`｜按日分模型堆叠圆角柱状图（Token / 费用切换收敛为头部 28x28 极简 $ 图标按钮，带 Tooltip 提示）与今日单次消耗折线（四卡统一响应式头部：移动端双行 grid / 桌面端单行 flex，按日视图头部与缓存命中率卡片 1:1 对称）
+- `CacheHitRateCard.tsx`｜缓存命中率（今日 / 按日 / TTL 衰减切换，按日仅含今日单活跃日时默认切至今日，含无冲突模型配色与扁平图例；移动端 TTL 标签简写为 TTL）
+- `CacheTtlPanel.tsx`｜实测缓存 TTL 衰减曲线与各项目速览（统一响应式头部，移动端摘要徽标下沉第二行）
+- `ModelCallChart.tsx`｜单次节点折线（消耗 / 缓存率含冷启动、压缩紫点、切模型与距上步 TTL 浮窗 / TPS，大空窗断线、多系列去重叠面积与模型色彩去重器；统一响应式头部，TPS 均峰统计移动端亦展示）
 - `ConversationExplorer.tsx`｜响应式主会话列表调度容器（搜索、低缓存/超 400K 异常快筛、CSV/JSON 一键导出、Swarm/Orchestrator 执行模式对比快筛条、极简图标筛选、移动端排序条与首屏分页展开）
 - `ConversationDesktopTable.tsx`｜主会话列表桌面端（>=768px）精简 6 列表格（金额深色为主、Token 浅色为辅、Swarm/Orchestrator 编排标、消耗占比条与子行限流展开）
 - `ConversationMobileList.tsx`｜主会话列表移动端（<768px）零横滑紧凑双行视图（金额深色加粗为主、Token 浅色为辅）与共享图标/Swarm/Orchestrator/`/btw` 旁路徽章原语

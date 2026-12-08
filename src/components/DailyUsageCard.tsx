@@ -1,10 +1,11 @@
 /**
  * Input: UsageTimeBucket 每日趋势序列、CallNodePoint 调用节点序列、ModelCallChart 单次节点折线组件、SvgChartPrimitives 容器宽度钩子与 @/components/ui 组件。
  * Output: 导出 DailyUsageCard 趋势主图组件（「按日」对标 OpenRouter / Anthropic Console 堆叠圆角柱状图并支持 Token/费用一键切换，「今日」复用单次调用节点折线图）。
- * Pos: 看板中部核心双图之一（图 1），呈现按日分模型堆叠消耗柱状图与今日单次节点调用增量折线（src/components/DailyUsageCard.tsx）。
+ * Pos: 看板中部核心双图之一（图 1），呈现按日分模型堆叠消耗柱状图与今日单次节点调用增量折线，头部为统一响应式布局（移动端双行 grid、桌面端单行 flex，Token/费用切换收敛为按日视图头部 28x28 极简 $ 图标按钮，与缓存命中率卡片头部完全对称）（src/components/DailyUsageCard.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { memo, useEffect, useId, useMemo, useState } from "react";
+import { DollarSign, TrendingUp } from "lucide-react";
 import type {
   CallNodePoint,
   ModelUsageBreakdown,
@@ -29,6 +30,11 @@ import {
 import { useContainerWidth } from "@/components/SvgChartPrimitives";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
 
 export { extractTodayCallSummary, resolveDayMeta, toLocalDayKey };
 
@@ -119,7 +125,7 @@ function buildTopRoundedRectPath(
 /**
  * 职责：渲染合并后的趋势主图卡片——「按日」模式采用 OpenRouter / Anthropic Console 风格的堆叠圆角柱状图并支持 Token/费用一键切换，「今日」模式呈现当日单次调用节点增量曲线。
  * 思路：1) 用清晰的堆叠圆角柱状图代替容易互相遮挡的实线+虚线双轴面条图，柱顶直出当日总计值，3~14 天均有极佳阅读节奏；
- *      2) 顶栏提供紧凑的「Token | 费用」与「按日 | 今日」双分段切换，配合扁平内联模型图例（无冲突配色，点击可显隐模型）；
+ *      2) 顶栏提供紧凑的「按日 | 今日」分段切换与单个 28x28 极简 $ 图标按钮切换 Token/费用度量（悬浮提示当前模式），配合扁平内联模型图例（无冲突配色，点击可显隐模型）；
  *      3) 悬停柱列点亮柔和底轨并聚焦该日，浮窗同步展示 Token 与等效美元拆解。
  * 参数：props — dailyTrend、callTimeline、byModel 及跨图联动状态。
  * 返回值：与右侧缓存命中率卡片等高对齐的趋势图表卡片。
@@ -297,10 +303,10 @@ export const DailyUsageCard = memo(function DailyUsageCard({
       aria-label="趋势时间范围切换"
     >
       <TabsList className="!h-7 rounded-lg p-0.5">
-        <TabsTrigger value="7d" className="h-6 rounded-md px-2.5 py-0 text-[11px]">
+        <TabsTrigger value="7d" className="h-6 rounded-md px-2 py-0 text-[11px] sm:px-2.5">
           按日
         </TabsTrigger>
-        <TabsTrigger value="today" className="h-6 rounded-md px-2.5 py-0 text-[11px]">
+        <TabsTrigger value="today" className="h-6 rounded-md px-2 py-0 text-[11px] sm:px-2.5">
           今日
         </TabsTrigger>
       </TabsList>
@@ -372,34 +378,47 @@ export const DailyUsageCard = memo(function DailyUsageCard({
   const activeX = hoveredDayIdx !== null ? toSlotCenterX(hoveredDayIdx) : 0;
 
   return (
-    <Card className="min-w-0 gap-2.5 py-4">
-      <CardHeader className="space-y-2 px-5 pb-0">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex min-w-0 items-baseline gap-2.5">
-            <CardTitle className="text-[13.5px] font-semibold tracking-tight text-[var(--theme-text)]">
+    <Card className="min-w-0 gap-2.5 py-3.5 sm:py-4">
+      <CardHeader className="space-y-2 px-4 pb-0 sm:px-5">
+        <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1.5 sm:flex sm:flex-wrap sm:items-center sm:gap-2">
+          <div className="order-1 flex min-w-0 items-center gap-1.5">
+            <TrendingUp className="size-3.5 shrink-0 text-[var(--theme-text-muted)]" />
+            <CardTitle className="truncate text-[13.5px] font-semibold tracking-tight text-[var(--theme-text)]">
               每日消耗趋势
             </CardTitle>
-            <span className="truncate font-mono text-[11px] text-[var(--theme-text-muted)] tabular-nums">
-              {days.length} 活跃日 · 日均 {formatTokens(avgTokens)} · {formatUsd(avgCost)}
-            </span>
           </div>
-
-          <div className="flex items-center gap-1.5">
-            <Tabs
-              value={metric}
-              onValueChange={(v) => setMetric(v as DailyMetricMode)}
-              aria-label="按日图表指标切换"
-            >
-              <TabsList className="!h-7 rounded-lg p-0.5">
-                <TabsTrigger value="tokens" className="h-6 rounded-md px-2.5 py-0 text-[11px]">
-                  Token
-                </TabsTrigger>
-                <TabsTrigger value="cost" className="h-6 rounded-md px-2.5 py-0 text-[11px]">
-                  费用
-                </TabsTrigger>
-              </TabsList>
-            </Tabs>
+          <div className="order-2 flex items-center gap-1.5 justify-self-end sm:order-3 sm:ml-auto">
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <button
+                  type="button"
+                  onClick={() => setMetric(isCost ? "tokens" : "cost")}
+                  aria-pressed={isCost}
+                  aria-label={
+                    isCost
+                      ? "当前按费用展示，点击切换为 Token"
+                      : "当前按 Token 展示，点击切换为费用"
+                  }
+                  className={
+                    isCost
+                      ? "inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-amber-500/45 bg-amber-500/12 text-amber-600 transition-colors hover:bg-amber-500/18 dark:text-amber-400"
+                      : "inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-[var(--theme-border)] bg-[var(--theme-surface-muted)]/60 text-[var(--theme-text-muted)] transition-colors hover:border-[var(--theme-border-strong)] hover:text-[var(--theme-text)]"
+                  }
+                >
+                  <DollarSign
+                    className="size-3.5"
+                    strokeWidth={isCost ? 2.4 : 1.75}
+                  />
+                </button>
+              </TooltipTrigger>
+              <TooltipContent>
+                {isCost ? "当前：费用（点击切回 Token）" : "切换为按费用展示"}
+              </TooltipContent>
+            </Tooltip>
             {granularityTabs}
+          </div>
+          <div className="order-3 col-span-2 truncate font-mono text-[11px] text-[var(--theme-text-muted)] tabular-nums sm:order-2 sm:col-span-1">
+            {days.length} 活跃日 · 日均 {formatTokens(avgTokens)} · {formatUsd(avgCost)}
           </div>
         </div>
 
