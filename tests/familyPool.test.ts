@@ -577,6 +577,11 @@ describe("Generic Supabase/PostgREST family cloud sync bridge", () => {
       expect(lastArena?.week_avg_tps).toBe(22);
       expect(JSON.stringify(lastArena)).not.toContain("Secret Plan");
 
+      // 数据无变化时首页再次拉取 /api/family 不重复上报（零空闲写入）
+      const arenaCountBefore = arenaBodies.length;
+      await fetch(`${base}/api/family`);
+      expect(arenaBodies.length).toBe(arenaCountBefore);
+
       await fetch(`${base}/api/family/cloud/arena`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },

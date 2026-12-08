@@ -56,6 +56,9 @@ export function useFamilyPoolState(cycle: string, selectedModel: string, active:
   const isFamilyActive = Boolean(
     data?.configured || data?.cloud?.activeGroupId || (data?.members?.length ?? 0) > 0
   );
+  const isArenaOnlySync = Boolean(
+    !isFamilyActive && isLoopbackOrigin() && data?.cloud?.loggedIn && data?.cloud?.arenaOptIn
+  );
   const params = new URLSearchParams({ cycle });
   if (selectedModel) params.set("model", selectedModel);
   const queryStr = params.toString();
@@ -197,6 +200,26 @@ export function useFamilyPoolState(cycle: string, selectedModel: string, active:
     probedRef.current = true;
     void refresh();
   }, [active, dialogOpen, refresh]);
+
+  // 仅开启榜单（未加家庭车）时，在本机首页保持超轻量 60s 可见页心跳（服务端带指纹去重，无变化零上传）
+  useEffect(() => {
+    if (!active || !isArenaOnlySync) return;
+    let lastWakeMs = Date.now();
+    const tick = () => {
+      if (document.visibilityState !== "visible") return;
+      lastWakeMs = Date.now();
+      void refresh();
+    };
+    const onVis = () => {
+      if (document.visibilityState === "visible" && Date.now() - lastWakeMs >= 30_000) tick();
+    };
+    const timer = window.setInterval(tick, 60_000);
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVis);
+    };
+  }, [active, isArenaOnlySync, refresh]);
 
   // 仅在家庭车已启用或已建组时跟随周期/模型重拉并开启可见页轮询（本机 10s / 远程镜像 30s）
   useEffect(() => {

@@ -109,6 +109,7 @@ export function createSupabaseFamilyBridge(
   const fetchFn = options.fetchImpl || fetch;
   let lastSyncedAtMs = 0;
   let lastArenaSyncedAtMs = 0;
+  let lastArenaSig = "";
 
   function loadCfg(): SupabaseFamilyLocalConfig | null {
     try {
@@ -258,12 +259,20 @@ export function createSupabaseFamilyBridge(
       synced_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
     };
+    const sig = `${row.today_date}|${row.today_tokens}|${row.week_tokens}|${row.week_call_count}|${row.week_cache_hit_rate}|${row.week_avg_tps}|${row.lifetime_tokens}|${row.display_name}|${row.is_anonymous}`;
+    if (!force && sig === lastArenaSig) {
+      lastArenaSyncedAtMs = Date.now();
+      return true;
+    }
     const r = await pgFetch(cfg, "mitok_arena_entries?on_conflict=user_uid", {
       method: "POST",
       prefer: "resolution=merge-duplicates,return=minimal",
       body: row,
     });
-    if (r.ok) lastArenaSyncedAtMs = Date.now();
+    if (r.ok) {
+      lastArenaSyncedAtMs = Date.now();
+      lastArenaSig = sig;
+    }
     return r.ok;
   }
 
@@ -614,6 +623,8 @@ export function createSupabaseFamilyBridge(
         saveCfg({ url: cfg.url, anonKey: cfg.anonKey, authProvider: cfg.authProvider, providerLabel: cfg.providerLabel, deviceId: cfg.deviceId, arenaUrl: cfg.arenaUrl });
       }
       clearCloudBudgetSnapshot();
+      lastArenaSyncedAtMs = 0;
+      lastArenaSig = "";
       replyJson(200, { ok: true });
       return true;
     }
@@ -635,6 +646,7 @@ export function createSupabaseFamilyBridge(
       } else {
         await pgFetch(updated, `mitok_arena_entries?user_uid=eq.${encodeURIComponent(updated.userUid || "")}`, { method: "DELETE" });
         lastArenaSyncedAtMs = 0;
+        lastArenaSig = "";
       }
       const state = await getDashboard();
       replyJson(200, state.payload || { ok: true, cloud: state.cloud });
