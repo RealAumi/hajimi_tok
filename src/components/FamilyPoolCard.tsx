@@ -23,6 +23,7 @@ import type {
   FamilyMemberAction,
   FamilyMemberSummary,
 } from "@/types/telemetry";
+import { decodeConnectArenaHash, type ArenaConnectPayload } from "@/arena/arenaApi";
 import { formatPercent, formatTokens, formatUsd } from "@/lib/format";
 import { isLoopbackOrigin } from "@/lib/summaryCache";
 import { Badge } from "@/components/ui/badge";
@@ -43,6 +44,9 @@ export interface FamilyPoolCardProps {
 export function useFamilyPoolState(cycle: string, selectedModel: string, active: boolean) {
   const [data, setDataRaw] = useState<FamilyDashboardPayload | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
+  const [pendingConnect, setPendingConnect] = useState<ArenaConnectPayload | null>(null);
+  const [connectingArena, setConnectingArena] = useState(false);
+  const [connectError, setConnectError] = useState("");
   const isCloudGroupRef = useRef(false);
   const etagRef = useRef<string | null>(null);
   const lastQueryRef = useRef("");
@@ -127,6 +131,49 @@ export function useFamilyPoolState(cycle: string, selectedModel: string, active:
     })();
   }, [active, refresh, setData]);
 
+  // 接管来自线上竞技台的 #connect_arena=... 一键直连请求（仅本机环回生效，必须用户点一次确认）
+  useEffect(() => {
+    if (!active || typeof window === "undefined" || !isLoopbackOrigin()) return;
+    const decoded = decodeConnectArenaHash(window.location.hash || "");
+    if (!decoded) return;
+    window.history.replaceState(null, "", window.location.pathname + window.location.search);
+    setConnectError("");
+    setPendingConnect(decoded);
+  }, [active]);
+
+  const confirmPendingConnect = useCallback(async () => {
+    if (!pendingConnect) return;
+    setConnectingArena(true);
+    setConnectError("");
+    try {
+      const res = await fetch("/api/family/cloud/config", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...pendingConnect, arenaOptIn: true }),
+      });
+      const json = (await res.json()) as { error?: string; cloud?: { loggedIn?: boolean; url?: string; authProvider?: string } };
+      if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
+      const target = pendingConnect;
+      setPendingConnect(null);
+      await refresh();
+      if (!json.cloud?.loggedIn && target.authProvider && typeof window !== "undefined") {
+        const redirectTo = `${window.location.origin}/`;
+        window.location.href = `${target.url}/auth/v1/authorize?provider=${encodeURIComponent(target.authProvider)}&redirect_to=${encodeURIComponent(redirectTo)}`;
+        return;
+      }
+      setDialogOpen(true);
+    } catch (err) {
+      setConnectError(err instanceof Error ? err.message : "接入失败");
+    } finally {
+      setConnectingArena(false);
+    }
+  }, [pendingConnect, refresh]);
+
+  const dismissPendingConnect = useCallback(() => {
+    setPendingConnect(null);
+    setConnectError("");
+  }, []);
+
   // 首屏仅探测一次（未启用家庭车时切换周期/模型零请求、后台零轮询）；远程镜像延迟 600ms 避让首屏 /api/summary 的 H2 连接争用
   useEffect(() => {
     if (!active || probedRef.current) return;
@@ -160,7 +207,19 @@ export function useFamilyPoolState(cycle: string, selectedModel: string, active:
     return () => window.clearInterval(timer);
   }, [active, isFamilyActive, queryStr, refresh]);
 
-  return { data, setData, refresh, dialogOpen, setDialogOpen, quickAction };
+  return {
+    data,
+    setData,
+    refresh,
+    dialogOpen,
+    setDialogOpen,
+    quickAction,
+    pendingConnect,
+    connectingArena,
+    connectError,
+    confirmPendingConnect,
+    dismissPendingConnect,
+  };
 }
 
 /** 顶栏右上角紧凑「家庭车」配置入口按钮 */
@@ -199,10 +258,42 @@ export const FamilyHeaderButton = memo(function FamilyHeaderButton({
   );
 });
 
-/** 一站式渲染家庭车分摊卡片与按需懒加载配置弹窗 */
+/** 一站式渲染家庭车分摊卡片、一键直连确认条与按需懒加载配置弹窗 */
 export function FamilyPoolSection({ family }: { family: ReturnType<typeof useFamilyPoolState> }) {
+  const pending = family.pendingConnect;
+  let pendingHost = "";
+  if (pending) {
+    try { pendingHost = new URL(pending.url).host; } catch { pendingHost = pending.url; }
+  }
   return (
     <>
+      {pending && (
+        <section
+          role="dialog"
+          aria-label="确认接入 Token 榜单竞技台"
+          className="theme-card flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--theme-accent-border)] bg-[var(--theme-accent-soft)]/55 px-4 py-3 text-xs"
+        >
+          <div className="min-w-0 space-y-0.5">
+            <div className="font-semibold text-[var(--theme-text)]">
+              确认接入 Token 榜单竞技台（<span className="font-mono">{pendingHost}</span>）？
+            </div>
+            <p className="text-[11px] text-[var(--theme-text-muted)]">
+              仅上传周期脱敏汇总（Token、缓存率、TPS），绝不上传对话或目录；随时可在「家庭车」改匿名花名或关闭。
+            </p>
+            {family.connectError && (
+              <p className="text-[11px] text-rose-600 dark:text-rose-400">{family.connectError}</p>
+            )}
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
+            <Button type="button" variant="ghost" size="xs" disabled={family.connectingArena} onClick={family.dismissPendingConnect} className="h-7 px-2.5 text-xs">
+              取消
+            </Button>
+            <Button type="button" size="xs" disabled={family.connectingArena} onClick={() => void family.confirmPendingConnect()} className="h-7 px-3 text-xs">
+              {family.connectingArena ? "接入中..." : `确认接入并${pending.authProvider ? `前往 ${pending.providerLabel} 登录` : "开启同步"}`}
+            </Button>
+          </div>
+        </section>
+      )}
       <FamilyPoolCard data={family.data} onOpenConfig={() => family.setDialogOpen(true)} onQuickAction={family.quickAction} />
       {family.dialogOpen && (
         <Suspense fallback={null}>

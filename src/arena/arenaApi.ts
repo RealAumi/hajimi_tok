@@ -1,11 +1,90 @@
 /**
  * Input: 浏览器原生 fetch、localStorage、标准 Supabase GoTrue/PostgREST HTTP 协议及 VITE_SUPABASE_* 环境变量。
- * Output: 导出线上竞技台与家庭车共用配置读取、URL 标签定位辅助（parseArenaTabFromLocation/buildArenaTabUrl）、OAuth/SSO/邮箱会话管理、榜单聚合与基准均值计算及私密家庭车读写接口。
+ * Output: 导出线上竞技台与家庭车共用配置读取、URL 标签定位辅助、本机一键直连协议（encodeConnectArenaHash/decodeConnectArenaHash/buildJoinCommandFromConfig）、OAuth/SSO/邮箱会话管理、榜单聚合与私密家庭车读写接口。
  * Pos: 独立线上「Token 竞技台 & 家庭车」前端数据与鉴权核心层（src/arena/arenaApi.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 
 export type ArenaTab = "arena" | "family";
+
+export interface ArenaConnectPayload {
+  url: string;
+  anonKey: string;
+  authProvider: string;
+  providerLabel: string;
+  arenaUrl: string;
+}
+
+const CONNECT_ARENA_PREFIX = "#connect_arena=";
+
+function toBase64Url(str: string): string {
+  const bytes = new TextEncoder().encode(str);
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function fromBase64Url(b64: string): string {
+  const padded = b64.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((b64.length + 3) % 4);
+  const bin = atob(padded);
+  const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+  return new TextDecoder().decode(bytes);
+}
+
+export function encodeConnectArenaUrl(payload: ArenaConnectPayload, localBase = "http://127.0.0.1:4318/"): string {
+  const cleanBase = localBase.replace(/#.*$/, "");
+  return `${cleanBase}${CONNECT_ARENA_PREFIX}${toBase64Url(JSON.stringify(payload))}`;
+}
+
+export function decodeConnectArenaHash(hash: string): ArenaConnectPayload | null {
+  if (!hash || !hash.startsWith(CONNECT_ARENA_PREFIX)) return null;
+  try {
+    const raw = JSON.parse(fromBase64Url(hash.slice(CONNECT_ARENA_PREFIX.length))) as Partial<ArenaConnectPayload>;
+    const url = String(raw?.url || "").trim().replace(/\/+$/, "");
+    const anonKey = String(raw?.anonKey || "").trim();
+    if (!url || anonKey.length < 20) return null;
+    const parsed = new URL(url);
+    if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost"))) {
+      return null;
+    }
+    return {
+      url,
+      anonKey,
+      authProvider: String(raw?.authProvider || "").trim(),
+      providerLabel: String(raw?.providerLabel || "云端账号").trim() || "云端账号",
+      arenaUrl: String(raw?.arenaUrl || "").trim(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function shSafeDoubleQuote(val: string): string {
+  // 禁止单引号与命令替换字符，确保嵌入外层 bash -c '...' 与内层 "..." 均安全可读
+  const clean = String(val || "").replace(/['`$"\\;\r\n]/g, "");
+  return `"${clean}"`;
+}
+
+/** 根据当前线上竞技台配置生成通用公开版 1 行直连命令（优先拉公开 GitHub，免内部私有分支与 SSH Key） */
+export function buildJoinCommandFromConfig(
+  cfg: Pick<ArenaClientConfig, "url" | "anonKey" | "authProvider" | "providerLabel">,
+  arenaPageUrl: string,
+  fallbackRepoUrl = ""
+): string {
+  const pubRepo = "https://github.com/ledondev520/hajimi_tok.git";
+  const cloneClause = fallbackRepoUrl
+    ? `git clone --depth 1 ${pubRepo} "$D" || git clone --depth 1 ${shSafeDoubleQuote(fallbackRepoUrl)} "$D"`
+    : `git clone --depth 1 ${pubRepo} "$D"`;
+  const parts = [
+    "--bootstrap --join",
+    `--url ${shSafeDoubleQuote(cfg.url)}`,
+    `--anon-key ${shSafeDoubleQuote(cfg.anonKey)}`,
+    ...(cfg.authProvider ? [`--provider ${shSafeDoubleQuote(cfg.authProvider)}`] : []),
+    ...(cfg.providerLabel ? [`--label ${shSafeDoubleQuote(cfg.providerLabel)}`] : []),
+    ...(arenaPageUrl ? [`--arena-url ${shSafeDoubleQuote(arenaPageUrl)}`] : []),
+  ];
+  return `bash -c 'set -e; D="$HOME/mitok"; if [ -d "$D/.git" ]; then git -C "$D" pull --ff-only || true; else ${cloneClause}; fi; cd "$D" && node scripts/join-arena.mjs ${parts.join(" ")}'`;
+}
 
 export function parseArenaTabFromLocation(search: string, hash = ""): ArenaTab {
   const q = new URLSearchParams(search || "").get("tab")?.trim().toLowerCase();
@@ -34,6 +113,7 @@ export interface ArenaClientConfig {
   authProvider: string;
   providerLabel: string;
   joinPrompt: string;
+  fallbackRepoUrl: string;
 }
 
 export interface ArenaSession {
@@ -139,23 +219,26 @@ export function loadArenaConfig(): ArenaClientConfig {
   const envKey = String(import.meta.env.VITE_SUPABASE_ANON_KEY || "").trim();
   const envProvider = String(import.meta.env.VITE_SUPABASE_AUTH_PROVIDER || "").trim();
   const envLabel = String(import.meta.env.VITE_SUPABASE_PROVIDER_LABEL || "云端账号").trim() || "云端账号";
-  const envPrompt = String(import.meta.env.VITE_ARENA_JOIN_PROMPT || "").trim() || DEFAULT_JOIN_PROMPT;
+  const envPrompt = String(import.meta.env.VITE_ARENA_JOIN_PROMPT || "").trim();
+  const fallbackRepoUrl = String(import.meta.env.VITE_ARENA_FALLBACK_REPO_URL || "").trim();
+  const arenaPageUrl = typeof window !== "undefined" ? `${window.location.origin}${window.location.pathname}` : "";
   if (envUrl && envKey) {
-    return { url: envUrl, anonKey: envKey, authProvider: envProvider, providerLabel: envLabel, joinPrompt: envPrompt };
+    const base = { url: envUrl, anonKey: envKey, authProvider: envProvider, providerLabel: envLabel };
+    return { ...base, joinPrompt: envPrompt || buildJoinCommandFromConfig(base, arenaPageUrl, fallbackRepoUrl), fallbackRepoUrl };
   }
   try {
     const saved = JSON.parse(localStorage.getItem(CUSTOM_CFG_KEY) || "null") as Partial<ArenaClientConfig> | null;
     if (saved?.url && saved?.anonKey) {
-      return {
+      const base = {
         url: String(saved.url).trim().replace(/\/+$/, ""),
         anonKey: String(saved.anonKey).trim(),
         authProvider: String(saved.authProvider || "").trim(),
         providerLabel: String(saved.providerLabel || "云端账号").trim() || "云端账号",
-        joinPrompt: envPrompt,
       };
+      return { ...base, joinPrompt: envPrompt || buildJoinCommandFromConfig(base, arenaPageUrl, fallbackRepoUrl), fallbackRepoUrl };
     }
   } catch { /* ignore */ }
-  return { url: "", anonKey: "", authProvider: "", providerLabel: "云端账号", joinPrompt: envPrompt };
+  return { url: "", anonKey: "", authProvider: "", providerLabel: "云端账号", joinPrompt: envPrompt || DEFAULT_JOIN_PROMPT, fallbackRepoUrl };
 }
 
 export function saveCustomArenaConfig(cfg: ArenaClientConfig): void {

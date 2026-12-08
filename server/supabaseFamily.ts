@@ -540,8 +540,9 @@ export function createSupabaseFamilyBridge(
         authProvider: String(body.authProvider ?? prev?.authProvider ?? "").trim(),
         providerLabel: String(body.providerLabel ?? prev?.providerLabel ?? "云端账号").trim() || "云端账号",
         arenaUrl: String(body.arenaUrl ?? prev?.arenaUrl ?? "").trim(),
+        ...(typeof body.arenaOptIn === "boolean" ? { arenaOptIn: body.arenaOptIn } : {}),
       });
-      const state = await getDashboard();
+      const state = await getDashboard({ forceSync: Boolean(body.arenaOptIn) });
       replyJson(200, { ok: true, cloud: state.cloud });
       return true;
     }

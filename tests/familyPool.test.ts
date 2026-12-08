@@ -14,7 +14,15 @@ import zlib from "node:zlib";
 import { afterAll, describe, expect, it } from "vitest";
 import { createTelemetryHttpServer } from "../server/app";
 import { createLocalFamilyController } from "../server/familyLocal";
-import { buildArenaTabUrl, computeArenaBoard, parseArenaTabFromLocation, type ArenaRawEntry } from "../src/arena/arenaApi";
+import {
+  buildArenaTabUrl,
+  buildJoinCommandFromConfig,
+  computeArenaBoard,
+  decodeConnectArenaHash,
+  encodeConnectArenaUrl,
+  parseArenaTabFromLocation,
+  type ArenaRawEntry,
+} from "../src/arena/arenaApi";
 import type { DashboardSummaryPayload, TelemetryProvider } from "../src/types/telemetry";
 
 const FAMILY_STORE_URL = pathToFileURL(path.resolve(process.cwd(), "deploy", "remote-board", "familyStore.mjs")).href;
@@ -624,5 +632,26 @@ describe("Generic Supabase/PostgREST family cloud sync bridge", () => {
     expect(parseArenaTabFromLocation("", "#access_token=abc&token_type=bearer")).toBe("arena");
     expect(buildArenaTabUrl("https://example.com/web/", "family")).toBe("https://example.com/web/?tab=family");
     expect(buildArenaTabUrl("https://example.com/web/?tab=family", "arena")).toBe("https://example.com/web/?tab=arena");
+
+    // 校验本机一键直连编码/解码（含中文 label、非安全 URL 拦截）与公开版 1 行命令生成
+    const connectUrl = encodeConnectArenaUrl({
+      url: "https://demo.supabase.co",
+      anonKey: "eyJhbGciOiJIUzI1NiJ9.public-anon-key-value",
+      authProvider: "sso",
+      providerLabel: "企业 SSO",
+      arenaUrl: "https://arena.example.com/web/",
+    });
+    const decoded = decodeConnectArenaHash(new URL(connectUrl).hash);
+    expect(decoded?.url).toBe("https://demo.supabase.co");
+    expect(decoded?.providerLabel).toBe("企业 SSO");
+    expect(decodeConnectArenaHash("#connect_arena=invalid")).toBeNull();
+    const joinCmd = buildJoinCommandFromConfig(
+      { url: "https://demo.supabase.co", anonKey: "eyJhbGciOiJIUzI1NiJ9.public-anon-key-value", authProvider: "sso", providerLabel: "企业 SSO" },
+      "https://arena.example.com/web/",
+      "https://mirror.example.com/mitok.git"
+    );
+    expect(joinCmd).toContain("https://github.com/ledondev520/hajimi_tok.git");
+    expect(joinCmd).toContain("scripts/join-arena.mjs --bootstrap --join");
+    expect(joinCmd).toContain("https://mirror.example.com/mitok.git");
   });
 });

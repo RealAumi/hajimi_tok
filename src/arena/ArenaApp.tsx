@@ -5,12 +5,14 @@
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Check, Copy, LogIn, Moon, Plus, RefreshCw, Sparkles, Sun, Trophy, Users } from "lucide-react";
+import { Check, Copy, ExternalLink, LogIn, Moon, Plus, RefreshCw, Sparkles, Sun, Trophy, Users, Zap } from "lucide-react";
 import { ARENA_LOGO_SRC, PODIUM_AVATARS } from "virtual:arena-assets";
 import {
+  buildJoinCommandFromConfig,
   computeArenaBoard,
   consumeOAuthHashIfPresent,
   emailPasswordAuth,
+  encodeConnectArenaUrl,
   ensureFreshSession,
   fetchOnlineFamilyDetail,
   loadArenaConfig,
@@ -177,6 +179,17 @@ export function ArenaApp() {
     [entries, period, sortKey, session?.userUid]
   );
 
+  const connectLocalUrl = useMemo(() => {
+    if (!cfg.url || !cfg.anonKey || typeof window === "undefined") return "";
+    return encodeConnectArenaUrl({
+      url: cfg.url,
+      anonKey: cfg.anonKey,
+      authProvider: cfg.authProvider,
+      providerLabel: cfg.providerLabel,
+      arenaUrl: `${window.location.origin}${window.location.pathname}`,
+    });
+  }, [cfg]);
+
   const handleOAuthLogin = () => {
     if (!cfg.url || !cfg.authProvider) return;
     try { sessionStorage.setItem(RETURN_TAB_KEY, tab); } catch { /* ignore */ }
@@ -325,7 +338,13 @@ export function ArenaApp() {
               className="w-full"
               disabled={!cfgUrl.trim() || cfgKey.trim().length < 20}
               onClick={() => {
-                const next = { ...cfg, url: cfgUrl.trim().replace(/\/+$/, ""), anonKey: cfgKey.trim(), authProvider: cfgProvider.trim(), providerLabel: cfgProvider.trim() || "云端账号" };
+                const arenaPageUrl = typeof window !== "undefined" ? `${window.location.origin}${window.location.pathname}` : "";
+                const base = { url: cfgUrl.trim().replace(/\/+$/, ""), anonKey: cfgKey.trim(), authProvider: cfgProvider.trim(), providerLabel: cfgProvider.trim() || "云端账号" };
+                const next: ArenaClientConfig = {
+                  ...cfg,
+                  ...base,
+                  joinPrompt: buildJoinCommandFromConfig(base, arenaPageUrl, cfg.fallbackRepoUrl),
+                };
                 saveCustomArenaConfig(next);
                 setCfg(next);
               }}
@@ -412,26 +431,44 @@ export function ArenaApp() {
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2 pr-8 text-base">
               <Sparkles className="size-4 text-[var(--theme-accent)]" />
-              一条命令加入 Token 榜单竞技台
+              加入 Token 榜单竞技台
             </DialogTitle>
             <DialogDescription className="text-xs">
-              复制下方命令，直接贴进本机终端运行（0 Token），或直接发给 AI Agent 执行；会自动装好服务并弹出登录，点一次即上榜。
+              已装过 GitHub 公开版 MiTok 可直接一键直连，免切分支、免配内网 SSH Key；未安装或版本较旧用下方一条命令即可。
             </DialogDescription>
           </DialogHeader>
 
           <div className="space-y-3">
-            <div className="rounded-xl border border-[var(--theme-accent-border)] bg-[var(--theme-accent-soft)]/45 p-3 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap break-all text-[var(--theme-text)] select-all">
-              {cfg.joinPrompt}
+            {connectLocalUrl && (
+              <div className="space-y-1.5 rounded-xl border border-[var(--theme-accent-border)] bg-[var(--theme-accent-soft)]/35 p-3">
+                <div className="text-xs font-semibold text-[var(--theme-text)]">方式一：本机已装 MiTok（免命令行 / 0 Token）</div>
+                <Button type="button" size="sm" asChild className="h-9 w-full gap-1.5 text-xs">
+                  <a href={connectLocalUrl} target="_blank" rel="noreferrer">
+                    <Zap className="size-4" />
+                    一键直连本机 MiTok 并上榜
+                    <ExternalLink className="size-3.5 opacity-80" />
+                  </a>
+                </Button>
+                <p className="text-[11px] text-[var(--theme-text-muted)]">
+                  直接跳至本机 <span className="font-mono">127.0.0.1:4318</span> 确认接入并前往 {cfg.providerLabel} 登录，5 秒上榜。
+                </p>
+              </div>
+            )}
+
+            <div className="space-y-2">
+              <div className="text-xs font-semibold text-[var(--theme-text)]">方式二：未安装或需升级（终端 / Agent 一条命令直出）</div>
+              <div className="rounded-xl border border-[var(--theme-border)] bg-[var(--theme-surface-elevated)]/45 p-3 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all text-[var(--theme-text)] select-all">
+                {cfg.joinPrompt}
+              </div>
+
+              <Button type="button" variant="outline" size="sm" onClick={() => void handleCopyPrompt()} className="h-8 w-full gap-1.5 text-xs">
+                {promptCopied ? <Check className="size-3.5 text-emerald-500" /> : <Copy className="size-3.5" />}
+                {promptCopied ? "已复制命令" : "复制命令"}
+              </Button>
             </div>
 
-            <Button type="button" size="sm" onClick={() => void handleCopyPrompt()} className="h-9 w-full gap-1.5 text-xs">
-              {promptCopied ? <Check className="size-4" /> : <Copy className="size-4" />}
-              {promptCopied ? "已复制命令" : "复制命令"}
-            </Button>
-
-            <div className="space-y-1 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-surface-elevated)]/40 px-3 py-2.5 text-[11px] leading-relaxed text-[var(--theme-text-muted)]">
-              <p><strong className="text-[var(--theme-text-secondary)]">已经装过 MiTok？</strong> 打开本机 <span className="font-mono">http://127.0.0.1:4318/</span> → 右上角「家庭车」→ 打开「同步到 Token 榜单竞技台」开关即可。</p>
-              <p><strong className="text-[var(--theme-text-secondary)]">隐私承诺：</strong> 仅上报周期脱敏汇总数字（Token、缓存率、TPS），绝不上传对话内容或目录路径；支持自定义匿名花名，随时可下榜。</p>
+            <div className="rounded-xl border border-[var(--theme-border)] bg-[var(--theme-surface-elevated)]/30 px-3 py-2 text-[11px] leading-relaxed text-[var(--theme-text-muted)]">
+              <strong className="text-[var(--theme-text-secondary)]">隐私承诺：</strong> 仅上报周期脱敏汇总数字（Token、缓存率、TPS），绝不上传对话内容或目录路径；支持自定义匿名花名，随时可下榜。
             </div>
           </div>
         </DialogContent>
