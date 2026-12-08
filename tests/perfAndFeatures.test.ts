@@ -1,6 +1,6 @@
 /**
  * Input: vitest 断言工具、node:fs/http/net/os/path/url/child_process/zlib 模块，以及本次性能与功能迭代涉及的服务端、远程看板与前端纯函数模块。
- * Output: 验证远程静态资源 br/gzip 压缩与 HEAD 支持、GCS ifGenerationNotMatch 304 轻校验、本地 /api/summary SWR 与写操作失效、副机 .json.gz 读写与同步状态、7d 周期环比、配额燃尽预测、可选低配额告警冷却、CSV/JSON 导出及 TelemetryAdapter 注册表。
+ * Output: 验证远程静态资源 br/gzip 压缩与 HEAD 支持、GCS ifGenerationNotMatch 304 轻校验、push 后热视图预热命中与 304 复用、首屏秒开快照无损 ETag 持久化与早启动 fetch 复用、本地 /api/summary SWR 与写操作失效、副机 .json.gz 读写与同步状态、7d 周期环比、配额燃尽预测、可选低配额告警冷却、CSV/JSON 导出及 TelemetryAdapter 注册表。
  * Pos: 性能与核心功能迭代的端到端自动化回归测试套件（tests/perfAndFeatures.test.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -25,6 +25,7 @@ import {
 import { evaluateQuotaAlerts, parseQuotaAlertConfig } from "../server/quotaAlert";
 import { createWakeQuotaRefresher } from "../server/quotaWake";
 import { createResetStore } from "../server/resetStore";
+import { consumeBootSummaryFetch, readBootSummarySnapshot, writeBootSummarySnapshot } from "../src/lib/summaryCache";
 import {
   buildExportFilename,
   resolveGroupPeakContext,
@@ -177,6 +178,28 @@ describe("远程看板静态压缩、HEAD 支持与 GCS ifGenerationNotMatch 304
     expect(headRes.headers.get("content-type")).toContain("javascript");
     expect(headRes.headers.get("content-encoding")).toBe("gzip");
     expect((await headRes.arrayBuffer()).byteLength).toBe(0);
+  });
+
+  it("POST /api/push pre-warms hot views so the next GET /api/summary serves 200+ETag then 304", async () => {
+    const tmp = mkTmp("mitok-remote-prewarm-");
+    const distDir = path.join(tmp, "dist");
+    fs.mkdirSync(distDir, { recursive: true });
+    fs.writeFileSync(path.join(distDir, "index.html"), "<html><head><title>MiTok</title></head><body>ok</body></html>");
+    const port = await getFreePort();
+    const proc = spawn(process.execPath, [REMOTE_SERVER], { env: { ...process.env, HOST: "127.0.0.1", PORT: String(port), DIST_DIR: distDir, SNAPSHOT_FILE: path.join(tmp, "snap.json.gz"), VIEW_PASSWORD: "secret", PUSH_TOKEN: "tok" }, stdio: "ignore" });
+    activeProcs.push(proc);
+    const base = `http://127.0.0.1:${port}`;
+    await waitHealth(base);
+    const login = await fetch(`${base}/api/login`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password: "secret" }) });
+    const cookie = (login.headers.get("set-cookie") || "").split(";")[0];
+    const fullSnap = { mode: "full", schemaVersion: 2, revision: "rev-pw-1", syncedAt: new Date().toISOString(), sources: [{ id: "all", label: "全部账号" }], health: { all: { dataDir: "", exists: true } }, summaries: { "all|7d|": { totals: { totalTokens: 1000, callCount: 1, estimatedCostUsd: 0.1 }, conversations: [{ conversationId: "c1", title: "Demo", totalTokens: 1000, callCount: 1 }], callTimeline: [{ seq: 1, conversationId: "c1", totalTokens: 1000, timestamp: new Date().toISOString() }] } } };
+    expect((await fetch(`${base}/api/push`, { method: "POST", headers: { "X-Push-Token": "tok", "Content-Type": "application/json" }, body: JSON.stringify(fullSnap) })).status).toBe(200);
+    const sumUrl = `${base}/api/summary?source=all&cycle=7d&nodeLimit=60`;
+    const r1 = await fetch(sumUrl, { headers: { Cookie: cookie } });
+    expect(r1.status).toBe(200);
+    const etag = r1.headers.get("etag");
+    expect(etag).toBeTruthy();
+    expect((await fetch(sumUrl, { headers: { Cookie: cookie, "If-None-Match": etag as string } })).status).toBe(304);
   });
 
   it("readGcsObject short-circuits with notModified on HTTP 304 when ifGenerationNotMatch matches", async () => {
@@ -733,5 +756,41 @@ describe("周期环比、配额燃尽预测、低配额预警、CSV/JSON 导出�
     expect(merged.totals.peerTotalTokens).toBe(0);
     expect(merged.totals.estimatedCostUsd).toBeCloseTo(0.5, 4);
     expect(merged.conversations).toHaveLength(0);
+  });
+});
+
+describe("首屏秒开快照无损 ETag 持久化与早启动 fetch 复用", () => {
+  const originalWindow = globalThis.window;
+  afterEach(() => {
+    if (originalWindow === undefined) delete (globalThis as { window?: unknown }).window;
+    else Object.defineProperty(globalThis, "window", { value: originalWindow, configurable: true, writable: true });
+  });
+  function installBootWindow() {
+    const store = new Map<string, string>();
+    Object.defineProperty(globalThis, "window", { value: { localStorage: { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => { store.set(k, String(v)); }, removeItem: (k: string) => { store.delete(k); } } }, configurable: true, writable: true });
+    return store;
+  }
+  const makeBootPayload = (convCount: number, timelineCount: number): DashboardSummaryPayload => ({
+    totals: { conversationCount: convCount, totalTokens: convCount * 100 },
+    conversations: Array.from({ length: convCount }, (_, i) => ({ conversationId: `c${i}` })),
+    callTimeline: Array.from({ length: timelineCount }, (_, i) => ({ seq: i })),
+  }) as unknown as DashboardSummaryPayload;
+  it("only lossless snapshots carry etag and consumeBootSummaryFetch matches exact qs once", () => {
+    const store = installBootWindow();
+    expect(readBootSummarySnapshot("all|7d||")).toBeNull();
+    writeBootSummarySnapshot("all|7d||", makeBootPayload(120, 60), 60, 'W/"e1"');
+    const full = readBootSummarySnapshot("all|7d||");
+    expect(full?.etag).toBe('W/"e1"'); expect(full?.data.conversations).toHaveLength(120);
+    // 截断快照（>120 会话）不携带 etag，防 304 锁死截断会话列表
+    writeBootSummarySnapshot("all|7d||", makeBootPayload(150, 60), 60, 'W/"e2"');
+    const trunc = readBootSummarySnapshot("all|7d||");
+    expect(trunc?.etag).toBeUndefined(); expect(trunc?.data.conversations).toHaveLength(120);
+    const promise = Promise.resolve(new Response(null, { status: 304 }));
+    window.__mitokBootFetch = { qs: "cycle=7d&nodeLimit=60", etag: 'W/"e1"', promise };
+    const hit = consumeBootSummaryFetch("cycle=7d&nodeLimit=60");
+    expect(hit?.etag).toBe('W/"e1"'); expect(hit?.promise).toBe(promise);
+    expect(consumeBootSummaryFetch("cycle=7d&nodeLimit=60")).toBeNull();
+    expect(consumeBootSummaryFetch("cycle=7d")).toBeNull();
+    expect(store.has("agy_dashboard_boot_snap_v1")).toBe(true);
   });
 });

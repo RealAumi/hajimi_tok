@@ -45,7 +45,7 @@ export {
 };
 
 const FAMILY_TTL_MS = 120_000;
-const EMPTY_FAMILY_TTL_MS = 5 * 60_000;
+const EMPTY_FAMILY_TTL_MS = 30 * 60_000;
 
 /** 家庭车配置持久化存储层（GCS 条件 304 与空态长缓存 + 乐观锁 / VPS 磁盘原子写） */
 export function createFamilyStore({ gcsBucket, gcsObject = "family-config.json.gz", diskFile, getGcpToken }) {

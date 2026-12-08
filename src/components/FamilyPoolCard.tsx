@@ -1,6 +1,6 @@
 /**
  * Input: FamilyDashboardPayload、FamilyMemberAction、FamilyMemberSummary 类型、@/lib/format 格式化函数、@/lib/summaryCache 本机环回判定与现有 Radix UI 原语。
- * Output: 导出 buildMemberJoinCommand、useFamilyPoolState、FamilyHeaderButton、FamilyPoolCard 与 FamilyPoolSection，支持 OAuth/SSO 回调接管、ETag/304 协商、未启用零轮询、纯 7d 总池百分比平分进度展示与云端邀请码一键复制。
+ * Output: 导出 buildMemberJoinCommand、useFamilyPoolState、FamilyHeaderButton、FamilyPoolCard 与 FamilyPoolSection，支持 OAuth/SSO 回调接管、ETag/304 协商、未启用零轮询、远程镜像首探延迟 600ms 避让首屏 /api/summary、纯 7d 总池百分比平分进度展示与云端邀请码一键复制。
  * Pos: 主看板顶部家庭拼车状态钩子、顶栏入口按钮与极简百分比分摊卡片（src/components/FamilyPoolCard.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -127,16 +127,27 @@ export function useFamilyPoolState(cycle: string, selectedModel: string, active:
     })();
   }, [active, refresh, setData]);
 
-  // 首屏仅探测一次（未启用家庭车时切换周期/模型零请求、后台零轮询）
+  // 首屏仅探测一次（未启用家庭车时切换周期/模型零请求、后台零轮询）；远程镜像延迟 600ms 避让首屏 /api/summary 的 H2 连接争用
   useEffect(() => {
     if (!active || probedRef.current) return;
-    probedRef.current = true;
-    void refresh();
-  }, [active, refresh]);
+    if (isLoopbackOrigin()) {
+      probedRef.current = true;
+      void refresh();
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      if (!probedRef.current) {
+        probedRef.current = true;
+        void refresh();
+      }
+    }, 600);
+    return () => window.clearTimeout(timer);
+  }, [active, dialogOpen, refresh]);
 
-  // 打开配置弹窗时刷新一次最新状态（带 If-None-Match，未变仅返回 304）
+  // 打开配置弹窗时刷新一次最新状态（带 If-None-Match，未变仅返回 304）并接管首探机会防重复请求
   useEffect(() => {
     if (!active || !dialogOpen) return;
+    probedRef.current = true;
     void refresh();
   }, [active, dialogOpen, refresh]);
 

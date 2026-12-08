@@ -1,6 +1,6 @@
 /**
  * Input: React 状态/副作用/记忆化钩子、@/types/telemetry 类型、@/lib/resilientFetch 抗瞬断请求原语、@/lib/summaryCache 历史持久缓存与下拉预热工具、@/components 业务组件、@/components/ui 基础组件与 lucide-react 图标。
- * Output: 导出 App 紧凑高密度版统计主界面与 buildModelShortcuts 动态模型家族快捷项生成器。
+ * Output: 导出 App 紧凑高密度版统计主界面与 buildModelShortcuts 动态模型家族快捷项生成器（含首屏秒开快照 ETag/304 无损复用与 index.html 内联早启动 fetch 并行提速）。
  * Pos: 前端单页根组件，自动识别本机已用模型生成顶栏快捷切换并展示单行四卡与主会话折叠表。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -21,7 +21,7 @@ import {
 import { buildModelShortcuts, type ModelShortcutItem } from "@/lib/models";
 export { buildModelShortcuts, type ModelShortcutItem };
 import { bindPageResumeLifecycle, fetchWithRetry, isSilentFetchAbort } from "@/lib/resilientFetch";
-import { buildSummaryQueryString, clearPersistentSummaryCache, createSummaryViewCache, isLoopbackOrigin, isSealedHistoricalCycle, pickPrefetchHistoryCycles, resolveCycleSelectLabels, writePersistentSummary } from "@/lib/summaryCache";
+import { buildSummaryQueryString, clearPersistentSummaryCache, consumeBootSummaryFetch, createSummaryViewCache, isLoopbackOrigin, isSealedHistoricalCycle, pickPrefetchHistoryCycles, readBootSummarySnapshot, resolveCycleSelectLabels, writeBootSummarySnapshot, writePersistentSummary } from "@/lib/summaryCache";
 import { useDashboardAvatarMilestone } from "@/lib/avatarMilestones";
 import { useThemeState } from "@/lib/theme";
 import { BrandLogo } from "@/components/BrandLogo";
@@ -134,19 +134,15 @@ export function App() {
   const [selectedModel, setSelectedModel] = useState<string>(initSelectedModel);
   const [appliedModel, setAppliedModel] = useState<string>(initSelectedModel);
   const theme = useThemeState();
-  // 首屏秒开快照（SWR）：先瞬显本地缓存的上次视图，再在后台无感拉取最新数据覆盖
+  // 首屏秒开快照（SWR）：先瞬显本地缓存的上次视图，无损快照携带 ETag 供启动 304 复验与后续轮询携带 If-None-Match
   const bootSnapshot = useMemo(() => {
-    const snap = readStoredJson<{ key?: string; data?: DashboardSummaryPayload }>(
-      "agy_dashboard_boot_snap_v1",
-      {}
-    );
-    const expectedKey = `${initViewPrefs.selectedSource ?? "all"}|${resolveInitialCycle()}|${initViewPrefs.selectedWorkspace ?? ""}|${initViewPrefs.selectedModel ?? ""}`;
-    return snap.key === expectedKey && snap.data?.totals ? snap.data : null;
-  }, [initViewPrefs]);
-  const [summary, setSummary] = useState<DashboardSummaryPayload | null>(bootSnapshot);
-  const summaryRef = useRef<DashboardSummaryPayload | null>(bootSnapshot);
+    const expectedKey = `${initViewPrefs.selectedSource ?? "all"}|${resolveInitialCycle()}|${initViewPrefs.selectedWorkspace ?? ""}|${initSelectedModel}`;
+    return readBootSummarySnapshot(expectedKey);
+  }, [initViewPrefs, initSelectedModel]);
+  const [summary, setSummary] = useState<DashboardSummaryPayload | null>(bootSnapshot?.data ?? null);
+  const summaryRef = useRef<DashboardSummaryPayload | null>(bootSnapshot?.data ?? null);
   summaryRef.current = summary;
-  const [loading, setLoading] = useState<boolean>(bootSnapshot === null);
+  const [loading, setLoading] = useState<boolean>(bootSnapshot?.data == null);
   const [isSwitching, setIsSwitching] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [activeConvId, setActiveConvId] = useState<string | null>(null);
@@ -177,6 +173,12 @@ export function App() {
   const requestSeqRef = useRef(0); // 单调请求序号，保证竞态下仅采纳最新响应
   const buildIdRef = useRef<string>(""); // 记录当前前端构建指纹，后台静默更新重启后自动无感重载页面
   const nodeLimitParam = chartWindow === "all" ? "" : chartWindow; // 按当前图窗精准拉取尾部节点（60/150/300），大幅瘦身首屏载荷
+  // 启动秒开快照 ETag 预填内存视图缓存，使启动 304 与后续轮询请求均携带 If-None-Match
+  const bootSeededRef = useRef(false);
+  if (!bootSeededRef.current && bootSnapshot?.etag) {
+    bootSeededRef.current = true;
+    viewCacheRef.current!.put(`${initViewPrefs.selectedSource ?? "all"}||${cycle}|${initViewPrefs.selectedWorkspace ?? ""}|${initSelectedModel}|${nodeLimitParam}`, bootSnapshot.data, bootSnapshot.etag);
+  }
 
   // 0.1. 同步周期偏好至 localStorage
 
@@ -269,14 +271,23 @@ export function App() {
           nodeLimit: nodeLimitParam,
           refresh: forceRefresh,
         });
-        const res = await fetchWithRetry(
-          `/api/summary?${qs}`,
-          {
-            signal: controller.signal,
-            ...(hit?.etag ? { headers: { "If-None-Match": hit.etag } } : {}),
-          },
-          { retryDelaysMs: forceRefresh ? [300, 900] : [350, 1000, 2000] }
-        );
+        const boot = !forceRefresh ? consumeBootSummaryFetch(qs) : null;
+        let bootRes: Response | null = null;
+        if (boot) {
+          bootRes = await boot.promise;
+          if (reqSeq !== requestSeqRef.current) return;
+        }
+        const res =
+          bootRes && (bootRes.ok || bootRes.status === 304 || bootRes.status === 401)
+            ? bootRes
+            : await fetchWithRetry(
+                `/api/summary?${qs}`,
+                {
+                  signal: controller.signal,
+                  ...(hit?.etag ? { headers: { "If-None-Match": hit.etag } } : {}),
+                },
+                { retryDelaysMs: forceRefresh ? [300, 900] : [350, 1000, 2000] }
+              );
         const nextBuildId = res.headers.get("X-Hamiji-Build") || "";
         if (nextBuildId) {
           if (buildIdRef.current && buildIdRef.current !== nextBuildId) {
@@ -307,10 +318,7 @@ export function App() {
         const resolvedSource = applyViewData(data, true);
         if (!selectedPeer) {
           const bootKeep = chartWindowRef.current === "60" ? 60 : chartWindowRef.current === "150" ? 150 : 300;
-          writeStoredJson("agy_dashboard_boot_snap_v1", {
-            key: `${resolvedSource}|${cycle}|${selectedWorkspace}|${selectedModel}`,
-            data: { ...data, callTimeline: data.callTimeline.slice(-bootKeep), conversations: data.conversations.slice(0, 30) },
-          });
+          writeBootSummarySnapshot(`${resolvedSource}|${cycle}|${selectedWorkspace}|${selectedModel}`, data, bootKeep, nextEtag);
         }
         setError(null);
       } catch (err) {

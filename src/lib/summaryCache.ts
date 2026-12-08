@@ -1,7 +1,7 @@
 /**
  * Input: DashboardSummaryPayload / QuotaCycleOption 类型与浏览器原生 CacheStorage API。
- * Output: 导出 isLoopbackOrigin、isSealedHistoricalCycle、buildSummaryQueryString、resolveCycleSelectLabels、pickPrefetchHistoryCycles、readPersistentSummary、writePersistentSummary、clearPersistentSummaryCache 与 createSummaryViewCache（内存 LRU + CacheStorage + 预热在途请求合并）。
- * Pos: 前端运行源判定、历史周期持久化缓存（Cache API）、查询串构建与下拉预热调度模块（src/lib/summaryCache.ts）。
+ * Output: 导出 isLoopbackOrigin、isSealedHistoricalCycle、buildSummaryQueryString、resolveCycleSelectLabels、pickPrefetchHistoryCycles、readPersistentSummary、writePersistentSummary、clearPersistentSummaryCache、createSummaryViewCache（内存 LRU + CacheStorage + 预热在途请求合并）与 readBootSummarySnapshot、writeBootSummarySnapshot、consumeBootSummaryFetch（首屏秒开快照无损 ETag 持久化与 index.html 内联早启动 fetch 一次性复用）。
+ * Pos: 前端运行源判定、历史周期持久化缓存（Cache API）、首屏秒开快照、查询串构建与下拉预热调度模块（src/lib/summaryCache.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import type { DashboardSummaryPayload, QuotaCycleOption } from "@/types/telemetry";
@@ -99,6 +99,70 @@ export function pickPrefetchHistoryCycles(
     if (out.length >= maxCount) break;
   }
   return out;
+}
+
+const BOOT_SNAP_STORAGE_KEY = "agy_dashboard_boot_snap_v1"; // 首屏秒开快照 localStorage 键名
+const MAX_BOOT_CONVS = 120; // 秒开快照保留的最大会话数（超出即视为截断快照，不携带 ETag）
+
+interface BootSnapshotRecord {
+  key?: string;
+  data?: DashboardSummaryPayload;
+  etag?: string;
+  full?: boolean;
+}
+
+declare global {
+  interface Window {
+    __mitokBootFetch?: { qs: string; etag: string; promise: Promise<Response | null> };
+  }
+}
+
+/** 读取 localStorage 首屏秒开快照（校验键匹配与 totals 完整；仅无损快照携带 ETag 供 304 复验） */
+export function readBootSummarySnapshot(expectedKey: string): PersistentSummaryRecord | null {
+  try {
+    if (typeof window === "undefined") return null;
+    const raw = window.localStorage.getItem(BOOT_SNAP_STORAGE_KEY);
+    if (!raw) return null;
+    const snap = JSON.parse(raw) as BootSnapshotRecord | null;
+    if (!snap || snap.key !== expectedKey || !snap.data?.totals) return null;
+    return {
+      data: snap.data,
+      ...(snap.full === true && typeof snap.etag === "string" && snap.etag ? { etag: snap.etag } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** 持久化首屏秒开快照（会话上限 120、时间轴按 bootKeep 截断；仅无损快照写入 ETag 防 304 锁死截断会话列表） */
+export function writeBootSummarySnapshot(key: string, data: DashboardSummaryPayload, bootKeep: number, etag?: string | null): void {
+  try {
+    if (typeof window === "undefined") return;
+    const full = data.conversations.length <= MAX_BOOT_CONVS && data.callTimeline.length <= bootKeep;
+    window.localStorage.setItem(BOOT_SNAP_STORAGE_KEY, JSON.stringify({
+      key,
+      data: {
+        ...data,
+        callTimeline: data.callTimeline.slice(-bootKeep),
+        conversations: data.conversations.slice(0, MAX_BOOT_CONVS),
+      },
+      full,
+      ...(full && etag ? { etag } : {}),
+    }));
+  } catch {
+    /* 忽略受限存储异常 */
+  }
+}
+
+/** 一次性消费 index.html 内联脚本的早启动 /api/summary fetch（查询串精确匹配才复用，检查后必删防陈旧复用） */
+export function consumeBootSummaryFetch(qs: string): { promise: Promise<Response | null>; etag?: string } | null {
+  if (typeof window === "undefined") return null;
+  const entry = window.__mitokBootFetch;
+  delete window.__mitokBootFetch;
+  if (entry && entry.qs === qs && entry.promise) {
+    return { promise: entry.promise, etag: entry.etag || undefined };
+  }
+  return null;
 }
 
 function resolveCacheRequestUrl(cacheKey: string): string {

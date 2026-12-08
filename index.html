@@ -53,6 +53,37 @@
         if (fav) fav.setAttribute("href", isDark ? "/favicon-dark.png" : "/favicon.png");
       } catch (_) {}
     </script>
+    <script>
+      try {
+        if (window.location.pathname.replace(/\/+$/, "") !== "/calendar" && typeof window.fetch === "function") {
+          var mitokPrefs = {};
+          try { mitokPrefs = JSON.parse(localStorage.getItem("agy_dashboard_view_prefs_v1") || "{}") || {}; } catch (_) {}
+          var mitokSrc = mitokPrefs.selectedSource || "all";
+          var mitokMod = mitokPrefs.selectedModel === "orchestrator" ? "" : (mitokPrefs.selectedModel || "");
+          var mitokWs = mitokPrefs.selectedWorkspace || "";
+          var mitokNl = mitokPrefs.chartWindow === "150" ? "150" : mitokPrefs.chartWindow === "all" ? "" : "60";
+          var mitokRawCyc = localStorage.getItem("agy_quota_cycle_v2");
+          var mitokCyc = mitokRawCyc === "7d" || mitokRawCyc === "prev-7d" || mitokRawCyc === "all" || /^window:\d+:\d+$/.test(String(mitokRawCyc)) ? mitokRawCyc : "7d";
+          var mitokParams = new URLSearchParams();
+          if (mitokSrc) mitokParams.set("source", mitokSrc);
+          mitokParams.set("cycle", mitokCyc);
+          if (mitokWs) mitokParams.set("workspace", mitokWs);
+          if (mitokMod) mitokParams.set("model", mitokMod);
+          if (mitokNl) mitokParams.set("nodeLimit", mitokNl);
+          var mitokQs = mitokParams.toString();
+          var mitokSnap = null;
+          try { mitokSnap = JSON.parse(localStorage.getItem("agy_dashboard_boot_snap_v1") || "null"); } catch (_) {}
+          var mitokExpectedKey = mitokSrc + "|" + mitokCyc + "|" + mitokWs + "|" + mitokMod;
+          var mitokEtag = mitokSnap && mitokSnap.key === mitokExpectedKey && mitokSnap.full === true && mitokSnap.data && mitokSnap.data.totals && typeof mitokSnap.etag === "string" && mitokSnap.etag ? mitokSnap.etag : "";
+          var mitokOpts = mitokEtag ? { headers: { "If-None-Match": mitokEtag } } : undefined;
+          window.__mitokBootFetch = {
+            qs: mitokQs,
+            etag: mitokEtag,
+            promise: fetch("/api/summary?" + mitokQs, mitokOpts).catch(function () { return null; })
+          };
+        }
+      } catch (_) {}
+    </script>
   </head>
   <body class="min-h-screen antialiased">
     <div id="root"></div>
