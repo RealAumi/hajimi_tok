@@ -1,10 +1,10 @@
 /**
  * Input: arenaApi、ArenaLeaderboardTab、ArenaFamilyTab、virtual:arena-assets（MiTok 冠军奖杯与领奖台 IP 资产）及 Radix Button/Input/Dialog 原语。
- * Output: 导出 ArenaApp，提供带 MiTok 捧杯像素徽标的「Token 竞技台」直访视图与需 SSO 登录隔离的「我的家庭车」双标签应用，内置一键复制发给 Agent 的极简加入榜单弹窗。
+ * Output: 导出 ArenaApp，提供带 MiTok 捧杯像素徽标与 ?tab=arena|family 网址直达定位的「Token 竞技台 / 我的家庭车」双标签应用，内置一条命令免读文档极省 Token 的加入榜单弹窗。
  * Pos: 独立线上静态站点主应用组件（src/arena/ArenaApp.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Check, Copy, LogIn, Moon, Plus, RefreshCw, Sparkles, Sun, Trophy, Users } from "lucide-react";
 import { ARENA_LOGO_SRC, PODIUM_AVATARS } from "virtual:arena-assets";
 import {
@@ -15,6 +15,7 @@ import {
   fetchOnlineFamilyDetail,
   loadArenaConfig,
   loadStoredSession,
+  parseArenaTabFromLocation,
   pgCall,
   pgPublicSelect,
   saveCustomArenaConfig,
@@ -23,6 +24,7 @@ import {
   type ArenaRawEntry,
   type ArenaSession,
   type ArenaSortKey,
+  type ArenaTab,
   type OnlineFamilyDetail,
   type OnlineFamilyGroup,
 } from "@/arena/arenaApi";
@@ -32,10 +34,39 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 
+const RETURN_TAB_KEY = "mitok_arena_return_tab_v1";
+
+function readInitialTab(): ArenaTab {
+  if (typeof window === "undefined") return "arena";
+  const fromUrl = parseArenaTabFromLocation(window.location.search, window.location.hash);
+  // 若从 OAuth 回调返回且网关清除了 ?tab=...，从 sessionStorage 恢复登录前所在标签
+  if (window.location.hash.includes("access_token=")) {
+    try {
+      const saved = sessionStorage.getItem(RETURN_TAB_KEY);
+      sessionStorage.removeItem(RETURN_TAB_KEY);
+      if (saved === "family" || saved === "arena") return saved;
+    } catch { /* ignore */ }
+  }
+  return fromUrl;
+}
+
+function syncUrlTab(nextTab: ArenaTab, mode: "push" | "replace"): void {
+  if (typeof window === "undefined") return;
+  const u = new URL(window.location.href);
+  if (u.searchParams.get("tab") === nextTab && !u.hash) return;
+  u.searchParams.set("tab", nextTab);
+  if (!u.hash.includes("access_token=")) u.hash = "";
+  const target = `${u.pathname}${u.search}${u.hash}`;
+  if (mode === "push") window.history.pushState(null, "", target);
+  else window.history.replaceState(null, "", target);
+}
+
 export function ArenaApp() {
   const [cfg, setCfg] = useState<ArenaClientConfig>(() => loadArenaConfig());
   const [session, setSession] = useState<ArenaSession | null>(() => loadStoredSession());
-  const [tab, setTab] = useState<"arena" | "family">("arena");
+  const [tab, setTabState] = useState<ArenaTab>(() => readInitialTab());
+  const tabRef = useRef<ArenaTab>(tab);
+  tabRef.current = tab;
   const [period, setPeriod] = useState<ArenaPeriod>("7d");
   const [sortKey, setSortKey] = useState<ArenaSortKey>("tokens");
   const [entries, setEntries] = useState<ArenaRawEntry[]>([]);
@@ -56,9 +87,28 @@ export function ArenaApp() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
 
+  const setTab = useCallback((nextTab: ArenaTab) => {
+    setTabState(nextTab);
+    syncUrlTab(nextTab, "push");
+  }, []);
+
   useEffect(() => {
     document.documentElement.classList.toggle("dark", dark);
   }, [dark]);
+
+  // 初始补齐 ?tab=arena|family 并在浏览器前进/后退时同步标签
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    if (!window.location.hash.includes("access_token=")) syncUrlTab(tab, "replace");
+    document.title = tab === "family" ? "MiTok · 我的家庭车" : "MiTok · Token 竞技台";
+  }, [tab]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onPopState = () => setTabState(parseArenaTabFromLocation(window.location.search, window.location.hash));
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
 
   // 接管 OAuth / SSO 回调的 #access_token=...
   useEffect(() => {
@@ -67,7 +117,11 @@ export function ArenaApp() {
     void (async () => {
       const fromHash = await consumeOAuthHashIfPresent(cfg);
       if (cancelled) return;
-      if (fromHash) { setSession(fromHash); return; }
+      if (fromHash) {
+        syncUrlTab(tabRef.current, "replace");
+        setSession(fromHash);
+        return;
+      }
       const fresh = await ensureFreshSession(cfg, loadStoredSession());
       if (!cancelled) setSession(fresh);
     })();
@@ -125,7 +179,8 @@ export function ArenaApp() {
 
   const handleOAuthLogin = () => {
     if (!cfg.url || !cfg.authProvider) return;
-    const redirectTo = `${window.location.origin}${window.location.pathname}`;
+    try { sessionStorage.setItem(RETURN_TAB_KEY, tab); } catch { /* ignore */ }
+    const redirectTo = `${window.location.origin}${window.location.pathname}?tab=${tab}`;
     window.location.href = `${cfg.url}/auth/v1/authorize?provider=${encodeURIComponent(cfg.authProvider)}&redirect_to=${encodeURIComponent(redirectTo)}`;
   };
 
@@ -360,18 +415,18 @@ export function ArenaApp() {
               一句话加入 Token 榜单竞技台
             </DialogTitle>
             <DialogDescription className="text-xs">
-              复制下面这段话，直接粘贴发给你的 AI Agent（Antigravity / Codex / Claude Code / Cursor），它会自动帮你装好本机看板并接通榜单。
+              复制下面内容粘贴给你的 AI Agent（Antigravity / Codex / Claude Code / Cursor），免读文档、一条命令直出不费 Token；也可以直接复制命令贴进本机终端运行。
             </DialogDescription>
           </DialogHeader>
 
           <div className="space-y-3">
-            <div className="rounded-xl border border-[var(--theme-accent-border)] bg-[var(--theme-accent-soft)]/45 p-3 font-mono text-xs leading-relaxed text-[var(--theme-text)] select-all">
+            <div className="rounded-xl border border-[var(--theme-accent-border)] bg-[var(--theme-accent-soft)]/45 p-3 font-mono text-[11.5px] leading-relaxed whitespace-pre-wrap break-all text-[var(--theme-text)] select-all">
               {cfg.joinPrompt}
             </div>
 
             <Button type="button" size="sm" onClick={() => void handleCopyPrompt()} className="h-9 w-full gap-1.5 text-xs">
               {promptCopied ? <Check className="size-4" /> : <Copy className="size-4" />}
-              {promptCopied ? "已复制！直接粘贴发给你的 Agent 即可" : "复制一句话指令发给 Agent"}
+              {promptCopied ? "已复制！发给 Agent 一条命令直出" : "复制一条命令指令（极省 Token）"}
             </Button>
 
             <div className="space-y-1 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-surface-elevated)]/40 px-3 py-2.5 text-[11px] leading-relaxed text-[var(--theme-text-muted)]">

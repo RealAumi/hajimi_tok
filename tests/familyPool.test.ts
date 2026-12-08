@@ -14,7 +14,7 @@ import zlib from "node:zlib";
 import { afterAll, describe, expect, it } from "vitest";
 import { createTelemetryHttpServer } from "../server/app";
 import { createLocalFamilyController } from "../server/familyLocal";
-import { computeArenaBoard, type ArenaRawEntry } from "../src/arena/arenaApi";
+import { buildArenaTabUrl, computeArenaBoard, parseArenaTabFromLocation, type ArenaRawEntry } from "../src/arena/arenaApi";
 import type { DashboardSummaryPayload, TelemetryProvider } from "../src/types/telemetry";
 
 const FAMILY_STORE_URL = pathToFileURL(path.resolve(process.cwd(), "deploy", "remote-board", "familyStore.mjs")).href;
@@ -616,5 +616,13 @@ describe("Generic Supabase/PostgREST family cloud sync bridge", () => {
 
     const allBoard = computeArenaBoard(entries, "all", "tokens", "u2", "2026-12-07");
     expect(allBoard.rows[0].userUid).toBe("u2");
+
+    // 校验 URL ?tab=family|arena 与深链构造（兼容 #family 并忽略 OAuth #access_token）
+    expect(parseArenaTabFromLocation("?tab=family", "")).toBe("family");
+    expect(parseArenaTabFromLocation("?tab=arena", "#family")).toBe("arena");
+    expect(parseArenaTabFromLocation("", "#family")).toBe("family");
+    expect(parseArenaTabFromLocation("", "#access_token=abc&token_type=bearer")).toBe("arena");
+    expect(buildArenaTabUrl("https://example.com/web/", "family")).toBe("https://example.com/web/?tab=family");
+    expect(buildArenaTabUrl("https://example.com/web/?tab=family", "arena")).toBe("https://example.com/web/?tab=arena");
   });
 });

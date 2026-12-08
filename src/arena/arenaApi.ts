@@ -1,9 +1,32 @@
 /**
  * Input: 浏览器原生 fetch、localStorage、标准 Supabase GoTrue/PostgREST HTTP 协议及 VITE_SUPABASE_* 环境变量。
- * Output: 导出线上竞技台与家庭车共用配置读取、OAuth/SSO/邮箱会话管理、榜单聚合与基准均值计算（computeArenaBoard）、及私密家庭车读写接口。
+ * Output: 导出线上竞技台与家庭车共用配置读取、URL 标签定位辅助（parseArenaTabFromLocation/buildArenaTabUrl）、OAuth/SSO/邮箱会话管理、榜单聚合与基准均值计算及私密家庭车读写接口。
  * Pos: 独立线上「Token 竞技台 & 家庭车」前端数据与鉴权核心层（src/arena/arenaApi.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
+
+export type ArenaTab = "arena" | "family";
+
+export function parseArenaTabFromLocation(search: string, hash = ""): ArenaTab {
+  const q = new URLSearchParams(search || "").get("tab")?.trim().toLowerCase();
+  if (q === "family" || q === "arena") return q;
+  const h = String(hash || "").replace(/^#/, "").trim().toLowerCase();
+  if (h === "family" || h === "arena") return h;
+  return "arena";
+}
+
+export function buildArenaTabUrl(baseUrl: string, tab: ArenaTab): string {
+  const trimmed = String(baseUrl || "").trim();
+  if (!trimmed) return "";
+  try {
+    const u = new URL(trimmed);
+    u.searchParams.set("tab", tab);
+    return u.toString();
+  } catch {
+    const sep = trimmed.includes("?") ? "&" : "?";
+    return `${trimmed}${sep}tab=${tab}`;
+  }
+}
 
 export interface ArenaClientConfig {
   url: string;
@@ -109,7 +132,8 @@ export interface OnlineFamilyDetail {
 const SESSION_KEY = "mitok_arena_session_v1";
 const CUSTOM_CFG_KEY = "mitok_arena_custom_cfg_v1";
 const DEFAULT_JOIN_PROMPT =
-  "帮我拉取并安装 MiTok 看板（https://github.com/ledondev520/hajimi_tok），完成构建与常驻服务启动后打开 http://127.0.0.1:4318/，引导我配置云同步账号并开启「同步到 Token 榜单竞技台」。";
+  "不要读仓库文档或源码，直接执行下面这一条命令安装启动 MiTok（完成后打开 http://127.0.0.1:4318/ 配置云同步并开启榜单）：\n" +
+  "bash -c 'set -e; D=\"$HOME/mitok\"; if [ -d \"$D/.git\" ]; then git -C \"$D\" pull --ff-only; else git clone --depth 1 https://github.com/ledondev520/hajimi_tok.git \"$D\"; fi; cd \"$D\" && npm install --no-audit --no-fund && npm run build && npm run service:install'";
 
 export function loadArenaConfig(): ArenaClientConfig {
   const envUrl = String(import.meta.env.VITE_SUPABASE_URL || "").trim().replace(/\/+$/, "");

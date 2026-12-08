@@ -7,6 +7,7 @@
 import { useState } from "react";
 import { Check, Cloud, Copy, ExternalLink, LogIn, LogOut, RefreshCw, Trophy } from "lucide-react";
 import type { FamilyCloudState, FamilyDashboardPayload } from "@/types/telemetry";
+import { buildArenaTabUrl } from "@/arena/arenaApi";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
@@ -103,7 +104,7 @@ export function FamilyCloudPanel({ cloud, data, busy, onCall, onClose }: FamilyC
             <Trophy className="size-3.5 text-amber-500" />
             <span>同步到 Token 榜单竞技台</span>
             {cloud.arenaUrl && (
-              <a href={cloud.arenaUrl} target="_blank" rel="noreferrer" className="ml-1 inline-flex items-center gap-0.5 text-[11px] font-normal text-[var(--theme-accent)] hover:underline">
+              <a href={buildArenaTabUrl(cloud.arenaUrl, "arena")} target="_blank" rel="noreferrer" className="ml-1 inline-flex items-center gap-0.5 text-[11px] font-normal text-[var(--theme-accent)] hover:underline">
                 打开榜单
                 <ExternalLink className="size-2.5" />
               </a>
@@ -312,7 +313,15 @@ export function FamilyCloudPanel({ cloud, data, busy, onCall, onClose }: FamilyC
       )}
 
       <div className="space-y-1.5 rounded-xl border border-[var(--theme-border)] p-3">
-        <div className="text-xs font-medium text-[var(--theme-text)]">已加入成员（{joinedMembers.length}/{seatCount} 人）</div>
+        <div className="flex items-center justify-between gap-2 text-xs font-medium text-[var(--theme-text)]">
+          <span>已加入成员（{joinedMembers.length}/{seatCount} 人）</span>
+          {cloud.arenaUrl && (
+            <a href={buildArenaTabUrl(cloud.arenaUrl, "family")} target="_blank" rel="noreferrer" className="inline-flex items-center gap-0.5 text-[11px] font-normal text-[var(--theme-accent)] hover:underline">
+              线上家庭车
+              <ExternalLink className="size-2.5" />
+            </a>
+          )}
+        </div>
         {joinedMembers.map((m) => (
           <div key={m.id} className="flex items-center justify-between gap-2 rounded-lg bg-[var(--theme-surface-elevated)]/55 px-2.5 py-1.5 text-xs">
             <div className="flex min-w-0 items-center gap-1.5">
