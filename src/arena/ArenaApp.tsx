@@ -1,11 +1,12 @@
 /**
- * Input: arenaApi、ArenaLeaderboardTab、ArenaFamilyTab 与 Radix Button/Input/Dialog 原语。
- * Output: 导出 ArenaApp，提供内网直访即看的「Token 竞技台」与需 SSO 登录隔离的「我的家庭车」双标签应用，内置一键复制发给 Agent 的极简加入榜单弹窗。
+ * Input: arenaApi、ArenaLeaderboardTab、ArenaFamilyTab、virtual:arena-assets（MiTok 冠军奖杯与领奖台 IP 资产）及 Radix Button/Input/Dialog 原语。
+ * Output: 导出 ArenaApp，提供带 MiTok 捧杯像素徽标的「Token 竞技台」直访视图与需 SSO 登录隔离的「我的家庭车」双标签应用，内置一键复制发给 Agent 的极简加入榜单弹窗。
  * Pos: 独立线上静态站点主应用组件（src/arena/ArenaApp.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Check, Copy, LogIn, Moon, Plus, RefreshCw, Sparkles, Sun, Trophy, Users } from "lucide-react";
+import { ARENA_LOGO_SRC, PODIUM_AVATARS } from "virtual:arena-assets";
 import {
   computeArenaBoard,
   consumeOAuthHashIfPresent,
@@ -188,10 +189,15 @@ export function ArenaApp() {
     <div className="min-h-screen bg-[var(--theme-bg)] text-[var(--theme-text)]">
       <header className="sticky top-0 z-20 border-b border-[var(--theme-border)] bg-[var(--theme-surface)]/90 backdrop-blur">
         <div className="mx-auto flex max-w-5xl items-center justify-between gap-2 px-4 py-2.5">
-          <div className="flex items-center gap-2.5">
-            <span className="inline-flex size-7 items-center justify-center rounded-lg bg-[var(--theme-accent)] text-white">
-              <Trophy className="size-4" />
-            </span>
+          <div className="flex items-center gap-2">
+            <img
+              src={ARENA_LOGO_SRC}
+              alt="MiTok 竞技台"
+              width={36}
+              height={36}
+              draggable={false}
+              className="size-8 shrink-0 select-none object-contain sm:size-9"
+            />
             <span className="text-sm font-bold tracking-tight">MiTok 竞技台</span>
             {cfg.url && cfg.anonKey && (
               <nav className="ml-1.5 inline-flex rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg)] p-0.5 text-xs">
@@ -280,6 +286,7 @@ export function ArenaApp() {
             userLabel={session?.userLabel || ""}
             isLoggedIn={Boolean(session)}
             providerLabel={cfg.providerLabel}
+            podiumAvatars={PODIUM_AVATARS}
             busy={busy}
             onPeriodChange={setPeriod}
             onSortChange={setSortKey}

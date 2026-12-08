@@ -1,16 +1,63 @@
 /**
- * Input: ArenaBoardModel、ArenaPeriod、ArenaSortKey、formatTokens/formatPercent/formatUsd 及 Radix Button/Input/Badge 原语。
- * Output: 导出 ArenaLeaderboardTab，渲染「Token 榜单竞技台」（周期切换、全员平均缓存率与平均 TPS 基准栏、个人排名高亮与在线改花名/匿名/下榜、响应式排行榜）。
+ * Input: ArenaBoardModel、ArenaPeriod、ArenaSortKey、MiTok 领奖台像素 IP 资产、formatTokens/formatPercent/formatUsd 及 Radix Button/Input/Badge 原语。
+ * Output: 导出 ArenaLeaderboardTab，渲染「Token 榜单竞技台」（周期与排序切换、全员平均缓存率与平均 TPS 基准栏、个人战绩条、前三名阶梯式 MiTok IP 领奖台与第 4 名起顺序排行榜）。
  * Pos: 线上「Token 竞技台 & 家庭车」的榜单竞技台主视图（src/arena/ArenaLeaderboardTab.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { useState } from "react";
-import { Award, Check, Flame, Gauge, Pencil, ShieldCheck, Trophy, Users, Zap } from "lucide-react";
+import { Award, Check, Flame, Gauge, Pencil, Plus, ShieldCheck, Trophy, Users, Zap } from "lucide-react";
 import type { ArenaBoardModel, ArenaPeriod, ArenaSortKey } from "@/arena/arenaApi";
 import { formatPercent, formatTokens, formatUsd } from "@/lib/format";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+
+export interface PodiumAvatarSet {
+  readonly light: string;
+  readonly dark: string;
+}
+
+const DEFAULT_PODIUM_AVATARS: Readonly<Record<1 | 2 | 3, PodiumAvatarSet>> = {
+  1: { light: "./mitok-logo-3b.png", dark: "./mitok-logo-3b-dark.png" },
+  2: { light: "./mitok-logo-2b.png", dark: "./mitok-logo-2b-dark.png" },
+  3: { light: "./mitok-logo-1_5b.png", dark: "./mitok-logo-1_5b-dark.png" },
+};
+
+const PODIUM_SLOTS = [
+  {
+    rank: 2 as const,
+    title: "亚军",
+    orderClass: "order-2 sm:order-1",
+    avatarSizeClass: "size-16 sm:size-[72px]",
+    pedestalHeightClass: "sm:min-h-[154px]",
+    barClass: "bg-gradient-to-r from-slate-300 via-sky-300 to-slate-400 dark:from-slate-500 dark:via-sky-400 dark:to-slate-500",
+    cardClass: "border-slate-300/80 bg-gradient-to-b from-slate-200/45 via-[var(--theme-surface)] to-[var(--theme-surface)] dark:border-slate-600/60 dark:from-slate-700/35",
+    numBadgeClass: "bg-slate-200/90 text-slate-700 ring-1 ring-slate-300/80 dark:bg-slate-700/80 dark:text-slate-100 dark:ring-slate-500/60",
+    glowClass: "drop-shadow-[0_4px_10px_rgba(148,163,184,0.35)]",
+  },
+  {
+    rank: 1 as const,
+    title: "冠军",
+    orderClass: "order-1 sm:order-2",
+    avatarSizeClass: "size-20 sm:size-24",
+    pedestalHeightClass: "sm:min-h-[192px]",
+    barClass: "bg-gradient-to-r from-amber-300 via-yellow-400 to-amber-500",
+    cardClass: "border-amber-400/75 bg-gradient-to-b from-amber-400/20 via-amber-200/10 to-[var(--theme-surface)] shadow-sm dark:border-amber-400/45 dark:from-amber-400/15 dark:via-amber-500/5",
+    numBadgeClass: "bg-amber-400/25 text-amber-700 ring-1 ring-amber-400/60 dark:bg-amber-400/20 dark:text-amber-300 dark:ring-amber-400/45",
+    glowClass: "drop-shadow-[0_6px_14px_rgba(251,191,36,0.4)]",
+  },
+  {
+    rank: 3 as const,
+    title: "季军",
+    orderClass: "order-3 sm:order-3",
+    avatarSizeClass: "size-14 sm:size-16",
+    pedestalHeightClass: "sm:min-h-[132px]",
+    barClass: "bg-gradient-to-r from-orange-300 via-amber-600/80 to-orange-400 dark:from-orange-500/80 dark:via-amber-600/80 dark:to-orange-400/80",
+    cardClass: "border-orange-300/75 bg-gradient-to-b from-orange-400/15 via-orange-200/5 to-[var(--theme-surface)] dark:border-orange-500/40 dark:from-orange-500/15",
+    numBadgeClass: "bg-orange-400/20 text-orange-700 ring-1 ring-orange-400/50 dark:bg-orange-500/20 dark:text-orange-300 dark:ring-orange-400/40",
+    glowClass: "drop-shadow-[0_4px_10px_rgba(251,146,60,0.3)]",
+  },
+] as const;
 
 export interface ArenaLeaderboardTabProps {
   board: ArenaBoardModel;
@@ -19,6 +66,7 @@ export interface ArenaLeaderboardTabProps {
   userLabel: string;
   isLoggedIn: boolean;
   providerLabel: string;
+  podiumAvatars?: Readonly<Record<1 | 2 | 3, PodiumAvatarSet>>;
   busy: boolean;
   onPeriodChange: (p: ArenaPeriod) => void;
   onSortChange: (k: ArenaSortKey) => void;
@@ -39,13 +87,6 @@ function formatAgo(iso: string): string {
   return `${Math.round(hrs / 24)} 天前`;
 }
 
-function rankBadge(rank: number) {
-  if (rank === 1) return <span className="inline-flex size-6 items-center justify-center rounded-full bg-amber-400/20 font-mono text-xs font-bold text-amber-600 dark:text-amber-300">1</span>;
-  if (rank === 2) return <span className="inline-flex size-6 items-center justify-center rounded-full bg-zinc-400/20 font-mono text-xs font-bold text-zinc-600 dark:text-zinc-300">2</span>;
-  if (rank === 3) return <span className="inline-flex size-6 items-center justify-center rounded-full bg-orange-500/20 font-mono text-xs font-bold text-orange-600 dark:text-orange-300">3</span>;
-  return <span className="inline-flex size-6 items-center justify-center font-mono text-xs text-[var(--theme-text-muted)]">#{rank}</span>;
-}
-
 export function ArenaLeaderboardTab({
   board,
   period,
@@ -53,6 +94,7 @@ export function ArenaLeaderboardTab({
   userLabel,
   isLoggedIn,
   providerLabel,
+  podiumAvatars = DEFAULT_PODIUM_AVATARS,
   busy,
   onPeriodChange,
   onSortChange,
@@ -62,6 +104,12 @@ export function ArenaLeaderboardTab({
   onLeaveArena,
 }: ArenaLeaderboardTabProps) {
   const { rows, selfRow, benchmarks } = board;
+  const podiumByRank: Record<1 | 2 | 3, ArenaBoardModel["rows"][number] | null> = {
+    1: rows[0] ?? null,
+    2: rows[1] ?? null,
+    3: rows[2] ?? null,
+  };
+  const restRows = rows.slice(3);
   const [editing, setEditing] = useState(false);
   const [aliasInput, setAliasInput] = useState("");
   const [isAnon, setIsAnon] = useState(false);
@@ -284,87 +332,207 @@ export function ArenaLeaderboardTab({
         </section>
       )}
 
-      {/* 排行榜主表 */}
-      <section aria-label="Token 排行榜" className="theme-card overflow-hidden rounded-2xl border">
-        {rows.length === 0 ? (
+      {/* 排行榜主视图：前三名领奖台 + 第 4 名起顺序榜单 */}
+      {rows.length === 0 ? (
+        <section aria-label="Token 排行榜" className="theme-card overflow-hidden rounded-2xl border">
           <div className="flex flex-col items-center justify-center gap-2 py-12 text-center text-xs text-[var(--theme-text-muted)]">
             <Trophy className="size-7 opacity-40" />
             <p>暂无选手开启榜单同步，快去本机 MiTok 开启「同步到榜单竞技台」抢占 #1 吧！</p>
           </div>
-        ) : (
-          <div className="divide-y divide-[var(--theme-border)]/70">
-            <div className="hidden grid-cols-[52px_1.4fr_1.4fr_100px_110px_84px] items-center gap-3 bg-[var(--theme-surface-elevated)]/55 px-4 py-2 text-[11px] font-medium text-[var(--theme-text-muted)] sm:grid">
-              <span>排名</span>
-              <span>选手</span>
-              <span>周期消耗 Token</span>
-              <span className="text-right">缓存命中率</span>
-              <span className="text-right">输出速度</span>
-              <span className="text-right">同步</span>
-            </div>
+        </section>
+      ) : (
+        <>
+          <section aria-label="前三名领奖台" className="theme-card rounded-2xl border px-4 pt-5 pb-4 sm:px-6 sm:pt-6 sm:pb-5">
+            <div className="grid grid-cols-1 items-end gap-3.5 sm:grid-cols-3 sm:gap-4">
+              {PODIUM_SLOTS.map((slot) => {
+                const row = podiumByRank[slot.rank];
+                const avatar = podiumAvatars[slot.rank];
+                const heroText = row
+                  ? sortKey === "cache"
+                    ? formatPercent(row.cacheHitRate)
+                    : sortKey === "tps"
+                      ? (row.avgTps > 0 ? `${row.avgTps.toFixed(1)} tok/s` : "--")
+                      : formatTokens(row.tokens)
+                  : "";
+                return (
+                  <div
+                    key={slot.rank}
+                    data-podium-rank={slot.rank}
+                    className={`flex flex-col items-center ${slot.orderClass}`}
+                  >
+                    {/* 领奖台顶部 MiTok 像素 IP 形象 */}
+                    <div className="relative z-10 -mb-3 flex flex-col items-center">
+                      <img
+                        src={avatar.light}
+                        alt={`MiTok 第 ${slot.rank} 名形象`}
+                        draggable={false}
+                        className={`block shrink-0 select-none object-contain dark:hidden ${slot.avatarSizeClass} ${row ? slot.glowClass : "opacity-40 grayscale-[45%]"}`}
+                      />
+                      <img
+                        src={avatar.dark}
+                        alt={`MiTok 第 ${slot.rank} 名形象`}
+                        draggable={false}
+                        className={`hidden shrink-0 select-none object-contain dark:block ${slot.avatarSizeClass} ${row ? slot.glowClass : "opacity-40 grayscale-[45%]"}`}
+                      />
+                    </div>
 
-            {rows.map((r) => (
-              <div
-                key={r.userUid}
-                className={`grid grid-cols-1 gap-2 px-4 py-3 transition-colors sm:grid-cols-[52px_1.4fr_1.4fr_100px_110px_84px] sm:items-center sm:gap-3 ${
-                  r.isSelf ? "bg-[var(--theme-accent-soft)]/35" : "hover:bg-[var(--theme-surface-elevated)]/40"
-                }`}
-              >
-                <div className="flex items-center justify-between sm:block">
-                  <div className="flex items-center gap-2">
-                    {rankBadge(r.rank)}
-                    <div className="flex items-center gap-1.5 sm:hidden">
-                      <span className="text-xs font-semibold text-[var(--theme-text)]">{r.displayName}</span>
-                      {r.isSelf && <Badge variant="secondary" className="h-4 px-1 text-[10px]">我</Badge>}
-                      {r.isAnonymous && <Badge variant="outline" className="h-4 px-1 text-[10px]">匿名</Badge>}
+                    {/* 阶梯领奖台底座：1 最高居中，2 居左次高，3 居右 */}
+                    <div
+                      className={`relative flex w-full flex-col items-center justify-between overflow-hidden rounded-t-2xl rounded-b-xl border text-center transition-colors ${slot.pedestalHeightClass} ${
+                        row
+                          ? `${slot.cardClass} ${row.isSelf ? "ring-2 ring-[var(--theme-accent)]/60" : ""}`
+                          : "border-dashed border-[var(--theme-border)] bg-[var(--theme-surface-elevated)]/35"
+                      }`}
+                    >
+                      <div className={`h-1.5 w-full ${row ? slot.barClass : "bg-[var(--theme-border)]/60"}`} />
+
+                      <div className="flex w-full flex-1 flex-col items-center justify-between gap-2 px-3 pt-4 pb-3.5">
+                        <div className="flex flex-col items-center gap-1.5">
+                          <span className={`inline-flex h-7 min-w-7 items-center justify-center rounded-full px-2 font-mono text-sm font-black tracking-tight tabular-nums ${slot.numBadgeClass}`}>
+                            {slot.rank}
+                          </span>
+                          {row ? (
+                            <div className="flex max-w-full flex-wrap items-center justify-center gap-1">
+                              <span className="max-w-[160px] truncate text-sm font-bold text-[var(--theme-text)]">
+                                {row.displayName}
+                              </span>
+                              {row.isSelf && <Badge variant="secondary" className="h-4 px-1.5 text-[10px]">我</Badge>}
+                              {row.isAnonymous && <Badge variant="outline" className="h-4 px-1.5 text-[10px]">匿名</Badge>}
+                            </div>
+                          ) : (
+                            <span className="text-xs font-medium text-[var(--theme-text-muted)]">
+                              {slot.title}席位虚位以待
+                            </span>
+                          )}
+                        </div>
+
+                        {row ? (
+                          <div className="w-full space-y-1.5">
+                            <div>
+                              <div className="font-mono text-lg font-extrabold tracking-tight text-[var(--theme-text)] tabular-nums">
+                                {heroText}
+                              </div>
+                              {sortKey === "tokens" && period !== "all" && row.costUsd > 0 && (
+                                <div className="font-mono text-[11px] text-[var(--theme-text-muted)] tabular-nums">
+                                  等效 {formatUsd(row.costUsd)}
+                                </div>
+                              )}
+                              {sortKey !== "tokens" && (
+                                <div className="font-mono text-[11px] text-[var(--theme-text-muted)] tabular-nums">
+                                  {formatTokens(row.tokens)}
+                                </div>
+                              )}
+                            </div>
+
+                            <div className="flex flex-wrap items-center justify-center gap-x-2.5 gap-y-0.5 border-t border-[var(--theme-border)]/60 pt-2 font-mono text-[11px] tabular-nums">
+                              <span className={row.cacheHitRate >= benchmarks.avgCacheHitRate ? "font-semibold text-emerald-600 dark:text-emerald-400" : "text-[var(--theme-text-secondary)]"}>
+                                缓存 {formatPercent(row.cacheHitRate)}
+                              </span>
+                              <span className="text-sky-600 dark:text-sky-400">
+                                {row.avgTps > 0 ? `${row.avgTps.toFixed(1)} tok/s` : "--"}
+                              </span>
+                            </div>
+                            <div className="text-[10px] text-[var(--theme-text-muted)]">
+                              更新于 {formatAgo(row.syncedAt)}
+                            </div>
+                          </div>
+                        ) : (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="xs"
+                            onClick={onOpenJoinGuide}
+                            className="h-7 gap-1 px-2.5 text-[11px]"
+                          >
+                            <Plus className="size-3" />
+                            抢占 #{slot.rank}
+                          </Button>
+                        )}
+                      </div>
                     </div>
                   </div>
-                  <span className="font-mono text-xs font-semibold text-[var(--theme-text)] sm:hidden">
-                    {formatTokens(r.tokens)}
-                  </span>
+                );
+              })}
+            </div>
+          </section>
+
+          {restRows.length > 0 && (
+            <section aria-label="Token 排行榜" className="theme-card overflow-hidden rounded-2xl border">
+              <div className="divide-y divide-[var(--theme-border)]/70">
+                <div className="hidden grid-cols-[52px_1.4fr_1.4fr_100px_110px_84px] items-center gap-3 bg-[var(--theme-surface-elevated)]/55 px-4 py-2 text-[11px] font-medium text-[var(--theme-text-muted)] sm:grid">
+                  <span>排名</span>
+                  <span>选手</span>
+                  <span>周期消耗 Token</span>
+                  <span className="text-right">缓存命中率</span>
+                  <span className="text-right">输出速度</span>
+                  <span className="text-right">同步</span>
                 </div>
 
-                <div className="hidden min-w-0 items-center gap-1.5 sm:flex">
-                  <span className="truncate text-xs font-semibold text-[var(--theme-text)]">{r.displayName}</span>
-                  {r.isSelf && <Badge variant="secondary" className="h-4 shrink-0 px-1.5 text-[10px]">我</Badge>}
-                  {r.isAnonymous && <Badge variant="outline" className="h-4 shrink-0 px-1.5 text-[10px]">匿名</Badge>}
-                </div>
+                {restRows.map((r) => (
+                  <div
+                    key={r.userUid}
+                    className={`grid grid-cols-1 gap-2 px-4 py-3 transition-colors sm:grid-cols-[52px_1.4fr_1.4fr_100px_110px_84px] sm:items-center sm:gap-3 ${
+                      r.isSelf ? "bg-[var(--theme-accent-soft)]/35" : "hover:bg-[var(--theme-surface-elevated)]/40"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between sm:block">
+                      <div className="flex items-center gap-2">
+                        <span className="inline-flex size-6 items-center justify-center font-mono text-xs text-[var(--theme-text-muted)]">#{r.rank}</span>
+                        <div className="flex items-center gap-1.5 sm:hidden">
+                          <span className="text-xs font-semibold text-[var(--theme-text)]">{r.displayName}</span>
+                          {r.isSelf && <Badge variant="secondary" className="h-4 px-1 text-[10px]">我</Badge>}
+                          {r.isAnonymous && <Badge variant="outline" className="h-4 px-1 text-[10px]">匿名</Badge>}
+                        </div>
+                      </div>
+                      <span className="font-mono text-xs font-semibold text-[var(--theme-text)] sm:hidden">
+                        {formatTokens(r.tokens)}
+                      </span>
+                    </div>
 
-                <div className="space-y-1">
-                  <div className="flex items-baseline justify-between font-mono text-xs tabular-nums">
-                    <span className="font-semibold text-[var(--theme-text)]">{formatTokens(r.tokens)}</span>
-                    {period !== "all" && r.costUsd > 0 && (
-                      <span className="text-[11px] text-[var(--theme-text-muted)]">{formatUsd(r.costUsd)}</span>
-                    )}
-                  </div>
-                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--theme-border)]/65">
-                    <div className="h-full rounded-full bg-[var(--theme-accent)] transition-all" style={{ width: `${Math.min(100, Math.max(2, r.sharePct))}%` }} />
-                  </div>
-                </div>
+                    <div className="hidden min-w-0 items-center gap-1.5 sm:flex">
+                      <span className="truncate text-xs font-semibold text-[var(--theme-text)]">{r.displayName}</span>
+                      {r.isSelf && <Badge variant="secondary" className="h-4 shrink-0 px-1.5 text-[10px]">我</Badge>}
+                      {r.isAnonymous && <Badge variant="outline" className="h-4 shrink-0 px-1.5 text-[10px]">匿名</Badge>}
+                    </div>
 
-                <div className="flex items-center justify-between text-xs sm:block sm:text-right">
-                  <span className="text-[11px] text-[var(--theme-text-muted)] sm:hidden">缓存 / TPS</span>
-                  <div className="flex items-center gap-3 font-mono tabular-nums sm:block">
-                    <span className={r.cacheHitRate >= benchmarks.avgCacheHitRate ? "font-semibold text-emerald-600 dark:text-emerald-400" : "text-[var(--theme-text-secondary)]"}>
-                      {formatPercent(r.cacheHitRate)}
-                    </span>
-                    <span className="text-sky-600 dark:text-sky-400 sm:hidden">
+                    <div className="space-y-1">
+                      <div className="flex items-baseline justify-between font-mono text-xs tabular-nums">
+                        <span className="font-semibold text-[var(--theme-text)]">{formatTokens(r.tokens)}</span>
+                        {period !== "all" && r.costUsd > 0 && (
+                          <span className="text-[11px] text-[var(--theme-text-muted)]">{formatUsd(r.costUsd)}</span>
+                        )}
+                      </div>
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--theme-border)]/65">
+                        <div className="h-full rounded-full bg-[var(--theme-accent)] transition-all" style={{ width: `${Math.min(100, Math.max(2, r.sharePct))}%` }} />
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between text-xs sm:block sm:text-right">
+                      <span className="text-[11px] text-[var(--theme-text-muted)] sm:hidden">缓存 / TPS</span>
+                      <div className="flex items-center gap-3 font-mono tabular-nums sm:block">
+                        <span className={r.cacheHitRate >= benchmarks.avgCacheHitRate ? "font-semibold text-emerald-600 dark:text-emerald-400" : "text-[var(--theme-text-secondary)]"}>
+                          {formatPercent(r.cacheHitRate)}
+                        </span>
+                        <span className="text-sky-600 dark:text-sky-400 sm:hidden">
+                          {r.avgTps > 0 ? `${r.avgTps.toFixed(1)} tok/s` : "--"}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="hidden text-right font-mono text-xs text-sky-600 dark:text-sky-400 tabular-nums sm:block">
                       {r.avgTps > 0 ? `${r.avgTps.toFixed(1)} tok/s` : "--"}
-                    </span>
+                    </div>
+
+                    <div className="hidden text-right text-[11px] text-[var(--theme-text-muted)] sm:block">
+                      {formatAgo(r.syncedAt)}
+                    </div>
                   </div>
-                </div>
-
-                <div className="hidden text-right font-mono text-xs text-sky-600 dark:text-sky-400 tabular-nums sm:block">
-                  {r.avgTps > 0 ? `${r.avgTps.toFixed(1)} tok/s` : "--"}
-                </div>
-
-                <div className="hidden text-right text-[11px] text-[var(--theme-text-muted)] sm:block">
-                  {formatAgo(r.syncedAt)}
-                </div>
+                ))}
               </div>
-            ))}
-          </div>
-        )}
-      </section>
+            </section>
+          )}
+        </>
+      )}
     </div>
   );
 }

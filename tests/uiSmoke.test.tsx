@@ -30,6 +30,8 @@ import { KpiCards } from "@/components/KpiCards";
 import { ModelCallChart } from "@/components/ModelCallChart";
 import { SourceSwitcherBar } from "@/components/SourceSwitcherBar";
 import { ThemeSwitcher } from "@/components/ThemeSwitcher";
+import { computeArenaBoard, type ArenaRawEntry } from "@/arena/arenaApi";
+import { ArenaLeaderboardTab } from "@/arena/ArenaLeaderboardTab";
 
 const MODEL_POOLS_URL = pathToFileURL(
   path.resolve(process.cwd(), "deploy", "remote-board", "modelPools.mjs")
@@ -616,5 +618,76 @@ describe("core UI components SSR smoke render", () => {
     expect(html).toContain("<svg");
     expect(html).toContain('aria-label="单步缓存率区间滑块"');
     expect(html).not.toContain("NaN");
+  });
+
+  it("renders ArenaLeaderboardTab with top-3 MiTok IP podium and #4+ ordered list", () => {
+    const entries: ArenaRawEntry[] = [1, 2, 3, 4].map((idx) => ({
+      user_uid: `u${idx}`,
+      display_name: `选手${idx}`,
+      is_anonymous: false,
+      opted_in: true,
+      today_date: "2026-12-08",
+      today_tokens: (5 - idx) * 100_000,
+      today_cost_usd: 5 - idx,
+      week_tokens: (5 - idx) * 1_000_000,
+      week_cost_usd: (5 - idx) * 10,
+      week_call_count: 20,
+      week_cache_hit_rate: 0.9,
+      week_avg_tps: 100 + idx,
+      lifetime_tokens: (5 - idx) * 2_000_000,
+      lifetime_cache_hit_rate: 0.9,
+      lifetime_avg_tps: 100 + idx,
+      synced_at: "2026-12-08T00:00:00Z",
+    }));
+    const board = computeArenaBoard(entries, "7d", "tokens", "u1", "2026-12-08");
+    const html = renderToStaticMarkup(
+      <ArenaLeaderboardTab
+        board={board}
+        period="7d"
+        sortKey="tokens"
+        userLabel="选手1"
+        isLoggedIn
+        providerLabel="SSO"
+        busy={false}
+        onPeriodChange={() => {}}
+        onSortChange={() => {}}
+        onOpenJoinGuide={() => {}}
+        onLoginClick={() => {}}
+        onUpdateProfile={async () => {}}
+        onLeaveArena={async () => {}}
+      />
+    );
+    expect(html).toContain('aria-label="前三名领奖台"');
+    expect(html).toContain('data-podium-rank="1"');
+    expect(html).toContain('data-podium-rank="2"');
+    expect(html).toContain('data-podium-rank="3"');
+    expect(html).toContain("mitok-logo-3b.png");
+    expect(html).toContain("mitok-logo-2b.png");
+    expect(html).toContain("mitok-logo-1_5b.png");
+    expect(html).toContain("#4");
+    expect(html).toContain("选手4");
+
+    // 仅 1 人上榜时，领奖台仍保留 2/3 虚位以待席位且不渲染多余空表
+    const soloBoard = computeArenaBoard([entries[0]], "7d", "tokens", "u1", "2026-12-08");
+    const soloHtml = renderToStaticMarkup(
+      <ArenaLeaderboardTab
+        board={soloBoard}
+        period="7d"
+        sortKey="tokens"
+        userLabel="选手1"
+        isLoggedIn
+        providerLabel="SSO"
+        busy={false}
+        onPeriodChange={() => {}}
+        onSortChange={() => {}}
+        onOpenJoinGuide={() => {}}
+        onLoginClick={() => {}}
+        onUpdateProfile={async () => {}}
+        onLeaveArena={async () => {}}
+      />
+    );
+    expect(soloHtml).toContain("抢占 #2");
+    expect(soloHtml).toContain("抢占 #3");
+    expect(soloHtml).not.toContain('aria-label="Token 排行榜"');
   });
 });

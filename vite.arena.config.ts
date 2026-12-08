@@ -1,6 +1,6 @@
 /**
- * Input: Vite 构建 API、@vitejs/plugin-react、@tailwindcss/vite、src/lib/themeCss 与环境变量 PUBLIC_PATH。
- * Output: 默认导出独立线上「Token 竞技台 & 家庭车」单页应用 Vite 构建配置，产物输出至 dist-arena/ 并原生兼容子路径 PUBLIC_PATH 托管。
+ * Input: Vite 构建 API、@vitejs/plugin-react、@tailwindcss/vite、src/lib/themeCss、public/ MiTok 像素 IP 资产与环境变量 PUBLIC_PATH。
+ * Output: 默认导出独立线上「Token 竞技台 & 家庭车」单页应用 Vite 构建配置，内联虚拟样式与 Base64 像素 IP 图（兼容单文件 HTML 托管与子路径 PUBLIC_PATH），产物输出至 dist-arena/。
  * Pos: 独立线上静态托管前端构建配置（vite.arena.config.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -13,15 +13,44 @@ import { buildVirtualThemeCss } from "./src/lib/themeCss";
 
 const VIRTUAL_TAILWIND_ID = "virtual:tailwind.css";
 const RESOLVED_VIRTUAL_TAILWIND_ID = "\0virtual:tailwind.css";
+const VIRTUAL_ASSETS_ID = "virtual:arena-assets";
+const RESOLVED_VIRTUAL_ASSETS_ID = "\0virtual:arena-assets";
 
-function virtualTailwindPlugin(): Plugin {
+function loadPublicPngDataUri(filename: string): string {
+  const buf = fs.readFileSync(path.resolve(import.meta.dirname, "public", filename));
+  return `data:image/png;base64,${buf.toString("base64")}`;
+}
+
+function virtualArenaPlugin(): Plugin {
   return {
-    name: "virtual-tailwind-arena-entry",
+    name: "virtual-arena-entry",
     resolveId(id: string) {
-      return id === VIRTUAL_TAILWIND_ID ? RESOLVED_VIRTUAL_TAILWIND_ID : null;
+      if (id === VIRTUAL_TAILWIND_ID) return RESOLVED_VIRTUAL_TAILWIND_ID;
+      if (id === VIRTUAL_ASSETS_ID) return RESOLVED_VIRTUAL_ASSETS_ID;
+      return null;
     },
     load(id: string) {
-      return id === RESOLVED_VIRTUAL_TAILWIND_ID ? buildVirtualThemeCss() : null;
+      if (id === RESOLVED_VIRTUAL_TAILWIND_ID) return buildVirtualThemeCss();
+      if (id === RESOLVED_VIRTUAL_ASSETS_ID) {
+        // 直接把 public/ 下的 128px 像素 IP 图内联为 Base64，确保单文件 HTML 与任意子路径托管均零断图
+        const assets = {
+          logo: loadPublicPngDataUri("mitok-arena-logo.png"),
+          podium: {
+            1: { light: loadPublicPngDataUri("mitok-logo-3b.png"), dark: loadPublicPngDataUri("mitok-logo-3b-dark.png") },
+            2: { light: loadPublicPngDataUri("mitok-logo-2b.png"), dark: loadPublicPngDataUri("mitok-logo-2b-dark.png") },
+            3: { light: loadPublicPngDataUri("mitok-logo-1_5b.png"), dark: loadPublicPngDataUri("mitok-logo-1_5b-dark.png") },
+          },
+        };
+        return `export const ARENA_LOGO_SRC = ${JSON.stringify(assets.logo)};\nexport const PODIUM_AVATARS = ${JSON.stringify(assets.podium)};\n`;
+      }
+      return null;
+    },
+    transformIndexHtml(html: string) {
+      const iconUri = loadPublicPngDataUri("mitok-arena-logo.png");
+      return html.replace(
+        "</head>",
+        `    <link rel="icon" type="image/png" href="${iconUri}" />\n  </head>`
+      );
     },
     closeBundle() {
       // 将 dist-arena/arena-web/index.html 提到产物根目录 dist-arena/index.html
@@ -38,7 +67,7 @@ function virtualTailwindPlugin(): Plugin {
 
 export default defineConfig({
   base: process.env.PUBLIC_PATH || "./",
-  plugins: [virtualTailwindPlugin(), tailwindcss(), react()],
+  plugins: [virtualArenaPlugin(), tailwindcss(), react()],
   resolve: {
     alias: {
       "@": path.resolve(import.meta.dirname, "./src"),
