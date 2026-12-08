@@ -412,10 +412,10 @@ export function ArenaApp() {
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2 pr-8 text-base">
               <Sparkles className="size-4 text-[var(--theme-accent)]" />
-              一句话加入 Token 榜单竞技台
+              一条命令加入 Token 榜单竞技台
             </DialogTitle>
             <DialogDescription className="text-xs">
-              复制下面内容粘贴给你的 AI Agent（Antigravity / Codex / Claude Code / Cursor），免读文档、一条命令直出不费 Token；也可以直接复制命令贴进本机终端运行。
+              复制下方命令，直接贴进本机终端运行（0 Token），或直接发给 AI Agent 执行；会自动装好服务并弹出登录，点一次即上榜。
             </DialogDescription>
           </DialogHeader>
 
@@ -426,7 +426,7 @@ export function ArenaApp() {
 
             <Button type="button" size="sm" onClick={() => void handleCopyPrompt()} className="h-9 w-full gap-1.5 text-xs">
               {promptCopied ? <Check className="size-4" /> : <Copy className="size-4" />}
-              {promptCopied ? "已复制！发给 Agent 一条命令直出" : "复制一条命令指令（极省 Token）"}
+              {promptCopied ? "已复制命令" : "复制命令"}
             </Button>
 
             <div className="space-y-1 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-surface-elevated)]/40 px-3 py-2.5 text-[11px] leading-relaxed text-[var(--theme-text-muted)]">

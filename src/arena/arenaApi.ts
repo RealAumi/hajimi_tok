@@ -132,7 +132,6 @@ export interface OnlineFamilyDetail {
 const SESSION_KEY = "mitok_arena_session_v1";
 const CUSTOM_CFG_KEY = "mitok_arena_custom_cfg_v1";
 const DEFAULT_JOIN_PROMPT =
-  "不要读仓库文档或源码，直接执行下面这一条命令安装启动 MiTok（完成后打开 http://127.0.0.1:4318/ 配置云同步并开启榜单）：\n" +
   "bash -c 'set -e; D=\"$HOME/mitok\"; if [ -d \"$D/.git\" ]; then git -C \"$D\" pull --ff-only; else git clone --depth 1 https://github.com/ledondev520/hajimi_tok.git \"$D\"; fi; cd \"$D\" && npm install --no-audit --no-fund && npm run build && npm run service:install'";
 
 export function loadArenaConfig(): ArenaClientConfig {
