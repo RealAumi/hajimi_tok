@@ -76,6 +76,9 @@ export interface DailyUsageCardProps {
   byModel: ModelUsageBreakdown[]; // 当前周期按模型汇总列表
   windowKey: NodeWindowKey; // 单次节点窗口档位（与右侧曲线联动）
   onWindowKeyChange: (key: NodeWindowKey) => void; // 窗口切换回调
+  granularity?: TrendGranularityMode; // 可选：外部共享的「按日 / 今日」联动状态
+  manualGranularity?: boolean; // 可选：外部已手动切换粒度标记
+  onGranularityChange?: (mode: TrendGranularityMode) => void; // 可选：联动切换回调
   hoveredSeq: number | null; // 跨图同步悬停节点序号
   onHoverSeq: (seq: number | null) => void; // 悬停节点变更回调
   onSelectConversationId: (conversationId: string) => void; // 点击单次节点打开会话详情
@@ -127,15 +130,20 @@ export const DailyUsageCard = memo(function DailyUsageCard({
   byModel,
   windowKey,
   onWindowKeyChange,
+  granularity: controlledGranularity,
+  manualGranularity: controlledManual,
+  onGranularityChange,
   hoveredSeq,
   onHoverSeq,
   onSelectConversationId,
 }: DailyUsageCardProps) {
   const clipPrefix = useId().replace(/:/g, "");
-  const [granularity, setGranularity] = useState<TrendGranularityMode>(() =>
+  const [innerGranularity, setInnerGranularity] = useState<TrendGranularityMode>(() =>
     readStoredJson<string>("agy_chart_daily_granularity_v1", "7d") === "today" ? "today" : "7d"
   );
-  const [manualGranularity, setManualGranularity] = useState(false);
+  const [innerManual, setInnerManual] = useState(false);
+  const granularity = controlledGranularity ?? innerGranularity;
+  const manualGranularity = controlledManual ?? innerManual;
   const isSingleTodayOnly = useMemo(() => {
     const active = dailyTrend.filter((b) => b.totalTokens > 0 || b.callCount > 0);
     return active.length === 1 && active[0].bucketKey === toLocalDayKey(new Date());
@@ -278,9 +286,13 @@ export const DailyUsageCard = memo(function DailyUsageCard({
       value={effectiveGranularity}
       onValueChange={(v) => {
         const next = v as TrendGranularityMode;
-        setManualGranularity(true);
-        setGranularity(next);
-        writeStoredJson("agy_chart_daily_granularity_v1", next);
+        if (onGranularityChange) {
+          onGranularityChange(next);
+        } else {
+          setInnerManual(true);
+          setInnerGranularity(next);
+          writeStoredJson("agy_chart_daily_granularity_v1", next);
+        }
       }}
       aria-label="趋势时间范围切换"
     >
@@ -592,7 +604,13 @@ export const DailyUsageCard = memo(function DailyUsageCard({
                       onClick={(e) => {
                         if (col.day.isToday && (e.detail > 0 || hoveredDayIdx === idx)) {
                           if (window.matchMedia("(pointer: fine)").matches || hoveredDayIdx === idx) {
-                            setGranularity("today");
+                            if (onGranularityChange) {
+                              onGranularityChange("today");
+                            } else {
+                              setInnerManual(true);
+                              setInnerGranularity("today");
+                              writeStoredJson("agy_chart_daily_granularity_v1", "today");
+                            }
                           }
                         }
                       }}

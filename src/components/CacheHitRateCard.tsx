@@ -81,6 +81,9 @@ export interface CacheHitRateCardProps {
   cacheTtl?: CacheTtlSummary; // 当前筛选范围全局实测缓存 TTL 摘要与 6 档衰减分桶
   windowKey: NodeWindowKey; // 单次节点窗口档位（与其余节点图联动）
   onWindowKeyChange: (key: NodeWindowKey) => void; // 窗口切换回调
+  granularity?: CacheTrendMode; // 可选：外部共享的「按日 / 今日 / TTL 衰减」联动状态
+  manualGranularity?: boolean; // 可选：外部已手动切换粒度标记
+  onGranularityChange?: (mode: CacheTrendMode) => void; // 可选：联动切换回调
   hoveredSeq: number | null; // 跨图同步悬停节点序号
   onHoverSeq: (seq: number | null) => void; // 悬停节点变更回调
   onSelectConversationId: (conversationId: string) => void; // 点击单次节点打开会话详情
@@ -107,16 +110,21 @@ export const CacheHitRateCard = memo(function CacheHitRateCard({
   cacheTtl,
   windowKey,
   onWindowKeyChange,
+  granularity: controlledGranularity,
+  manualGranularity: controlledManual,
+  onGranularityChange,
   hoveredSeq,
   onHoverSeq,
   onSelectConversationId,
 }: CacheHitRateCardProps) {
-  // 0. 粒度模式（持久化至 localStorage，默认「今日」单次节点；仅含今日单活跃日时「按日」默认切至「今日」）、图例显隐集合与宽度测量
-  const [granularity, setGranularity] = useState<CacheTrendMode>(() => {
+  // 0. 粒度模式（支持外部多图联动或独立持久化），图例显隐集合与宽度测量
+  const [innerGranularity, setInnerGranularity] = useState<CacheTrendMode>(() => {
     const saved = readStoredJson<string>("agy_chart_cache_granularity_v1", "today");
     return saved === "7d" || saved === "ttl" ? saved : "today";
   });
-  const [manualGranularity, setManualGranularity] = useState(false);
+  const [innerManual, setInnerManual] = useState(false);
+  const granularity = controlledGranularity ?? innerGranularity;
+  const manualGranularity = controlledManual ?? innerManual;
   const isSingleTodayOnly = useMemo(() => {
     const active = dailyTrend.filter((b) => b.inputTokens + b.cacheReadTokens > 0);
     return active.length === 1 && active[0].bucketKey === toLocalDayKey(new Date());
@@ -253,9 +261,13 @@ export const CacheHitRateCard = memo(function CacheHitRateCard({
       value={effectiveGranularity}
       onValueChange={(v) => {
         const next = v as CacheTrendMode;
-        setManualGranularity(true);
-        setGranularity(next);
-        writeStoredJson("agy_chart_cache_granularity_v1", next);
+        if (onGranularityChange) {
+          onGranularityChange(next);
+        } else {
+          setInnerManual(true);
+          setInnerGranularity(next);
+          writeStoredJson("agy_chart_cache_granularity_v1", next);
+        }
       }}
       aria-label="缓存率趋势与 TTL 衰减视图切换"
     >

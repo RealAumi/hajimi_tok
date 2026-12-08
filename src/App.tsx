@@ -158,6 +158,15 @@ export function App() {
       ? initViewPrefs.chartWindow
       : "60"
   );
+  // 跨图联动「按日 / 今日」视图：任意图表点击按日或今日时，缓存率与每日消耗同步切换
+  const [chartGranularity, setChartGranularity] = useState<"7d" | "today">(() => readStoredJson<string>("agy_chart_granularity_v2", "7d") === "today" ? "today" : "7d");
+  const [manualGranularity, setManualGranularity] = useState(false);
+  const [cacheTtlMode, setCacheTtlMode] = useState(false);
+  const syncGranularity = useCallback((next: "7d" | "today" | "ttl") => {
+    setManualGranularity(true);
+    if (next === "ttl") { setCacheTtlMode(true); return; }
+    setCacheTtlMode(false); setChartGranularity(next); writeStoredJson("agy_chart_granularity_v2", next);
+  }, []);
   const chartWindowRef = useRef<NodeWindowKey>(chartWindow);
   chartWindowRef.current = chartWindow;
   const [hoveredNodeSeq, setHoveredNodeSeq] = useState<number | null>(null);
@@ -704,28 +713,18 @@ export function App() {
               <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
                 <div id="chart-cache-hit" className="grid min-w-0 scroll-mt-24">
                   <CacheHitRateCard
-                    dailyTrend={summary.dailyTrend}
-                    callTimeline={summary.callTimeline}
-                    byModel={summary.byModel}
-                    byWorkspace={summary.byWorkspace}
-                    cacheTtl={summary.cacheTtl}
-                    windowKey={chartWindow}
-                    onWindowKeyChange={setChartWindow}
-                    hoveredSeq={hoveredNodeSeq}
-                    onHoverSeq={setHoveredNodeSeq}
-                    onSelectConversationId={setActiveConvId}
+                    dailyTrend={summary.dailyTrend} callTimeline={summary.callTimeline} byModel={summary.byModel} byWorkspace={summary.byWorkspace} cacheTtl={summary.cacheTtl}
+                    windowKey={chartWindow} onWindowKeyChange={setChartWindow}
+                    granularity={cacheTtlMode ? "ttl" : chartGranularity} manualGranularity={manualGranularity} onGranularityChange={syncGranularity}
+                    hoveredSeq={hoveredNodeSeq} onHoverSeq={setHoveredNodeSeq} onSelectConversationId={setActiveConvId}
                   />
                 </div>
                 <div id="chart-daily-usage" className="grid min-w-0 scroll-mt-24">
                   <DailyUsageCard
-                    dailyTrend={summary.dailyTrend}
-                    callTimeline={summary.callTimeline}
-                    byModel={summary.byModel}
-                    windowKey={chartWindow}
-                    onWindowKeyChange={setChartWindow}
-                    hoveredSeq={hoveredNodeSeq}
-                    onHoverSeq={setHoveredNodeSeq}
-                    onSelectConversationId={setActiveConvId}
+                    dailyTrend={summary.dailyTrend} callTimeline={summary.callTimeline} byModel={summary.byModel}
+                    windowKey={chartWindow} onWindowKeyChange={setChartWindow}
+                    granularity={chartGranularity} manualGranularity={manualGranularity} onGranularityChange={syncGranularity}
+                    hoveredSeq={hoveredNodeSeq} onHoverSeq={setHoveredNodeSeq} onSelectConversationId={setActiveConvId}
                   />
                 </div>
               </div>
