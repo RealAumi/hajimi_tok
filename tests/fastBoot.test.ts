@@ -58,8 +58,9 @@ afterEach(() => {
 describe("Lightweight fast boot, Safari H2 reuse & live weekly calibration sync", () => {
   it("optimizeAppHtml strips same-origin crossorigin while keeping CSS external (zero head bloat)", async () => {
     const snapOpsUrl = pathToFileURL(path.resolve("deploy/remote-board/snapshotOps.mjs")).href;
-    const { optimizeAppHtml, overlayLiveCalibrations } = (await import(snapOpsUrl)) as {
+    const { optimizeAppHtml, extractEntryAssetUrls, overlayLiveCalibrations } = (await import(snapOpsUrl)) as {
       optimizeAppHtml: (raw: string) => string;
+      extractEntryAssetUrls: (raw: string) => string[];
       overlayLiveCalibrations: (
         base: Record<string, { remainingPct: number; calibratedCostUsd: number; calibratedTokens: number; calibratedAt: string }>,
         snap: Record<string, unknown>,
@@ -75,6 +76,11 @@ describe("Lightweight fast boot, Safari H2 reuse & live weekly calibration sync"
     expect(opt).toContain('<link rel="modulepreload" href="/assets/vendor-react.js">');
     expect(opt).toContain('<link rel="stylesheet" href="/assets/index-ABC123.css">');
     expect(opt).not.toContain("<style>");
+    expect(extractEntryAssetUrls(raw)).toEqual([
+      "/assets/index-XYZ.js",
+      "/assets/vendor-react.js",
+      "/assets/index-ABC123.css",
+    ]);
 
     const overlaid = overlayLiveCalibrations(
       {
@@ -227,6 +233,13 @@ describe("Lightweight fast boot, Safari H2 reuse & live weekly calibration sync"
     expect(html).toContain('<link rel="stylesheet" href="/assets/index-TEST1.css">');
     expect(html).not.toContain('crossorigin src="/assets/');
     expect(html).toContain('crossorigin="use-credentials"');
+
+    // /sw.js 注入了入口静态资源预热清单且无未替换占位符
+    const swText = await (await fetch(`${baseUrl}/sw.js`)).text();
+    expect(swText).not.toContain("__MITOK_BUILD_ID__");
+    expect(swText).not.toContain("__MITOK_PRECACHE_ASSETS__");
+    expect(swText).toContain('"/assets/index-TEST1.js"');
+    expect(swText).toContain('"/assets/index-TEST1.css"');
 
     // 单源下 source=all 与 source=t3:acct1 共享同一 ETag（缓存去重）
     const sumAll = await fetch(`${baseUrl}/api/summary?source=all&cycle=7d&model=pool%3Agemini&nodeLimit=60`, { headers: { Cookie: authCookie } });

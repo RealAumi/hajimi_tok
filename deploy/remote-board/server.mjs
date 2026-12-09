@@ -12,7 +12,7 @@ import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { buildEmptyPeerViewShell, createPeerLedgerStore, findPeerConversationDetail, handlePeerLedgerRoute, mergePeerLedgersIntoSources, mergePeerLedgersIntoSummary } from "./peerMerge.mjs";
 import { createAuthLimiter, createWriteQueue, decodeJsonBody, encodeStorageJson, fetchGcsGeneration, gunzipSafe, parseCookies, readBody, readGcsObject, safeDecodeSegment, writeDiskAtomic, writeGcsObject } from "./peerStore.mjs";
-import { applyDeltaSnapshot, applySyncLabel, buildPeerScopedViewShell, buildRemotePeerSyncStatuses, buildSyntheticConversationDetail, filterSummaryInMemory, finalizePeerScopedView, formatBeijingTime, optimizeAppHtml, overlayLiveCalibrations, parseSealedWindowBounds, resolveSummaryViewKey, sendCompressedHtml, slimSummaryForWire, stampFullViewRevs } from "./snapshotOps.mjs";
+import { applyDeltaSnapshot, applySyncLabel, buildPeerScopedViewShell, buildRemotePeerSyncStatuses, buildSyntheticConversationDetail, extractEntryAssetUrls, filterSummaryInMemory, finalizePeerScopedView, formatBeijingTime, optimizeAppHtml, overlayLiveCalibrations, parseSealedWindowBounds, resolveSummaryViewKey, sendCompressedHtml, slimSummaryForWire, stampFullViewRevs } from "./snapshotOps.mjs";
 import { createFamilyStore, handleFamilyRoute } from "./familyStore.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -40,8 +40,14 @@ if (!VIEW_PASSWORD || !PUSH_TOKEN) {
 const LOGIN_HTML = fs.readFileSync(path.join(__dirname, "login.html"), "utf8");
 const RAW_DIST_HTML = fs.readFileSync(path.join(DIST_DIR, "index.html"), "utf8");
 const BUILD_ID = crypto.createHash("sha1").update(RAW_DIST_HTML).digest("hex").slice(0, 12);
+const ENTRY_ASSETS = extractEntryAssetUrls(RAW_DIST_HTML);
 const SW_PATH = path.join(__dirname, "sw.js");
-const SW_JS = fs.existsSync(SW_PATH) ? fs.readFileSync(SW_PATH, "utf8").replaceAll("__MITOK_BUILD_ID__", BUILD_ID) : "";
+const SW_JS = fs.existsSync(SW_PATH)
+  ? fs
+      .readFileSync(SW_PATH, "utf8")
+      .replaceAll("__MITOK_BUILD_ID__", BUILD_ID)
+      .replaceAll("__MITOK_PRECACHE_ASSETS__", JSON.stringify(ENTRY_ASSETS))
+  : "";
 
 const PWA_HEAD_INJECT = `    <meta name="robots" content="noindex, nofollow" />
     <meta name="apple-mobile-web-app-capable" content="yes" />

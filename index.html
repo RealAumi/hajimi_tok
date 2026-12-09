@@ -99,7 +99,21 @@
     </script>
   </head>
   <body class="min-h-screen antialiased">
-    <div id="root"></div>
+    <div id="root">
+      <div style="max-width:1320px;margin:0 auto;padding:12px 16px;font-family:system-ui,-apple-system,sans-serif">
+        <div style="display:flex;align-items:center;justify-content:space-between;height:40px;margin-bottom:14px">
+          <span style="font-weight:600;font-size:15px;letter-spacing:-0.01em;opacity:.85">MiTok</span>
+          <span style="height:24px;width:96px;border-radius:8px;background:rgba(148,163,184,.16)"></span>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1px;border-radius:16px;overflow:hidden;border:1px solid rgba(148,163,184,.2);background:rgba(148,163,184,.16)">
+          <div style="height:98px;background:rgba(148,163,184,.06)"></div>
+          <div style="height:98px;background:rgba(148,163,184,.06)"></div>
+          <div style="height:98px;background:rgba(148,163,184,.06)"></div>
+          <div style="height:98px;background:rgba(148,163,184,.06)"></div>
+        </div>
+        <div style="height:240px;margin-top:16px;border-radius:16px;border:1px solid rgba(148,163,184,.2);background:rgba(148,163,184,.06)"></div>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

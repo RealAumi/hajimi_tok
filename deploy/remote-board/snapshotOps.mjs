@@ -1,6 +1,6 @@
 /**
  * Input: Node 22 内置 crypto/fs/path/zlib、主快照视图对象、增量补丁 payload、副机账本状态、筛选参数与目标会话 ID。
- * Output: 导出 formatBeijingTime、applyViewPatch、applyDeltaSnapshot、applySyncLabel、stampFullViewRevs、parseSealedWindowBounds、resolveSummaryViewKey、getPeerConvIndex、buildPeerScopedViewShell、finalizePeerScopedView、filterSummaryInMemory、slimSummaryForWire、optimizeAppHtml、sendCompressedHtml、overlayLiveCalibrations、buildRemotePeerSyncStatuses 与 buildSyntheticConversationDetail。
+ * Output: 导出 formatBeijingTime、applyViewPatch、applyDeltaSnapshot、applySyncLabel、stampFullViewRevs、parseSealedWindowBounds、resolveSummaryViewKey、getPeerConvIndex、buildPeerScopedViewShell、finalizePeerScopedView、filterSummaryInMemory、slimSummaryForWire、optimizeAppHtml、extractEntryAssetUrls、sendCompressedHtml、overlayLiveCalibrations、buildRemotePeerSyncStatuses 与 buildSyntheticConversationDetail。
  * Pos: 远程只读镜像的纯函数快照增量合并、单视图指纹、副机步时间戳预索引、单副机视图壳构造、内存筛选、轻量 HTML 压缩直出、实时周校准叠加、副机健康状态汇总与合成详情模块（deploy/remote-board/snapshotOps.mjs）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -443,6 +443,17 @@ export function optimizeAppHtml(rawHtml) {
     /(<(?:script|link)\b[^>]*?)\s+crossorigin(?:="[^"]*")?([^>]*?\b(?:src|href)="\/assets\/[^>]*>)/gi,
     "$1$2"
   );
+}
+
+/** 提取构建产物 index.html 中的首屏静态指纹资产路径，供 Service Worker 在 install 阶段原子预热防发版后首次打开白屏 */
+export function extractEntryAssetUrls(rawHtml) {
+  const seen = new Set();
+  const re = /\b(?:src|href)="(\/assets\/[^"]+)"/gi;
+  let m;
+  while ((m = re.exec(String(rawHtml || ""))) !== null) {
+    seen.add(m[1]);
+  }
+  return [...seen];
 }
 
 /** 按客户端 Accept-Encoding 以 Brotli/Gzip 压缩并缓存 HTML 响应 */
