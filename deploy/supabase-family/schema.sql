@@ -685,7 +685,200 @@ AS $$
   ORDER BY MIN(w.cycle_start_at) ASC;
 $$;
 
+-- 7d. 平台管理员权限表与全量家庭车只读总览 RPC（仅 owner 可授权/撤销 admin；普通用户 RLS 保持严格组内隔离）
+CREATE TABLE IF NOT EXISTS public.mitok_platform_admins (
+  user_uid uuid PRIMARY KEY,
+  role text NOT NULL DEFAULT 'admin' CHECK (role IN ('owner', 'admin')),
+  display_name text NOT NULL DEFAULT '',
+  granted_by uuid,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE OR REPLACE FUNCTION public.mitok_is_platform_admin(p_uid uuid DEFAULT auth.uid())
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT EXISTS (SELECT 1 FROM public.mitok_platform_admins WHERE user_uid = p_uid);
+$$;
+
+CREATE OR REPLACE FUNCTION public.mitok_is_platform_owner(p_uid uuid DEFAULT auth.uid())
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT EXISTS (SELECT 1 FROM public.mitok_platform_admins WHERE user_uid = p_uid AND role = 'owner');
+$$;
+
+CREATE OR REPLACE FUNCTION public.mitok_admin_family_overview()
+RETURNS jsonb
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_uid uuid := auth.uid();
+  v_is_admin boolean := false;
+  v_is_owner boolean := false;
+  v_groups jsonb := '[]'::jsonb;
+  v_admins jsonb := '[]'::jsonb;
+  v_known jsonb := '[]'::jsonb;
+BEGIN
+  IF v_uid IS NULL THEN
+    RETURN jsonb_build_object('is_admin', false, 'is_owner', false, 'groups', '[]'::jsonb, 'admins', '[]'::jsonb, 'known_users', '[]'::jsonb);
+  END IF;
+  SELECT EXISTS (SELECT 1 FROM public.mitok_platform_admins WHERE user_uid = v_uid),
+         EXISTS (SELECT 1 FROM public.mitok_platform_admins WHERE user_uid = v_uid AND role = 'owner')
+    INTO v_is_admin, v_is_owner;
+  IF NOT v_is_admin THEN
+    RETURN jsonb_build_object('is_admin', false, 'is_owner', false, 'groups', '[]'::jsonb, 'admins', '[]'::jsonb, 'known_users', '[]'::jsonb);
+  END IF;
+
+  WITH usage_agg AS (
+    SELECT group_id, user_uid,
+           SUM(cost_usd)::numeric(12,4) AS cost_usd,
+           SUM(total_tokens)::bigint AS total_tokens,
+           CASE WHEN SUM(total_tokens) > 0 THEN SUM(cache_hit_rate * total_tokens) / SUM(total_tokens) ELSE 0 END AS cache_hit_rate,
+           MAX(synced_at) AS last_seen_at
+    FROM public.mitok_family_usage
+    WHERE cycle_key = '7d' AND pool_key = 'all'
+    GROUP BY group_id, user_uid
+  ),
+  latest_live AS (
+    SELECT DISTINCT ON (group_id) group_id, official_remaining_pct, official_reset_time
+    FROM public.mitok_family_usage
+    WHERE cycle_key = '7d' AND pool_key = 'all'
+      AND official_remaining_pct IS NOT NULL
+      AND synced_at >= now() - interval '7 days'
+    ORDER BY group_id, synced_at DESC
+  ),
+  group_calc AS (
+    SELECT g.id, g.name, g.seat_count, g.owner_uid, g.owner_label, g.created_at,
+           ll.official_remaining_pct, ll.official_reset_time,
+           COUNT(m.user_uid)::int AS member_count,
+           GREATEST(1, COALESCE(SUM(GREATEST(0.01, m.weight)), 0) + GREATEST(0, g.seat_count - COUNT(m.user_uid))) AS total_weight,
+           COALESCE(SUM(COALESCE(u.cost_usd, 0)), 0)::numeric(12,4) AS reported_total_cost_usd,
+           COALESCE(SUM(COALESCE(u.total_tokens, 0)), 0)::bigint AS reported_total_tokens
+    FROM public.mitok_family_groups g
+    LEFT JOIN public.mitok_family_members m ON m.group_id = g.id
+    LEFT JOIN usage_agg u ON u.group_id = g.id AND u.user_uid = m.user_uid
+    LEFT JOIN latest_live ll ON ll.group_id = g.id
+    GROUP BY g.id, ll.official_remaining_pct, ll.official_reset_time
+  )
+  SELECT COALESCE(jsonb_agg(
+    jsonb_build_object(
+      'id', gc.id,
+      'name', gc.name,
+      'seat_count', gc.seat_count,
+      'owner_uid', gc.owner_uid,
+      'owner_label', gc.owner_label,
+      'created_at', gc.created_at,
+      'member_count', gc.member_count,
+      'reported_total_cost_usd', gc.reported_total_cost_usd,
+      'reported_total_tokens', gc.reported_total_tokens,
+      'official_remaining_pct', gc.official_remaining_pct,
+      'estimated_pool_cap_usd', CASE
+        WHEN gc.official_remaining_pct IS NOT NULL AND (100 - gc.official_remaining_pct) >= 5 AND gc.reported_total_cost_usd > 0
+        THEN ROUND(gc.reported_total_cost_usd / ((100 - gc.official_remaining_pct) / 100.0))
+        ELSE NULL
+      END,
+      'members', COALESCE((
+        SELECT jsonb_agg(
+          jsonb_build_object(
+            'user_uid', m.user_uid,
+            'display_name', m.display_name,
+            'role', m.role,
+            'action', m.action,
+            'cost_usd', COALESCE(u.cost_usd, 0),
+            'total_tokens', COALESCE(u.total_tokens, 0),
+            'cache_hit_rate', ROUND(COALESCE(u.cache_hit_rate, 0)::numeric, 4),
+            'effective_share_pct', ROUND((GREATEST(0.01, m.weight) / gc.total_weight * 100)::numeric, 1),
+            'share_of_reported_pct', CASE WHEN gc.reported_total_cost_usd > 0 THEN ROUND((COALESCE(u.cost_usd, 0) / gc.reported_total_cost_usd * 100)::numeric, 1) ELSE 0 END,
+            'used_pool_pct', CASE
+              WHEN gc.official_remaining_pct IS NOT NULL AND gc.reported_total_cost_usd > 0
+              THEN ROUND(((100 - gc.official_remaining_pct) * COALESCE(u.cost_usd, 0) / gc.reported_total_cost_usd)::numeric, 1)
+              WHEN gc.official_remaining_pct IS NOT NULL THEN 0
+              ELSE NULL
+            END,
+            'last_seen_at', u.last_seen_at
+          ) ORDER BY COALESCE(u.cost_usd, 0) DESC, m.display_name ASC
+        )
+        FROM public.mitok_family_members m
+        LEFT JOIN usage_agg u ON u.group_id = m.group_id AND u.user_uid = m.user_uid
+        WHERE m.group_id = gc.id
+      ), '[]'::jsonb)
+    ) ORDER BY gc.reported_total_cost_usd DESC, gc.created_at DESC
+  ), '[]'::jsonb) INTO v_groups
+  FROM group_calc gc;
+
+  SELECT COALESCE(jsonb_agg(
+    jsonb_build_object('user_uid', a.user_uid, 'role', a.role, 'display_name', a.display_name, 'created_at', a.created_at)
+    ORDER BY (a.role = 'owner') DESC, a.created_at ASC
+  ), '[]'::jsonb) INTO v_admins
+  FROM public.mitok_platform_admins a;
+
+  IF v_is_owner THEN
+    SELECT COALESCE(jsonb_agg(jsonb_build_object('user_uid', k.user_uid, 'display_name', k.display_name) ORDER BY k.display_name ASC), '[]'::jsonb)
+      INTO v_known
+    FROM (
+      SELECT DISTINCT ON (user_uid) user_uid, display_name
+      FROM (
+        SELECT user_uid, display_name, 1 AS prio FROM public.mitok_family_members WHERE length(trim(display_name)) > 0
+        UNION ALL
+        SELECT user_uid, display_name, 2 AS prio FROM public.mitok_arena_entries WHERE length(trim(display_name)) > 0
+      ) s
+      ORDER BY user_uid, prio ASC
+    ) k;
+  END IF;
+
+  RETURN jsonb_build_object('is_admin', true, 'is_owner', v_is_owner, 'groups', v_groups, 'admins', v_admins, 'known_users', v_known);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.mitok_admin_manage_role(
+  p_target_uid uuid,
+  p_grant boolean,
+  p_display_name text DEFAULT ''
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_uid uuid := auth.uid();
+  v_existing_role text;
+BEGIN
+  IF v_uid IS NULL OR NOT public.mitok_is_platform_owner(v_uid) THEN
+    RAISE EXCEPTION 'Forbidden';
+  END IF;
+  IF p_target_uid IS NULL THEN
+    RAISE EXCEPTION 'Invalid target';
+  END IF;
+  SELECT role INTO v_existing_role FROM public.mitok_platform_admins WHERE user_uid = p_target_uid;
+  IF v_existing_role = 'owner' THEN
+    RAISE EXCEPTION 'Cannot modify owner role';
+  END IF;
+  IF p_grant THEN
+    INSERT INTO public.mitok_platform_admins (user_uid, role, display_name, granted_by)
+    VALUES (p_target_uid, 'admin', COALESCE(NULLIF(left(trim(p_display_name), 32), ''), left(p_target_uid::text, 8)), v_uid)
+    ON CONFLICT (user_uid) DO UPDATE SET
+      display_name = COALESCE(NULLIF(EXCLUDED.display_name, ''), mitok_platform_admins.display_name),
+      granted_by = v_uid;
+  ELSE
+    DELETE FROM public.mitok_platform_admins WHERE user_uid = p_target_uid AND role = 'admin';
+  END IF;
+  RETURN jsonb_build_object('ok', true);
+END;
+$$;
+
 -- 8. 启用 RLS 与严格组内隔离策略
+ALTER TABLE public.mitok_platform_admins ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.mitok_family_groups ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.mitok_family_members ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.mitok_family_usage ENABLE ROW LEVEL SECURITY;
@@ -773,7 +966,7 @@ CREATE POLICY mitok_arena_devices_self ON public.mitok_arena_devices
   USING (user_uid = auth.uid());
 
 -- 9. 授权（标准 Supabase 角色；兼容平台如使用带实例后缀的角色名，部署时替换角色后缀即可）
-REVOKE ALL ON public.mitok_arena_bans, public.mitok_reset_reports FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON public.mitok_arena_bans, public.mitok_reset_reports, public.mitok_platform_admins FROM PUBLIC, anon, authenticated;
 REVOKE INSERT, UPDATE, DELETE ON public.mitok_arena_devices FROM authenticated;
 GRANT SELECT, UPDATE, DELETE ON public.mitok_family_groups TO authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.mitok_family_members TO authenticated;
@@ -781,7 +974,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON public.mitok_family_usage TO authenticat
 GRANT SELECT ON public.mitok_arena_entries TO anon;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.mitok_arena_entries TO authenticated;
 GRANT SELECT ON public.mitok_arena_devices TO authenticated;
-GRANT ALL ON public.mitok_family_groups, public.mitok_family_members, public.mitok_family_usage, public.mitok_arena_entries, public.mitok_arena_devices, public.mitok_arena_bans, public.mitok_reset_reports TO service_role;
+GRANT ALL ON public.mitok_family_groups, public.mitok_family_members, public.mitok_family_usage, public.mitok_arena_entries, public.mitok_arena_devices, public.mitok_arena_bans, public.mitok_reset_reports, public.mitok_platform_admins TO service_role;
 GRANT EXECUTE ON FUNCTION
   public.mitok_is_arena_banned(uuid),
   public.mitok_models_sane(jsonb, bigint, numeric),
@@ -795,7 +988,11 @@ GRANT EXECUTE ON FUNCTION
   public.mitok_rotate_invite_code(uuid),
   public.mitok_merge_model_stats(jsonb),
   public.mitok_sync_arena_device(text, text, bigint, numeric, bigint, numeric, integer, numeric, numeric, bigint, numeric, numeric, boolean, text, boolean, jsonb, jsonb, jsonb),
-  public.mitok_report_quota_reset(text, timestamptz, timestamptz)
+  public.mitok_report_quota_reset(text, timestamptz, timestamptz),
+  public.mitok_is_platform_admin(uuid),
+  public.mitok_is_platform_owner(uuid),
+  public.mitok_admin_family_overview(),
+  public.mitok_admin_manage_role(uuid, boolean, text)
 TO authenticated, service_role;
 
 NOTIFY pgrst, 'reload schema';

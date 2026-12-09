@@ -5,8 +5,8 @@
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { useState } from "react";
-import { Check, Copy, PauseCircle, PlayCircle, RefreshCw, SlidersHorizontal, Sparkles, Users } from "lucide-react";
-import type { OnlineFamilyDetail, OnlineFamilyGroup } from "@/arena/arenaApi";
+import { Check, Copy, PauseCircle, PlayCircle, RefreshCw, Shield, SlidersHorizontal, Sparkles, Trash2, UserPlus, Users } from "lucide-react";
+import type { AdminFamilyOverview, OnlineFamilyDetail, OnlineFamilyGroup } from "@/arena/arenaApi";
 import { formatPercent, formatTokens, formatUsd } from "@/lib/format";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -15,6 +15,7 @@ import { Input } from "@/components/ui/input";
 export interface ArenaFamilyTabProps {
   groups: OnlineFamilyGroup[];
   detail: OnlineFamilyDetail | null;
+  adminOverview?: AdminFamilyOverview | null;
   busy: boolean;
   onSelectGroup: (groupId: string) => void;
   onCreateGroup: (seatCount: number) => Promise<void>;
@@ -23,6 +24,7 @@ export interface ArenaFamilyTabProps {
   onUpdateSeats: (groupId: string, seatCount: number) => Promise<void>;
   onMemberAction: (groupId: string, memberUid: string, action: "normal" | "pause") => Promise<void>;
   onCalibrateRemaining: (groupId: string, remainingPct: number) => Promise<void>;
+  onManageAdminRole?: (targetUid: string, grant: boolean, displayName?: string) => Promise<void>;
   onLeaveGroup: (groupId: string, deleteGroup: boolean) => Promise<void>;
 }
 
@@ -45,6 +47,7 @@ function formatReset(hours: number | null): string {
 export function ArenaFamilyTab({
   groups,
   detail,
+  adminOverview,
   busy,
   onSelectGroup,
   onCreateGroup,
@@ -53,6 +56,7 @@ export function ArenaFamilyTab({
   onUpdateSeats,
   onMemberAction,
   onCalibrateRemaining,
+  onManageAdminRole,
   onLeaveGroup,
 }: ArenaFamilyTabProps) {
   const [seats, setSeats] = useState(5);
@@ -61,6 +65,13 @@ export function ArenaFamilyTab({
   const [confirmLeave, setConfirmLeave] = useState(false);
   const [calOpen, setCalOpen] = useState(false);
   const [calInput, setCalInput] = useState("");
+  const [viewMode, setViewMode] = useState<"mine" | "all" | null>(null);
+  const [permOpen, setPermOpen] = useState(false);
+  const [grantUid, setGrantUid] = useState("");
+  const [grantCustomUid, setGrantCustomUid] = useState("");
+
+  const isAdmin = Boolean(adminOverview?.isAdmin);
+  const effectiveView: "mine" | "all" = isAdmin ? (viewMode ?? (detail ? "mine" : "all")) : "mine";
 
   const handleCopy = async (text: string) => {
     try {
@@ -70,9 +81,217 @@ export function ArenaFamilyTab({
     } catch { /* ignore */ }
   };
 
+  const renderAdminSwitcher = () => {
+    if (!isAdmin || !adminOverview) return null;
+    return (
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="inline-flex rounded-xl border border-[var(--theme-border)] bg-[var(--theme-surface)] p-0.5 text-xs">
+          <button
+            type="button"
+            onClick={() => setViewMode("mine")}
+            className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-3 py-1 font-medium transition-colors ${
+              effectiveView === "mine" ? "bg-[var(--theme-accent)] text-white" : "text-[var(--theme-text-secondary)] hover:text-[var(--theme-text)]"
+            }`}
+          >
+            <Users className="size-3.5" />
+            我的家庭车
+          </button>
+          <button
+            type="button"
+            onClick={() => setViewMode("all")}
+            className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-3 py-1 font-medium transition-colors ${
+              effectiveView === "all" ? "bg-[var(--theme-accent)] text-white" : "text-[var(--theme-text-secondary)] hover:text-[var(--theme-text)]"
+            }`}
+          >
+            <Shield className="size-3.5" />
+            全量车队总览（{adminOverview.groups.length}）
+          </button>
+        </div>
+        {effectiveView === "all" && adminOverview.isOwner && onManageAdminRole && (
+          <Button type="button" variant={permOpen ? "default" : "outline"} size="xs" disabled={busy} onClick={() => setPermOpen((v) => !v)} className="h-7 gap-1 px-2.5 text-xs">
+            <UserPlus className="size-3.5" />
+            管理权限（{adminOverview.admins.length}）
+          </Button>
+        )}
+      </div>
+    );
+  };
+
+  const renderAdminAllGroups = () => {
+    if (!adminOverview) return null;
+    const allGroups = adminOverview.groups;
+    const totalMembers = allGroups.reduce((s, g) => s + g.member_count, 0);
+    const totalCost = allGroups.reduce((s, g) => s + Number(g.reported_total_cost_usd || 0), 0);
+    const totalTokens = allGroups.reduce((s, g) => s + Number(g.reported_total_tokens || 0), 0);
+    const existingAdminUids = new Set(adminOverview.admins.map((a) => a.user_uid));
+    const candidates = adminOverview.knownUsers.filter((u) => !existingAdminUids.has(u.user_uid));
+    const pickedUser = candidates.find((u) => u.user_uid === grantUid);
+    const resolvedUid = (grantUid || grantCustomUid).trim();
+
+    return (
+      <div className="space-y-4">
+        {renderAdminSwitcher()}
+
+        {permOpen && adminOverview.isOwner && onManageAdminRole && (
+          <section className="theme-card space-y-3 rounded-2xl border border-[var(--theme-accent-border)] bg-[var(--theme-accent-soft)]/30 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--theme-text)]">
+                <Shield className="size-3.5 text-[var(--theme-accent)]" />
+                全量车队查看权限管理（仅产品 Owner 可授权）
+              </div>
+              <span className="text-[11px] text-[var(--theme-text-muted)]">被授权人可同时查看「我的家庭车」与「全量车队总览」</span>
+            </div>
+
+            <div className="flex flex-wrap gap-1.5">
+              {adminOverview.admins.map((a) => (
+                <div key={a.user_uid} className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-surface)] px-2.5 py-1 text-xs">
+                  <span className="font-medium text-[var(--theme-text)]">{a.display_name || a.user_uid.slice(0, 8)}</span>
+                  <Badge variant={a.role === "owner" ? "default" : "secondary"} className="h-4 px-1.5 text-[10px]">
+                    {a.role === "owner" ? "Owner" : "管理员"}
+                  </Badge>
+                  {a.role === "admin" && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void onManageAdminRole(a.user_uid, false, a.display_name)}
+                      className="ml-0.5 cursor-pointer text-[var(--theme-text-muted)] hover:text-rose-600"
+                      title="撤销全量查看权限"
+                    >
+                      <Trash2 className="size-3" />
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {candidates.length > 0 && (
+                <select
+                  value={grantUid}
+                  onChange={(e) => { setGrantUid(e.target.value); if (e.target.value) setGrantCustomUid(""); }}
+                  className="h-8 min-w-[180px] rounded-lg border border-[var(--theme-border)] bg-[var(--theme-surface)] px-2.5 text-xs text-[var(--theme-text)]"
+                  aria-label="选择要授权的用户"
+                >
+                  <option value="">从已知成员中选择授权...</option>
+                  {candidates.map((u) => (
+                    <option key={u.user_uid} value={u.user_uid}>{u.display_name}（{u.user_uid.slice(0, 8)}）</option>
+                  ))}
+                </select>
+              )}
+              <Input
+                value={grantCustomUid}
+                onChange={(e) => { setGrantCustomUid(e.target.value); if (e.target.value) setGrantUid(""); }}
+                placeholder="或输入用户 UUID"
+                className="h-8 w-56 font-mono text-xs"
+              />
+              <Button
+                type="button"
+                size="xs"
+                disabled={busy || !/^[0-9a-f-]{36}$/i.test(resolvedUid)}
+                onClick={() => {
+                  void onManageAdminRole(resolvedUid, true, pickedUser?.display_name || "").then(() => {
+                    setGrantUid("");
+                    setGrantCustomUid("");
+                  });
+                }}
+                className="h-8 gap-1 px-3 text-xs"
+              >
+                <UserPlus className="size-3.5" />
+                授予权限
+              </Button>
+            </div>
+          </section>
+        )}
+
+        <div className="grid grid-cols-3 gap-2.5">
+          <div className="theme-card rounded-2xl border p-3">
+            <div className="text-[11px] text-[var(--theme-text-muted)]">全网家庭车</div>
+            <div className="mt-1 font-mono text-lg font-bold text-[var(--theme-text)] tabular-nums">{allGroups.length} <span className="text-xs font-normal text-[var(--theme-text-muted)]">辆</span></div>
+          </div>
+          <div className="theme-card rounded-2xl border p-3">
+            <div className="text-[11px] text-[var(--theme-text-muted)]">已上车成员</div>
+            <div className="mt-1 font-mono text-lg font-bold text-[var(--theme-text)] tabular-nums">{totalMembers} <span className="text-xs font-normal text-[var(--theme-text-muted)]">人</span></div>
+          </div>
+          <div className="theme-card rounded-2xl border p-3">
+            <div className="text-[11px] text-[var(--theme-text-muted)]">全网 7d 汇总</div>
+            <div className="mt-1 font-mono text-lg font-bold text-[var(--theme-text)] tabular-nums">{formatUsd(totalCost)}</div>
+            <div className="font-mono text-[10.5px] text-[var(--theme-text-muted)] tabular-nums">{formatTokens(totalTokens)}</div>
+          </div>
+        </div>
+
+        {allGroups.length === 0 ? (
+          <div className="theme-card rounded-2xl border p-8 text-center text-xs text-[var(--theme-text-muted)]">暂无家庭车记录。</div>
+        ) : (
+          <div className="space-y-3">
+            {allGroups.map((g) => (
+              <section key={g.id} className="theme-card space-y-2.5 rounded-2xl border p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Users className="size-4 text-[var(--theme-accent)]" />
+                    <span className="text-sm font-semibold text-[var(--theme-text)]">{g.name}</span>
+                    <Badge variant="secondary" className="h-5 font-mono text-[10.5px] tabular-nums">
+                      {g.member_count}/{g.seat_count} 人
+                    </Badge>
+                    <span className="text-xs text-[var(--theme-text-muted)]">车主：{g.owner_label}</span>
+                    {g.official_remaining_pct !== null && (
+                      <Badge variant="outline" className="h-5 font-mono text-[10.5px] tabular-nums">
+                        剩 {g.official_remaining_pct}%{g.estimated_pool_cap_usd ? ` · 满额 ≈ ${formatUsd(g.estimated_pool_cap_usd)}` : ""}
+                      </Badge>
+                    )}
+                  </div>
+                  <div className="font-mono text-xs text-[var(--theme-text-secondary)] tabular-nums">
+                    全车 {formatUsd(Number(g.reported_total_cost_usd || 0))} · {formatTokens(Number(g.reported_total_tokens || 0))}
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                  {g.members.map((m) => {
+                    const usedPctOfShare = m.used_pool_pct !== null && m.effective_share_pct > 0
+                      ? Math.round((m.used_pool_pct / m.effective_share_pct) * 1000) / 10
+                      : null;
+                    const tone = toneForStatus(m.action === "pause" ? "paused" : usedPctOfShare !== null && usedPctOfShare >= 100 ? "over" : "ok", usedPctOfShare);
+                    const width = Math.min(100, Math.max(0, usedPctOfShare ?? m.share_of_reported_pct));
+                    return (
+                      <div key={m.user_uid} className="space-y-1.5 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-surface-elevated)]/40 p-2.5">
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <div className="flex min-w-0 items-center gap-1">
+                            <span className="truncate font-semibold text-[var(--theme-text)]">{m.display_name}</span>
+                            {m.role === "owner" && <Badge variant="secondary" className="h-4 px-1 text-[10px]">车主</Badge>}
+                          </div>
+                          <span className="font-mono text-[11px] text-[var(--theme-text-muted)] tabular-nums">{formatUsd(Number(m.cost_usd || 0))}</span>
+                        </div>
+                        <div className="flex items-baseline justify-between font-mono text-[11px] tabular-nums">
+                          <span className={`font-semibold ${tone.text}`}>
+                            {m.used_pool_pct !== null ? `已用 ${m.used_pool_pct}% / ${m.effective_share_pct}%` : `占全车 ${m.share_of_reported_pct}% · 应得 ${m.effective_share_pct}%`}
+                          </span>
+                          {usedPctOfShare !== null && <span className={tone.text}>{usedPctOfShare}%</span>}
+                        </div>
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--theme-border)]/70">
+                          <div className={`h-full rounded-full ${tone.bar}`} style={{ width: `${width}%` }} />
+                        </div>
+                        <div className="font-mono text-[10.5px] text-[var(--theme-text-muted)] tabular-nums">
+                          {formatTokens(Number(m.total_tokens || 0))} · 缓存 {formatPercent(Number(m.cache_hit_rate || 0))}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  if (effectiveView === "all" && isAdmin) {
+    return renderAdminAllGroups();
+  }
+
   if (!detail) {
     return (
-      <div className="mx-auto max-w-xl space-y-4">
+      <div className="space-y-4">
+        {renderAdminSwitcher()}
+        <div className="mx-auto max-w-xl space-y-4">
         <div className="theme-card space-y-3 rounded-2xl border p-4">
           <div className="text-sm font-semibold text-[var(--theme-text)]">我是车主 · 创建私密家庭车</div>
           <p className="text-xs text-[var(--theme-text-muted)]">
@@ -107,6 +326,7 @@ export function ArenaFamilyTab({
             </Button>
           </div>
         </div>
+        </div>
       </div>
     );
   }
@@ -117,6 +337,7 @@ export function ArenaFamilyTab({
 
   return (
     <div className="space-y-4">
+      {renderAdminSwitcher()}
       <section className="theme-card space-y-3 rounded-2xl border p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">

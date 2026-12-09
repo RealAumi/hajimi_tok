@@ -236,6 +236,43 @@ export interface OnlineFamilyDetail {
   members: OnlineFamilyMember[];
 }
 
+export interface AdminFamilyMemberSummary {
+  user_uid: string;
+  display_name: string;
+  role: "owner" | "member";
+  action: "normal" | "warn" | "pause";
+  cost_usd: number;
+  total_tokens: number;
+  cache_hit_rate: number;
+  effective_share_pct: number;
+  share_of_reported_pct: number;
+  used_pool_pct: number | null;
+  last_seen_at: string | null;
+}
+
+export interface AdminFamilyGroupSummary {
+  id: string;
+  name: string;
+  seat_count: number;
+  owner_uid: string;
+  owner_label: string;
+  created_at: string;
+  member_count: number;
+  reported_total_cost_usd: number;
+  reported_total_tokens: number;
+  official_remaining_pct: number | null;
+  estimated_pool_cap_usd: number | null;
+  members: AdminFamilyMemberSummary[];
+}
+
+export interface AdminFamilyOverview {
+  isAdmin: boolean;
+  isOwner: boolean;
+  groups: AdminFamilyGroupSummary[];
+  admins: Array<{ user_uid: string; role: "owner" | "admin"; display_name: string; created_at: string }>;
+  knownUsers: Array<{ user_uid: string; display_name: string }>;
+}
+
 const SESSION_KEY = "mitok_arena_session_v1";
 const CUSTOM_CFG_KEY = "mitok_arena_custom_cfg_v1";
 const DEFAULT_JOIN_PROMPT =
@@ -707,23 +744,44 @@ export async function submitOnlineFamilyCalibration(
 ): Promise<void> {
   const pct = Math.max(0, Math.min(100, Math.round(remainingPct * 10) / 10));
   await pgCall(cfg, session, "mitok_family_usage?on_conflict=group_id,user_uid,device_id,cycle_key,pool_key", {
-    method: "POST",
-    prefer: "resolution=merge-duplicates,return=minimal",
+    method: "POST", prefer: "resolution=merge-duplicates,return=minimal",
     body: {
-      group_id: groupId,
-      user_uid: session.userUid,
-      device_id: "manual-cal",
-      cycle_key: "7d",
-      pool_key: "all",
-      cost_usd: 0,
-      today_cost_usd: 0,
-      total_tokens: 0,
-      call_count: 0,
-      cache_hit_rate: 0,
-      high_context_calls: 0,
-      official_remaining_pct: pct,
-      official_reset_time: null,
-      synced_at: new Date().toISOString(),
+      group_id: groupId, user_uid: session.userUid, device_id: "manual-cal", cycle_key: "7d", pool_key: "all",
+      cost_usd: 0, today_cost_usd: 0, total_tokens: 0, call_count: 0, cache_hit_rate: 0, high_context_calls: 0,
+      official_remaining_pct: pct, official_reset_time: null, synced_at: new Date().toISOString(),
     },
+  });
+}
+
+/** 查询平台管理员全量家庭车总览（非管理员或旧库返回 isAdmin=false，零越权泄露） */
+export async function fetchAdminFamilyOverview(cfg: ArenaClientConfig, session: ArenaSession): Promise<AdminFamilyOverview | null> {
+  try {
+    const raw = await pgCall<{ is_admin?: boolean; is_owner?: boolean; groups?: AdminFamilyGroupSummary[]; admins?: AdminFamilyOverview["admins"]; known_users?: AdminFamilyOverview["knownUsers"] }>(
+      cfg, session, "rpc/mitok_admin_family_overview", { method: "POST", body: {} }
+    );
+    if (!raw?.is_admin) return null;
+    return {
+      isAdmin: true,
+      isOwner: Boolean(raw.is_owner),
+      groups: Array.isArray(raw.groups) ? raw.groups : [],
+      admins: Array.isArray(raw.admins) ? raw.admins : [],
+      knownUsers: Array.isArray(raw.known_users) ? raw.known_users : [],
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** 仅产品 Owner 可授予或撤销其他用户的全量家庭车查看权限 */
+export async function managePlatformAdminRole(
+  cfg: ArenaClientConfig,
+  session: ArenaSession,
+  targetUid: string,
+  grant: boolean,
+  displayName = ""
+): Promise<void> {
+  await pgCall(cfg, session, "rpc/mitok_admin_manage_role", {
+    method: "POST",
+    body: { p_target_uid: targetUid.trim(), p_grant: grant, p_display_name: displayName.trim().slice(0, 32) },
   });
 }

@@ -15,14 +15,17 @@ import {
   emailPasswordAuth,
   encodeConnectArenaUrl,
   ensureFreshSession,
+  fetchAdminFamilyOverview,
   fetchOnlineFamilyDetail,
   loadArenaConfig,
   loadStoredSession,
+  managePlatformAdminRole,
   parseArenaTabFromLocation,
   pgCall,
   pgPublicSelect,
   saveCustomArenaConfig,
   submitOnlineFamilyCalibration,
+  type AdminFamilyOverview,
   type ArenaClientConfig,
   type ArenaPeriod,
   type ArenaRawEntry,
@@ -98,6 +101,7 @@ export function ArenaApp() {
   const [groups, setGroups] = useState<OnlineFamilyGroup[]>([]);
   const selectedGroupIdRef = useRef("");
   const [familyDetail, setFamilyDetail] = useState<OnlineFamilyDetail | null>(null);
+  const [adminOverview, setAdminOverview] = useState<AdminFamilyOverview | null>(null);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
@@ -180,11 +184,16 @@ export function ArenaApp() {
       setGroups([]);
       selectedGroupIdRef.current = "";
       setFamilyDetail(null);
+      setAdminOverview(null);
       return;
     }
-    const groupRows = await pgCall<OnlineFamilyGroup[]>(
-      cfg, fresh, "mitok_family_groups?select=id,name,invite_code,seat_count,owner_uid,owner_label&order=created_at.desc"
-    ).catch(() => []);
+    const [groupRows, overview] = await Promise.all([
+      pgCall<OnlineFamilyGroup[]>(
+        cfg, fresh, "mitok_family_groups?select=id,name,invite_code,seat_count,owner_uid,owner_label&order=created_at.desc"
+      ).catch(() => []),
+      fetchAdminFamilyOverview(cfg, fresh),
+    ]);
+    setAdminOverview(overview);
     const gList = Array.isArray(groupRows) ? groupRows : [];
     setGroups(gList);
     const picked = gList.find((g) => g.id === (targetGroupId ?? selectedGroupIdRef.current)) || gList[0] || null;
@@ -456,6 +465,7 @@ export function ArenaApp() {
           <ArenaFamilyTab
             groups={groups}
             detail={familyDetail}
+            adminOverview={adminOverview}
             busy={busy}
             onSelectGroup={(gid) => { selectedGroupIdRef.current = gid; void refreshAll(session, gid, "current"); }}
             onCreateGroup={(seatCount) =>
@@ -487,6 +497,11 @@ export function ArenaApp() {
               runAction(async (s) => {
                 await submitOnlineFamilyCalibration(cfg, s, gid, remainingPct);
               }, `已上报总池剩余 ${remainingPct}%，全车额度推演已更新。`)
+            }
+            onManageAdminRole={(targetUid, grant, displayName) =>
+              runAction(async (s) => {
+                await managePlatformAdminRole(cfg, s, targetUid, grant, displayName);
+              }, grant ? `已授予「${displayName || targetUid.slice(0, 8)}」全量车队查看权限。` : "已撤销该管理员的全量查看权限。")
             }
             onLeaveGroup={(gid, deleteGroup) =>
               runAction(async (s) => {
