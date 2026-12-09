@@ -225,26 +225,19 @@ export function createResetStore(
     }
 
     const localActiveList = [...localActiveByKey.values()];
-    const activeShared = shared.filter((s) => {
+    const merged: QuotaResetEvent[] = [];
+    for (const s of shared) {
       const key = `${s.timestamp}|${s.pool}`;
-      if (dismissedKeys.has(key) || localActiveByKey.has(key)) return false;
+      if (dismissedKeys.has(key) || localActiveByKey.has(key)) continue;
+      // 同池存在 18 小时内的本机官方/手动锚点时，优先使用本机精确时间替代公共/共识偏移时间（避免击穿 aggregator 1h liveQuota 校验）
       const sMs = Date.parse(s.timestamp);
-      // 同池 18h 内：手动锚点始终优先；自动锚点与公共/共识时间谁更早取谁（贴近官方真实放水时刻）
-      return !localActiveList.some((l) => {
-        if (l.pool !== s.pool) return false;
-        const lMs = Date.parse(l.timestamp);
-        return Math.abs(lMs - sMs) <= LOCAL_OVERRIDE_SHARED_WINDOW_MS && (!l.id.startsWith(AUTO_LIVE_ID_PREFIX) || lMs <= sMs);
-      });
-    });
-    const merged: QuotaResetEvent[] = [...activeShared];
+      const overriddenByLocal = localActiveList.some(
+        (l) => l.pool === s.pool && Math.abs(Date.parse(l.timestamp) - sMs) <= LOCAL_OVERRIDE_SHARED_WINDOW_MS
+      );
+      if (overriddenByLocal) continue;
+      merged.push(s);
+    }
     for (const l of localActiveList) {
-      const lMs = Date.parse(l.timestamp);
-      if (
-        l.id.startsWith(AUTO_LIVE_ID_PREFIX) &&
-        activeShared.some((s) => s.pool === l.pool && lMs > Date.parse(s.timestamp) && lMs - Date.parse(s.timestamp) <= LOCAL_OVERRIDE_SHARED_WINDOW_MS)
-      ) {
-        continue;
-      }
       merged.push(l);
     }
     return merged.sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));

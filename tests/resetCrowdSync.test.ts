@@ -31,8 +31,8 @@ afterEach(() => {
   }
 });
 
-describe("Layer 1: earliest anchor wins within 18h between auto-live and shared consensus", () => {
-  it("picks whichever is earlier between local auto-live and shared consensus within 18h, while preserving manual overrides", () => {
+describe("Layer 1: local official anchor overrides nearby shared reset", () => {
+  it("replaces earlier or later shared consensus within 18h with exact local agy anchor without duplicates, while falling back to shared when local has no anchor", () => {
     const dir = mkTmp();
     const localPath = path.join(dir, "resets.json");
     const sharedPath = path.join(dir, "shared.json");
@@ -43,7 +43,11 @@ describe("Layer 1: earliest anchor wins within 18h between auto-live and shared 
     const store = createResetStore(localPath, sharedPath);
     const nowMs = Date.parse("2026-12-06T08:00:00.000Z");
 
-    // 1. 本机自动检测比公共表更早（00:10 < 00:46）-> 优先本机更早时间
+    // 0. 无本机锚点时直接兜底展示公共/全网共识时间
+    expect(store.list()).toHaveLength(1);
+    expect(store.list()[0].source).toBe("shared");
+
+    // 1. 本机自动检测比公共表更早（00:10 < 00:46）-> 优先本机官方时间
     const resetTimeIso = new Date(Date.parse("2026-12-06T00:10:00.000Z") + 7 * 86_400_000).toISOString();
     const list1 = store.syncFromLiveQuota(
       { "pool:gemini": { remainingPct: 88, resetTime: resetTimeIso, updatedAt: new Date(nowMs).toISOString() } },
@@ -63,20 +67,82 @@ describe("Layer 1: earliest anchor wins within 18h between auto-live and shared 
     expect(list2).toHaveLength(1);
     expect(list2[0].timestamp).toBe("2026-12-06T00:10:00.000Z");
 
-    // 2. 全网共识拉出更早的放水时间（前一日 21:51 < 本机 00:10）-> 自动展示更早的全网共识，且不重复
+    // 2. 全网共识比本机官方更早（前一日 21:51 < 本机 00:10，差 2h19m <= 18h）-> 仍以本机官方为准，不被别人时间顶掉
     fs.writeFileSync(sharedPath, JSON.stringify([
       { id: "crowd:gemini:2026-12-05T21:51:21Z", timestamp: "2026-12-05T21:51:21.000Z", pool: "gemini", note: "全网共识重置（3 人同步）" },
     ]));
     const list3 = store.list();
     expect(list3).toHaveLength(1);
-    expect(list3[0].timestamp).toBe("2026-12-05T21:51:21.000Z");
-    expect(list3[0].source).toBe("shared");
+    expect(list3[0].timestamp).toBe("2026-12-06T00:10:00.000Z");
+    expect(list3[0].source).toBe("local");
 
-    // 3. 用户手动登记的锚点始终优先，不被公共覆盖
+    // 3. 用户手动登记的锚点同样压掉 18h 内公共表
     const manualList = store.add({ timestamp: "2026-12-06T01:00:00.000Z", pool: "gemini", note: "手动覆盖" });
-    expect(manualList.filter((r) => r.pool === "gemini")).toHaveLength(2); // 保留 auto-live(00:10) + 手动(01:00)，公共 21:51 被手动压掉
+    expect(manualList.filter((r) => r.pool === "gemini")).toHaveLength(2);
     expect(manualList.some((r) => r.note === "手动覆盖")).toBe(true);
     expect(manualList.some((r) => r.source === "shared")).toBe(false);
+  });
+
+  it("keeps liveQuota and auto-updates calibration when crowd consensus is ~3h earlier than local official resetTime", () => {
+    const dir = mkTmp();
+    const nowMs = Date.parse("2026-12-09T10:02:47.316Z");
+    const localResetStart = "2026-12-06T00:46:14.000Z";
+    const localResetEnd = "2026-12-13T00:46:14.000Z";
+    const sharedPath = path.join(dir, "shared.json");
+    const resetsPath = path.join(dir, "resets.json");
+    const calPath = path.join(dir, "calibrations.json");
+    const livePath = path.join(dir, "live-quota.json");
+
+    fs.writeFileSync(sharedPath, JSON.stringify([
+      { id: "crowd:gemini:2026-12-05T21:51:21Z", timestamp: "2026-12-05T21:51:21.000Z", pool: "gemini", note: "全网共识重置（3 人同步）" },
+    ]));
+    fs.writeFileSync(calPath, JSON.stringify({
+      [`pool:gemini:${localResetStart}`]: {
+        remainingPct: 21.8,
+        calibratedCostUsd: 827.53,
+        calibratedTokens: 2460221011,
+        calibratedAt: "2026-12-09T06:04:52.554Z",
+      },
+    }));
+    fs.writeFileSync(livePath, JSON.stringify({
+      updatedAt: new Date(nowMs).toISOString(),
+      pools: {
+        "pool:gemini": {
+          remainingPct: 16.9,
+          resetTime: localResetEnd,
+          updatedAt: new Date(nowMs).toISOString(),
+        },
+      },
+    }));
+    const callTs = "2026-12-06T03:32:20.000Z";
+    const conv: ConversationDetail = {
+      conversationId: "c-1", title: "t", firstPromptPreview: "hi", workspaceUri: "file:///tmp/w",
+      workspaceName: "w", workspacePath: "/tmp/w", parentConversationId: "", nestingDepth: 0,
+      agentName: "", archived: false, status: "completed", createdAt: callTs, lastModifiedAt: callTs,
+      models: ["Gemini 4 Neon (XHigh)"], primaryModel: "Gemini 4 Neon (XHigh)", callCount: 1, stepCount: 1,
+      inputTokens: 1000, cacheReadTokens: 0, outputTokens: 500, thinkingTokens: 0, responseTokens: 500,
+      totalTokens: 1500, cacheHitRate: 0, peakContextUsed: 1000, contextLimit: 1000000, totalLatencyMs: 100,
+      estimatedCostUsd: 888.67, cacheSavedUsd: 0, subagentCount: 0, toolUsageCounts: {},
+      steps: [{
+        callIndex: 0, stepIndex: 0, timestamp: callTs, modelName: "Gemini 4 Neon (XHigh)", modelId: "gemini-4-neon",
+        inputTokens: 1000, cacheReadTokens: 0, outputTokens: 500, thinkingTokens: 0, responseTokens: 500,
+        totalTokens: 1500, contextUsed: 1000, contextLimit: 1000000, latencyMs: 100, ttftMs: 10,
+        toolNames: [], estimatedCostUsd: 888.67, cacheSavedUsd: 0, dataSource: "db",
+      }],
+    };
+    const health = {
+      dataDir: dir, exists: true, summaryDbAvailable: true, conversationDbCount: 1, transcriptCount: 0,
+      sqliteReadMode: "wal-readonly" as const, scanDurationMs: 1, scannedAt: new Date(nowMs).toISOString(), warnings: [],
+    };
+    const svc = createTelemetryService(undefined, undefined, {
+      isolated: true, resetsPath, sharedResetsPath: sharedPath, calibrationsPath: calPath, liveQuotaPath: livePath,
+      scanner: { scan: () => ({ conversations: [conv], health, version: 1 }) },
+    });
+    const summary = svc.getSummary({ cycle: "7d", model: "pool:gemini", nowMs });
+    expect(summary.quotaWindow?.windowStart).toBe(localResetStart);
+    expect(summary.quotaWindow?.windowEnd).toBe(localResetEnd);
+    expect(summary.liveQuota?.["pool:gemini"]?.remainingPct).toBe(16.9);
+    expect(svc.getCalibrations?.()[`pool:gemini:${localResetStart}`]?.remainingPct).toBe(16.9);
   });
 
   it("tags prevTimestamp only for verified mid-cycle early resets, excluding brand-new users and natural 7d resets", () => {
