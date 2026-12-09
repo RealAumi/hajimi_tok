@@ -104,8 +104,7 @@ export function createSupabaseFamilyBridge(
   const fetchFn = options.fetchImpl || fetch;
   let lastSyncedAtMs = 0;
   let lastUsageSig = "";
-  let lastArenaSyncedAtMs = 0;
-  let lastArenaSig = "";
+  let lastArenaSyncedAtMs = 0, lastArenaSig = "", lastArenaError = "";
   let lastBudgetSig = "";
   let lastBudgetWriteAt = 0;
   let lastEmptyGroupsAt = 0;
@@ -251,49 +250,54 @@ export function createSupabaseFamilyBridge(
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
   }
 
+  const clampNum = (v: unknown, max: number, dec = 0): number => {
+    const n = Number(v);
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    const clamped = Math.min(max, n);
+    return dec > 0 ? Math.round(clamped * 10 ** dec) / 10 ** dec : Math.round(clamped);
+  };
   /** 将 byModel 按去推理档位后缀的基础模型名归并（缓存率与 TPS 按 Token 量加权），取 Top 8 供竞技台按模型筛选 */
-  function compactArenaModelStats(byModel?: ModelUsageBreakdown[]) {
+  function compactArenaModelStats(byModel?: ModelUsageBreakdown[], maxTok = 60_000_000_000, maxCost = 25_000) {
     const map = new Map<string, { t: number; c: number; n: number; hw: number; tpsW: number; tpsDen: number }>();
     for (const row of byModel || []) {
       const t = Math.round(Number(row.totalTokens) || 0);
       const m = String(row.modelName || "").replace(/\s*\([^)]*\)\s*$/g, "").trim().slice(0, 64);
       if (!m || t <= 0 || m.toLowerCase() === "orchestrator") continue;
       const cur = map.get(m) || { t: 0, c: 0, n: 0, hw: 0, tpsW: 0, tpsDen: 0 };
-      const tps = Number(row.avgOutputTps) || 0;
-      cur.t += t; cur.c += Number(row.estimatedCostUsd) || 0; cur.n += Math.round(Number(row.callCount) || 0);
+      const tps = clampNum(row.avgOutputTps, 1000, 2);
+      cur.t += t; cur.c += Math.max(0, Number(row.estimatedCostUsd) || 0); cur.n += Math.max(0, Math.round(Number(row.callCount) || 0));
       cur.hw += Math.max(0, Math.min(1, Number(row.cacheHitRate) || 0)) * t;
       if (tps > 0) { cur.tpsW += tps * t; cur.tpsDen += t; }
       map.set(m, cur);
     }
     return [...map.entries()].sort((a, b) => b[1].t - a[1].t).slice(0, 8).map(([m, v]) => ({
-      m, t: v.t, c: Math.round(v.c * 10000) / 10000, n: v.n,
-      h: Math.round((v.hw / v.t) * 10000) / 10000, tps: v.tpsDen > 0 ? Math.round((v.tpsW / v.tpsDen) * 100) / 100 : 0,
+      m, t: clampNum(v.t, maxTok), c: clampNum(v.c, maxCost, 4), n: clampNum(v.n, 5_000_000),
+      h: clampNum(v.hw / v.t, 1, 4), tps: v.tpsDen > 0 ? clampNum(v.tpsW / v.tpsDen, 1000, 2) : 0,
     }));
   }
 
   async function syncArenaEntry(cfg: SupabaseFamilyLocalConfig, force = false, mode: "auto" | "upsert" = "auto"): Promise<boolean> {
     if (!cfg.userUid || !cfg.arenaOptIn) return false;
     if (!force && Date.now() - lastArenaSyncedAtMs < SYNC_THROTTLE_MS) return true;
+    lastArenaError = "";
     const sumToday = provider.getSummary({ source: "all", cycle: "today" as QuotaCycleMode, nodeLimit: 0 });
     const sum7d = provider.getSummary({ source: "all", cycle: "7d" as QuotaCycleMode, nodeLimit: 0 });
     const sumAll = provider.getSummary({ source: "all", cycle: "all" as QuotaCycleMode, nodeLimit: 0 });
     const nowIso = new Date().toISOString();
-    const todayModels = compactArenaModelStats(sumToday.byModel);
-    const weekModels = compactArenaModelStats(sum7d.byModel);
-    const lifetimeModels = compactArenaModelStats(sumAll.byModel);
-    // 今日指标优先取 sumAll，避免当天恰好跨 7 天重置点时漏算重置前消耗
+    const todayModels = compactArenaModelStats(sumToday.byModel, 15_000_000_000, 5_000);
+    const weekModels = compactArenaModelStats(sum7d.byModel, 60_000_000_000, 25_000);
+    const lifetimeModels = compactArenaModelStats(sumAll.byModel, 500_000_000_000, 250_000);
+    // 今日指标优先取 sumAll，避免当天恰好跨 7 天重置点时漏算重置前消耗；并按库表 CHECK 上限安全钳位防异常步 TPS/单次倍率卡死上榜
+    const weekTok = clampNum(sum7d.totals.totalTokens, 60_000_000_000);
+    const weekCalls = Math.min(500_000, Math.max(clampNum(sum7d.totals.callCount, 500_000), weekTok > 0 ? Math.ceil(weekTok / 2_000_000) : 0));
     const metrics = {
       today_date: localDateKey(),
-      today_tokens: Math.round(Number(sumAll.totals.todayTotalTokens ?? sum7d.totals.todayTotalTokens) || 0),
-      today_cost_usd: Math.round((Number(sumAll.totals.todayEstimatedCostUsd ?? sum7d.totals.todayEstimatedCostUsd) || 0) * 10000) / 10000,
-      week_tokens: Math.round(Number(sum7d.totals.totalTokens) || 0),
-      week_cost_usd: Math.round((Number(sum7d.totals.estimatedCostUsd) || 0) * 10000) / 10000,
-      week_call_count: Math.round(Number(sum7d.totals.callCount) || 0),
-      week_cache_hit_rate: Math.round((Number(sum7d.totals.cacheHitRate) || 0) * 10000) / 10000,
-      week_avg_tps: Math.round(Number(sum7d.totals.avgOutputTps || 0) * 100) / 100,
-      lifetime_tokens: Math.round(Number(sum7d.lifetimeTotalTokens ?? sumAll.totals.totalTokens) || 0),
-      lifetime_cache_hit_rate: Math.round((Number(sumAll.totals.cacheHitRate) || 0) * 10000) / 10000,
-      lifetime_avg_tps: Math.round(Number(sumAll.totals.avgOutputTps || 0) * 100) / 100,
+      today_tokens: clampNum(sumAll.totals.todayTotalTokens ?? sum7d.totals.todayTotalTokens, 15_000_000_000),
+      today_cost_usd: clampNum(sumAll.totals.todayEstimatedCostUsd ?? sum7d.totals.todayEstimatedCostUsd, 5_000, 4),
+      week_tokens: weekTok, week_cost_usd: clampNum(sum7d.totals.estimatedCostUsd, 25_000, 4), week_call_count: weekCalls,
+      week_cache_hit_rate: clampNum(sum7d.totals.cacheHitRate, 1, 4), week_avg_tps: clampNum(sum7d.totals.avgOutputTps, 1000, 2),
+      lifetime_tokens: clampNum(sum7d.lifetimeTotalTokens ?? sumAll.totals.totalTokens, 500_000_000_000),
+      lifetime_cache_hit_rate: clampNum(sumAll.totals.cacheHitRate, 1, 4), lifetime_avg_tps: clampNum(sumAll.totals.avgOutputTps, 1000, 2),
       synced_at: nowIso, updated_at: nowIso,
     };
     const metricSig = `${metrics.today_date}|${metrics.today_tokens}|${metrics.week_tokens}|${metrics.week_call_count}|${metrics.week_cache_hit_rate}|${metrics.week_avg_tps}|${metrics.lifetime_tokens}|${weekModels[0]?.m ?? ""}:${weekModels[0]?.t ?? 0}:${weekModels.length}:${todayModels.length}`;
@@ -336,12 +340,11 @@ export function createSupabaseFamilyBridge(
       if (cfg.arenaRowCreated) { handleOptedOut(); return false; }
       const initRes = await rpcCall(true, withModels);
       if (initRes.ok && initRes.data && typeof initRes.data === "object" && !Array.isArray(initRes.data)) {
-        applyCloudProfile(initRes.data as { display_name?: string; is_anonymous?: boolean });
-        return true;
+        applyCloudProfile(initRes.data as { display_name?: string; is_anonymous?: boolean }); return true;
       }
-      return false;
+      lastArenaError = initRes.error || `HTTP ${initRes.status}`; return false;
     }
-    if (!rpcRes.ok && rpcRes.status !== 404) return false;
+    if (!rpcRes.ok && rpcRes.status !== 404) { lastArenaError = rpcRes.error || `HTTP ${rpcRes.status}`; return false; }
 
     // 兼容未升级多机 RPC 的旧版 Supabase：自动同步走 PATCH 仅更新指标，显式加入走 POST upsert
     if (mode === "auto") {
@@ -361,7 +364,7 @@ export function createSupabaseFamilyBridge(
     if (r.ok) {
       if (!cfg.arenaRowCreated) { cfg.arenaRowCreated = true; saveCfg(cfg); }
       lastArenaSyncedAtMs = Date.now(); lastArenaSig = fullSig;
-    }
+    } else { lastArenaError = r.error || `HTTP ${r.status}`; }
     return r.ok;
   }
 
@@ -377,7 +380,7 @@ export function createSupabaseFamilyBridge(
     if (!cfg) {
       return { configured: false, loggedIn: false, url: "", authProvider: "", providerLabel: "云端账号", groups: [] };
     }
-    const availableSources = (provider.getSourceMetas?.() || []).map((s) => ({ id: s.id, label: s.label }));
+    const availableSources = (provider.getSourceMetas?.() || []).map((s) => ({ id: s.id, label: s.label, ...(s.accountEmail ? { accountEmail: s.accountEmail } : {}) }));
     return {
       configured: true, loggedIn: Boolean(cfg.accessToken && cfg.userUid), url: cfg.url, authProvider: cfg.authProvider,
       providerLabel: cfg.providerLabel, userUid: cfg.userUid, userLabel: cfg.userLabel, activeGroupId: cfg.activeGroupId,
@@ -700,7 +703,7 @@ export function createSupabaseFamilyBridge(
       saveCfg(updated);
       if (optIn) {
         const ok = await syncArenaEntry(updated, true, "upsert");
-        if (!ok) { replyJson(502, { error: "同步竞技台失败，请确认数据库已执行最新 schema" }); return true; }
+        if (!ok) { replyJson(502, { error: `同步竞技台失败：${lastArenaError || "请确认云端配置与网络"}` }); return true; }
       } else {
         await pgFetch(updated, `mitok_arena_entries?user_uid=eq.${encodeURIComponent(updated.userUid || "")}`, { method: "DELETE" });
         saveCfg({ ...updated, arenaRowCreated: false });
