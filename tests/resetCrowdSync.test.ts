@@ -31,8 +31,8 @@ afterEach(() => {
   }
 });
 
-describe("Layer 1: local official anchor overrides nearby shared reset", () => {
-  it("replaces earlier or later shared reset within 18h with exact local agy anchor without duplicates", () => {
+describe("Layer 1: earliest anchor wins within 18h between auto-live and shared consensus", () => {
+  it("picks whichever is earlier between local auto-live and shared consensus within 18h, while preserving manual overrides", () => {
     const dir = mkTmp();
     const localPath = path.join(dir, "resets.json");
     const sharedPath = path.join(dir, "shared.json");
@@ -43,6 +43,7 @@ describe("Layer 1: local official anchor overrides nearby shared reset", () => {
     const store = createResetStore(localPath, sharedPath);
     const nowMs = Date.parse("2026-12-06T08:00:00.000Z");
 
+    // 1. 本机自动检测比公共表更早（00:10 < 00:46）-> 优先本机更早时间
     const resetTimeIso = new Date(Date.parse("2026-12-06T00:10:00.000Z") + 7 * 86_400_000).toISOString();
     const list1 = store.syncFromLiveQuota(
       { "pool:gemini": { remainingPct: 88, resetTime: resetTimeIso, updatedAt: new Date(nowMs).toISOString() } },
@@ -61,6 +62,21 @@ describe("Layer 1: local official anchor overrides nearby shared reset", () => {
     );
     expect(list2).toHaveLength(1);
     expect(list2[0].timestamp).toBe("2026-12-06T00:10:00.000Z");
+
+    // 2. 全网共识拉出更早的放水时间（前一日 21:51 < 本机 00:10）-> 自动展示更早的全网共识，且不重复
+    fs.writeFileSync(sharedPath, JSON.stringify([
+      { id: "crowd:gemini:2026-12-05T21:51:21Z", timestamp: "2026-12-05T21:51:21.000Z", pool: "gemini", note: "全网共识重置（3 人同步）" },
+    ]));
+    const list3 = store.list();
+    expect(list3).toHaveLength(1);
+    expect(list3[0].timestamp).toBe("2026-12-05T21:51:21.000Z");
+    expect(list3[0].source).toBe("shared");
+
+    // 3. 用户手动登记的锚点始终优先，不被公共覆盖
+    const manualList = store.add({ timestamp: "2026-12-06T01:00:00.000Z", pool: "gemini", note: "手动覆盖" });
+    expect(manualList.filter((r) => r.pool === "gemini")).toHaveLength(2); // 保留 auto-live(00:10) + 手动(01:00)，公共 21:51 被手动压掉
+    expect(manualList.some((r) => r.note === "手动覆盖")).toBe(true);
+    expect(manualList.some((r) => r.source === "shared")).toBe(false);
   });
 
   it("tags prevTimestamp only for verified mid-cycle early resets, excluding brand-new users and natural 7d resets", () => {
