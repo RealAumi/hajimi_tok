@@ -1,6 +1,6 @@
 /**
  * Input: 浏览器 Service Worker 生命周期事件、CacheStorage API 与服务端注入的 __MITOK_BUILD_ID__ 构建指纹。
- * Output: 为 MiTok 远程看板提供 App Shell 秒开（Stale-While-Revalidate，落盘时自动将内联首屏 JSON 标记为需后台 304 复验）与跨版本持久静态指纹资产缓存（mitok-assets-v1），绝不缓存 /api/* 隐私接口。
+ * Output: 为 MiTok 远程看板提供 App Shell 秒开（Stale-While-Revalidate）与跨版本持久静态指纹资产缓存（mitok-assets-v1），绝不缓存 /api/* 隐私接口。
  * Pos: 远程只读看板前端离线壳 Service Worker（deploy/remote-board/sw.js），消除手机端重复打开与发版后的跨洋白屏和 vendor 重复下载。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -27,22 +27,6 @@ async function trimAssetCache(cache) {
       await Promise.all(keys.slice(0, keys.length - MAX_ASSET_ENTRIES).map((k) => cache.delete(k)));
     }
   } catch {}
-}
-
-/** 写入 SW 壳缓存前将内联首屏数据的 fresh 置为 false，保证下次热开 0ms 秒显并同时触发后台 304 复验 */
-async function markCachedShellStale(res) {
-  try {
-    const ct = res.headers.get("content-type") || "";
-    if (!ct.includes("text/html")) return res;
-    const text = await res.text();
-    const patched = text.replace('"fresh":true,"data":', '"fresh":false,"data":');
-    const headers = new Headers(res.headers);
-    headers.delete("content-encoding");
-    headers.delete("content-length");
-    return new Response(patched, { status: res.status, statusText: res.statusText, headers });
-  } catch {
-    return res;
-  }
 }
 
 self.addEventListener("install", () => {
@@ -97,8 +81,7 @@ self.addEventListener("fetch", (event) => {
           .then(async (res) => {
             if (res && res.ok) {
               if (res.headers.get("X-Mitok-App") === "1") {
-                const storable = await markCachedShellStale(res.clone());
-                await cache.put(cacheKey, storable);
+                await cache.put(cacheKey, res.clone());
               } else {
                 // 登录态失效回落登录页：立即清空外壳缓存，防止下次仍吐旧壳
                 await clearShellCaches();

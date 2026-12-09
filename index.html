@@ -71,25 +71,29 @@
           if (mitokMod) mitokParams.set("model", mitokMod);
           if (mitokNl) mitokParams.set("nodeLimit", mitokNl);
           var mitokQs = mitokParams.toString();
-          var mitokInl = window.__mitokInlineSummary;
-          var mitokInlMatch = Boolean(mitokInl && mitokInl.qs === mitokQs && mitokInl.data && mitokInl.data.totals);
-          if (!(mitokInlMatch && mitokInl.fresh === true)) {
-            var mitokSnap = null;
-            try { mitokSnap = JSON.parse(localStorage.getItem("agy_dashboard_boot_snap_v1") || "null"); } catch (_) {}
-            var mitokExpectedKey = mitokSrc + "|" + mitokCyc + "|" + mitokWs + "|" + mitokMod;
-            var mitokEtag =
-              mitokInlMatch && typeof mitokInl.etag === "string" && mitokInl.etag
-                ? mitokInl.etag
-                : mitokSnap && mitokSnap.key === mitokExpectedKey && mitokSnap.full === true && mitokSnap.data && mitokSnap.data.totals && typeof mitokSnap.etag === "string" && mitokSnap.etag
-                  ? mitokSnap.etag
-                  : "";
-            var mitokOpts = mitokEtag ? { headers: { "If-None-Match": mitokEtag } } : undefined;
-            window.__mitokBootFetch = {
-              qs: mitokQs,
-              etag: mitokEtag,
-              promise: fetch("/api/summary?" + mitokQs, mitokOpts).catch(function () { return null; })
-            };
-          }
+          var mitokSnap = null;
+          try { mitokSnap = JSON.parse(localStorage.getItem("agy_dashboard_boot_snap_v1") || "null"); } catch (_) {}
+          var mitokExpectedKey = mitokSrc + "|" + mitokCyc + "|" + mitokWs + "|" + mitokMod;
+          var mitokEtag =
+            mitokSnap && mitokSnap.key === mitokExpectedKey && mitokSnap.full === true && mitokSnap.data && mitokSnap.data.totals && typeof mitokSnap.etag === "string" && mitokSnap.etag
+              ? mitokSnap.etag
+              : "";
+          var mitokCtrl = typeof AbortController === "function" ? new AbortController() : null;
+          var mitokTimer = mitokCtrl ? setTimeout(function () { try { mitokCtrl.abort(); } catch (_) {} }, 6000) : null;
+          var mitokOpts = {};
+          if (mitokEtag) mitokOpts.headers = { "If-None-Match": mitokEtag };
+          if (mitokCtrl) mitokOpts.signal = mitokCtrl.signal;
+          window.__mitokBootFetch = {
+            qs: mitokQs,
+            etag: mitokEtag,
+            abort: function () {
+              if (mitokTimer) { clearTimeout(mitokTimer); mitokTimer = null; }
+              if (mitokCtrl) { try { mitokCtrl.abort(); } catch (_) {} }
+            },
+            promise: fetch("/api/summary?" + mitokQs, mitokOpts)
+              .then(function (r) { if (mitokTimer) { clearTimeout(mitokTimer); mitokTimer = null; } return r; })
+              .catch(function () { if (mitokTimer) { clearTimeout(mitokTimer); mitokTimer = null; } return null; })
+          };
         }
       } catch (_) {}
     </script>

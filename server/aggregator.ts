@@ -616,6 +616,28 @@ export function createTelemetryService(
             continue; // 官方 resetTime 属于另一轮周期（既不对齐窗口起点也不对齐窗口首调），拒绝污染旧周期校准
           }
           liveQuota[poolKey] = { ...snap, windowStart: poolWin.windowStart, poolCostUsdAtSample, poolTokensAtSample };
+          if (
+            calibrationStore?.isInitialized() &&
+            Number.isFinite(snap.remainingPct) &&
+            snap.remainingPct >= 0 &&
+            snap.remainingPct < 100 &&
+            poolTokensAtSample > 0
+          ) {
+            try {
+              calibrationStore.set(
+                `${poolKey}:${poolWin.windowStart}`,
+                {
+                  remainingPct: Math.round(snap.remainingPct * 10) / 10,
+                  calibratedCostUsd: poolCostUsdAtSample,
+                  calibratedTokens: poolTokensAtSample,
+                  calibratedAt: snap.updatedAt,
+                },
+                { source: "auto" }
+              );
+            } catch {
+              /* 校准文件异常时不阻断主汇总输出 */
+            }
+          }
         }
         if (liveCacheKey) {
           cachedLiveQuotaKey = liveCacheKey;

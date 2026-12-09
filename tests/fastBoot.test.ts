@@ -1,7 +1,7 @@
 /**
- * Input: vitest、node:child_process/fs/net/os/path/url/zlib，deploy/remote-board/{snapshotOps,server}.mjs 与 src/lib/summaryCache.ts。
- * Output: 覆盖同源资产去除 crossorigin 避开 Safari 双 TLS 握手、主 CSS 内联、Brotli HTML 压缩、按 mitok_v Cookie 内联首屏预热 JSON 与 XSS 转义、以及前端 readInitialBootSummary / consumeInlineSummary 一次性复用测试。
- * Pos: 远程看板 1-RTT 极速首屏直出与 Safari H2 复用专项测试套件（tests/fastBoot.test.ts）。
+ * Input: vitest、node:child_process/fs/net/os/path/url/zlib，deploy/remote-board/{snapshotOps,server}.mjs、server/aggregator.ts 与 src/lib/summaryCache.ts。
+ * Output: 覆盖同源资产去除 crossorigin 且保持外链 CSS 不膨胀 HTML、轻量 Brotli GET /、单源 ETag 规范去重、远程 GET /api/calibrations 实时 liveQuota 叠加、本地 aggregator 自动刷盘更新周校准、以及早启动 fetch 不匹配自动中止测试。
+ * Pos: 远程看板轻量高速首屏、Safari H2 复用与周剩实时同步专项测试套件（tests/fastBoot.test.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { spawn, type ChildProcess } from "node:child_process";
@@ -12,11 +12,8 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import zlib from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
-import {
-  consumeInlineSummary,
-  readInitialBootSummary,
-} from "../src/lib/summaryCache";
-import type { DashboardSummaryPayload } from "../src/types/telemetry";
+import { createTelemetryService } from "../server/aggregator";
+import { consumeBootSummaryFetch } from "../src/lib/summaryCache";
 
 const children: ChildProcess[] = [];
 const tmpDirs: string[] = [];
@@ -54,78 +51,97 @@ afterEach(() => {
     try { if (d) fs.rmSync(d, { recursive: true, force: true }); } catch { /* ignore */ }
   }
   if (typeof globalThis.window !== "undefined") {
-    delete (globalThis.window as { __mitokInlineSummary?: unknown }).__mitokInlineSummary;
+    delete (globalThis.window as { __mitokBootFetch?: unknown }).__mitokBootFetch;
   }
 });
 
-describe("1-RTT HTML fast boot & Safari H2 connection reuse", () => {
-  it("optimizeAppHtml strips same-origin crossorigin, inlines main CSS, and buildInlineBootHtml escapes script tags", async () => {
+describe("Lightweight fast boot, Safari H2 reuse & live weekly calibration sync", () => {
+  it("optimizeAppHtml strips same-origin crossorigin while keeping CSS external (zero head bloat)", async () => {
     const snapOpsUrl = pathToFileURL(path.resolve("deploy/remote-board/snapshotOps.mjs")).href;
-    const { optimizeAppHtml, parseViewCookie, buildSummaryQueryStringServer, buildInlineBootHtml } = (await import(snapOpsUrl)) as {
-      optimizeAppHtml: (raw: string, distDir: string) => string;
-      parseViewCookie: (raw: string) => { sourceParam: string; cycle: string; workspace: string; model: string; rawLimit: string; nodeLimit: number };
-      buildSummaryQueryStringServer: (p: { sourceParam: string; cycle: string; workspace: string; model: string; rawLimit: string }) => string;
-      buildInlineBootHtml: (base: string, o: { qs: string; etag: string; bodyJson: string; totals?: Record<string, number> }) => string;
+    const { optimizeAppHtml, overlayLiveCalibrations } = (await import(snapOpsUrl)) as {
+      optimizeAppHtml: (raw: string) => string;
+      overlayLiveCalibrations: (
+        base: Record<string, { remainingPct: number; calibratedCostUsd: number; calibratedTokens: number; calibratedAt: string }>,
+        snap: Record<string, unknown>,
+        peerState: Record<string, unknown> | null,
+        sourceParam?: string
+      ) => Record<string, { remainingPct: number; calibratedCostUsd: number; calibratedTokens: number; calibratedAt: string }>;
     };
 
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mitok-opthtml-"));
-    tmpDirs.push(dir);
-    fs.mkdirSync(path.join(dir, "assets"), { recursive: true });
-    fs.writeFileSync(path.join(dir, "assets", "index-ABC123.css"), "body{color:red}/*</style>*/", "utf8");
     const raw = `<!doctype html><html><head><title>MiTok</title><script type="module" crossorigin src="/assets/index-XYZ.js"></script><link rel="modulepreload" crossorigin href="/assets/vendor-react.js"><link rel="stylesheet" crossorigin href="/assets/index-ABC123.css"></head><body><div id="root"></div></body></html>`;
-
-    const opt = optimizeAppHtml(raw, dir);
+    const opt = optimizeAppHtml(raw);
     expect(opt).not.toContain("crossorigin");
     expect(opt).toContain('<script type="module" src="/assets/index-XYZ.js">');
     expect(opt).toContain('<link rel="modulepreload" href="/assets/vendor-react.js">');
-    expect(opt).toContain("<style>body{color:red}/*<\\/style>*/</style>");
-    expect(opt).not.toContain("index-ABC123.css");
+    expect(opt).toContain('<link rel="stylesheet" href="/assets/index-ABC123.css">');
+    expect(opt).not.toContain("<style>");
 
-    const pref = parseViewCookie("t3%3Aminyi_anti|7d||pool%3Agemini|60");
-    expect(pref).toEqual({ sourceParam: "t3:minyi_anti", cycle: "7d", workspace: "", model: "pool:gemini", rawLimit: "60", nodeLimit: 60 });
-    expect(buildSummaryQueryStringServer(pref)).toBe("source=t3%3Aminyi_anti&cycle=7d&model=pool%3Agemini&nodeLimit=60");
-
-    const xssBody = JSON.stringify({ totals: { totalTokens: 2_090_000_000, cacheHitRate: 0.947, outputTokens: 11_510_000, estimatedCostUsd: 765.26 }, note: "</script><script>alert(1)</script>" });
-    const inlined = buildInlineBootHtml(opt, {
-      qs: "source=all&cycle=7d&nodeLimit=60",
-      etag: 'W/"abc"',
-      bodyJson: xssBody,
-      totals: { totalTokens: 2_090_000_000, cacheHitRate: 0.947, outputTokens: 11_510_000, estimatedCostUsd: 765.26 },
-    });
-    expect(inlined).not.toContain("</script><script>alert(1)");
-    expect(inlined).toContain("\\u003c/script\\u003e");
-    expect(inlined).toContain("2.09B");
-    expect(inlined).toContain("94.7%");
-    expect(inlined).toContain("$765.26");
+    const overlaid = overlayLiveCalibrations(
+      {
+        "pool:gemini:2026-12-06T00:46:14.000Z": {
+          remainingPct: 92.2,
+          calibratedCostUsd: 168.28,
+          calibratedTokens: 438_160_161,
+          calibratedAt: "2026-12-06T06:20:49.594Z",
+        },
+        "pool:gemini:2026-12-03T07:41:50.000Z": {
+          remainingPct: 55.3,
+          calibratedCostUsd: 966.3,
+          calibratedTokens: 2_660_639_996,
+          calibratedAt: "2026-12-05T16:45:42.716Z",
+        },
+      },
+      {
+        sources: [{ id: "t3:acct1", label: "主账号" }],
+        summaries: {
+          "all|7d|pool:gemini": {
+            quotaWindow: { mode: "7d", windowStart: "2026-12-06T00:46:14.000Z", windowEnd: "2026-12-13T00:46:14.000Z", isIdleReset: false },
+            totals: { estimatedCostUsd: 1650, totalTokens: 4_670_000_000 },
+            liveQuota: {
+              "pool:gemini": {
+                remainingPct: 30.1,
+                updatedAt: "2026-12-08T23:56:27.584Z",
+                windowStart: "2026-12-06T00:46:14.000Z",
+                poolCostUsdAtSample: 1649.17,
+                poolTokensAtSample: 4_666_748_995,
+              },
+            },
+          },
+        },
+      },
+      null,
+      "t3:acct1"
+    );
+    expect(overlaid["pool:gemini:2026-12-06T00:46:14.000Z"]?.remainingPct).toBe(30.1);
+    expect(overlaid["pool:gemini:2026-12-06T00:46:14.000Z"]?.calibratedCostUsd).toBe(1649.17);
+    expect(overlaid["pool:gemini:2026-12-03T07:41:50.000Z"]?.remainingPct).toBe(55.3);
   });
 
-  it("readInitialBootSummary & consumeInlineSummary hydrate inline payload once then clear window global", () => {
-    const fakeData = { totals: { totalTokens: 12345 }, conversations: [], callTimeline: [] } as unknown as DashboardSummaryPayload;
-    const fakeWin = {
-      __mitokInlineSummary: { qs: "source=all&cycle=7d&nodeLimit=60", etag: 'W/"inl1"', fresh: true, data: fakeData },
-      localStorage: { getItem: () => null },
-    };
+  it("consumeBootSummaryFetch aborts mismatched early boot fetch to free stalled H2 stream", () => {
+    let aborted = 0;
     const prevWin = globalThis.window;
-    (globalThis as unknown as { window: unknown }).window = fakeWin;
+    (globalThis as unknown as { window: unknown }).window = {
+      __mitokBootFetch: {
+        qs: "source=all&cycle=7d&nodeLimit=60",
+        etag: 'W/"abc"',
+        abort: () => { aborted += 1; },
+        promise: Promise.resolve(null),
+      },
+    };
     try {
-      const peek = readInitialBootSummary("all|7d||", "source=all&cycle=7d&nodeLimit=60");
-      expect(peek?.data.totals.totalTokens).toBe(12345);
-      expect(peek?.etag).toBe('W/"inl1"');
-      const consumed = consumeInlineSummary("source=all&cycle=7d&nodeLimit=60");
-      expect(consumed?.fresh).toBe(true);
-      expect(consumed?.etag).toBe('W/"inl1"');
-      expect(consumeInlineSummary("source=all&cycle=7d&nodeLimit=60")).toBeNull();
+      expect(consumeBootSummaryFetch("source=all&cycle=prev-7d&nodeLimit=60")).toBeNull();
+      expect(aborted).toBe(1);
     } finally {
       (globalThis as unknown as { window: unknown }).window = prevWin;
     }
   });
 
-  it("remote server serves Brotli 1-RTT GET / with inlined CSS and cookie-matched prewarmed summary JSON", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mitok-1rtt-"));
+  it("remote server serves lightweight Brotli GET /, deduplicates single-source ETag, and overlays liveQuota on /api/calibrations", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mitok-fast-"));
     tmpDirs.push(tmp);
     const distDir = path.join(tmp, "dist");
     fs.mkdirSync(path.join(distDir, "assets"), { recursive: true });
-    fs.writeFileSync(path.join(distDir, "assets", "index-TEST1.css"), ".mitok-inline{display:block}", "utf8");
+    fs.writeFileSync(path.join(distDir, "assets", "index-TEST1.css"), ".mitok-ext{display:block}".repeat(400), "utf8");
     fs.writeFileSync(
       path.join(distDir, "index.html"),
       `<!doctype html><html><head><title>MiTok</title><script type="module" crossorigin src="/assets/index-TEST1.js"></script><link rel="stylesheet" crossorigin href="/assets/index-TEST1.css"></head><body><div id="root"></div></body></html>`,
@@ -150,7 +166,17 @@ describe("1-RTT HTML fast boot & Safari H2 connection reuse", () => {
     await waitHealthz(baseUrl);
 
     const viewGem = {
-      totals: { totalTokens: 88_000_000, cacheHitRate: 0.96, outputTokens: 1_200_000, estimatedCostUsd: 42.5, callCount: 12 },
+      totals: { totalTokens: 4_670_000_000, cacheHitRate: 0.96, outputTokens: 25_000_000, estimatedCostUsd: 1650, callCount: 12 },
+      quotaWindow: { mode: "7d", windowStart: "2026-12-06T00:46:14.000Z", windowEnd: "2026-12-13T00:46:14.000Z", isIdleReset: false },
+      liveQuota: {
+        "pool:gemini": {
+          remainingPct: 30.1,
+          updatedAt: "2026-12-08T23:56:27.584Z",
+          windowStart: "2026-12-06T00:46:14.000Z",
+          poolCostUsdAtSample: 1649.17,
+          poolTokensAtSample: 4_666_748_995,
+        },
+      },
       callTimeline: [],
       dailyTrend: [],
       byModel: [],
@@ -164,6 +190,19 @@ describe("1-RTT HTML fast boot & Safari H2 connection reuse", () => {
         revision: "rev-fast-1",
         syncedAt: new Date().toISOString(),
         sources: [{ id: "t3:acct1", label: "主账号" }],
+        calibrations: {
+          all: {
+            calibrations: {
+              "pool:gemini:2026-12-06T00:46:14.000Z": {
+                remainingPct: 92.2,
+                calibratedCostUsd: 168.28,
+                calibratedTokens: 438_160_161,
+                calibratedAt: "2026-12-06T06:20:49.594Z",
+              },
+            },
+            initialized: true,
+          },
+        },
         summaries: { "all|7d|": viewGem, "all|7d|pool:gemini": viewGem },
       })),
     });
@@ -177,23 +216,85 @@ describe("1-RTT HTML fast boot & Safari H2 connection reuse", () => {
     const authCookie = (login.headers.get("set-cookie") || "").split(";")[0];
 
     const pageRes = await fetch(`${baseUrl}/`, {
-      headers: { Cookie: `${authCookie}; mitok_v=t3%3Aacct1|7d||pool%3Agemini|60`, "Accept-Encoding": "br, gzip" },
+      headers: { Cookie: authCookie, "Accept-Encoding": "br, gzip" },
     });
     expect(pageRes.status).toBe(200);
     expect(pageRes.headers.get("content-encoding")).toBe("br");
     const html = await pageRes.text();
-    expect(html).toContain("<style>.mitok-inline{display:block}</style>");
+    expect(html.length).toBeLessThan(4096);
+    expect(html).not.toContain("<style>");
+    expect(html).not.toContain("__mitokInlineSummary");
+    expect(html).toContain('<link rel="stylesheet" href="/assets/index-TEST1.css">');
     expect(html).not.toContain('crossorigin src="/assets/');
     expect(html).toContain('crossorigin="use-credentials"');
-    expect(html).toContain("window.__mitokInlineSummary=");
-    expect(html).toContain("\\u0026cycle=7d\\u0026model=pool%3Agemini\\u0026nodeLimit=60");
-    const m = html.match(/window\.__mitokInlineSummary=(\{.*?\});<\/script>/);
-    expect(m).toBeTruthy();
-    const parsedInline = JSON.parse(m![1]) as { qs: string; fresh: boolean; etag: string };
-    expect(parsedInline.qs).toBe("source=t3%3Aacct1&cycle=7d&model=pool%3Agemini&nodeLimit=60");
-    expect(parsedInline.fresh).toBe(true);
-    expect(parsedInline.etag).toBeTruthy();
-    expect(html).toContain("88.00M");
-    expect(html).toContain("$42.50");
+
+    // 单源下 source=all 与 source=t3:acct1 共享同一 ETag（缓存去重）
+    const sumAll = await fetch(`${baseUrl}/api/summary?source=all&cycle=7d&model=pool%3Agemini&nodeLimit=60`, { headers: { Cookie: authCookie } });
+    const sumSingle = await fetch(`${baseUrl}/api/summary?source=t3%3Aacct1&cycle=7d&model=pool%3Agemini&nodeLimit=60`, { headers: { Cookie: authCookie } });
+    expect(sumAll.status).toBe(200);
+    expect(sumSingle.status).toBe(200);
+    expect(sumSingle.headers.get("etag")).toBe(sumAll.headers.get("etag"));
+
+    // 远程 /api/calibrations 实时叠加 liveQuota（30.1% 覆盖 92.2%）
+    const calRes = await fetch(`${baseUrl}/api/calibrations?source=t3%3Aacct1`, { headers: { Cookie: authCookie } });
+    const calJson = (await calRes.json()) as { calibrations: Record<string, { remainingPct: number }>; readOnly: boolean };
+    expect(calJson.readOnly).toBe(true);
+    expect(calJson.calibrations["pool:gemini:2026-12-06T00:46:14.000Z"]?.remainingPct).toBe(30.1);
+  });
+
+  it("local aggregator auto-persists fresher liveQuota into initialized calibrations.json without clobbering newer manual edits", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mitok-cal-auto-"));
+    tmpDirs.push(dir);
+    const convDir = path.join(dir, "brain", "conv-1", ".system_generated", "logs");
+    fs.mkdirSync(convDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(convDir, "transcript.jsonl"),
+      [
+        JSON.stringify({ step_index: 0, type: "USER_INPUT", created_at: "2026-12-06T01:00:00Z", content: "changed setting `Model Selection` from None to Gemini 4 Neon (High)." }),
+        JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", created_at: "2026-12-06T01:01:00Z", input_tokens: 1000, cache_read_tokens: 9000, output_tokens: 500 }),
+      ].join("\n"),
+      "utf8"
+    );
+    const resetsPath = path.join(dir, "resets.json");
+    fs.writeFileSync(resetsPath, JSON.stringify([{ id: "r1", timestamp: "2026-12-06T00:46:14.000Z", pool: "gemini", note: "" }]), "utf8");
+    const calsPath = path.join(dir, "calibrations.json");
+    fs.writeFileSync(
+      calsPath,
+      JSON.stringify({
+        "pool:gemini:2026-12-06T00:46:14.000Z": {
+          remainingPct: 92.2,
+          calibratedCostUsd: 0.01,
+          calibratedTokens: 1000,
+          calibratedAt: "2026-12-06T02:00:00.000Z",
+        },
+      }),
+      "utf8"
+    );
+    const livePath = path.join(dir, "live-quota.json");
+    fs.writeFileSync(
+      livePath,
+      JSON.stringify({
+        updatedAt: "2026-12-08T23:56:27.584Z",
+        pools: {
+          "pool:gemini": {
+            remainingPct: 30.1,
+            resetTime: "2026-12-13T00:46:14Z",
+            updatedAt: "2026-12-08T23:56:27.584Z",
+          },
+        },
+      }),
+      "utf8"
+    );
+
+    const svc = createTelemetryService(dir, undefined, {
+      isolated: true,
+      resetsPath,
+      calibrationsPath: calsPath,
+      liveQuotaPath: livePath,
+      useEnvAnchors: false,
+    });
+    svc.getSummary({ cycle: "7d", model: "pool:gemini", nowMs: Date.parse("2026-12-09T00:00:00.000Z") });
+    const saved = JSON.parse(fs.readFileSync(calsPath, "utf8")) as Record<string, { remainingPct: number }>;
+    expect(saved["pool:gemini:2026-12-06T00:46:14.000Z"]?.remainingPct).toBe(30.1);
   });
 });

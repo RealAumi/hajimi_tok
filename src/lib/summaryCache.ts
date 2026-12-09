@@ -1,7 +1,7 @@
 /**
  * Input: DashboardSummaryPayload / QuotaCycleOption 类型与浏览器原生 CacheStorage API。
- * Output: 导出 isLoopbackOrigin、isSealedHistoricalCycle、buildSummaryQueryString、resolveCycleSelectLabels、pickPrefetchHistoryCycles、readPersistentSummary、writePersistentSummary、clearPersistentSummaryCache、createSummaryViewCache（内存 LRU + CacheStorage + 预热在途请求合并）与 readBootSummarySnapshot、readInitialBootSummary、writeBootSummarySnapshot、consumeInlineSummary、consumeBootSummaryFetch、syncViewPrefCookie（1-RTT HTML 内联数据复用、无损 ETag 持久化与视图偏好 Cookie 同步）。
- * Pos: 前端运行源判定、历史周期持久化缓存（Cache API）、1-RTT 首屏秒开数据复用、查询串构建与下拉预热调度模块（src/lib/summaryCache.ts）。
+ * Output: 导出 isLoopbackOrigin、isSealedHistoricalCycle、buildSummaryQueryString、resolveCycleSelectLabels、pickPrefetchHistoryCycles、readPersistentSummary、writePersistentSummary、clearPersistentSummaryCache、createSummaryViewCache（内存 LRU + CacheStorage + 预热在途请求合并）与 readBootSummarySnapshot、writeBootSummarySnapshot、consumeBootSummaryFetch（无损 ETag 持久化与带超时早启动 fetch 一次性复用）。
+ * Pos: 前端运行源判定、历史周期持久化缓存（Cache API）、首屏秒开快照与早启动 fetch 复用、查询串构建与下拉预热调度模块（src/lib/summaryCache.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import type { DashboardSummaryPayload, QuotaCycleMode, QuotaCycleOption } from "@/types/telemetry";
@@ -129,62 +129,8 @@ interface BootSnapshotRecord {
 
 declare global {
   interface Window {
-    __mitokBootFetch?: { qs: string; etag: string; promise: Promise<Response | null> };
-    __mitokInlineSummary?: { qs: string; etag?: string; fresh?: boolean; data: DashboardSummaryPayload };
+    __mitokBootFetch?: { qs: string; etag: string; abort?: () => void; promise: Promise<Response | null> };
   }
-}
-
-let lastViewCookieVal = "";
-
-/** 同步当前视图筛选至轻量一方 Cookie（mitok_v），供远程服务端 GET / 精准内联预热 JSON（零敏感信息） */
-export function syncViewPrefCookie(opts: {
-  source: string;
-  cycle: string;
-  workspace: string;
-  model: string;
-  nodeLimit: string;
-}): void {
-  try {
-    if (typeof document === "undefined" || isLoopbackOrigin()) return;
-    const val = [
-      encodeURIComponent(opts.source || "all"),
-      encodeURIComponent(opts.cycle || "7d"),
-      encodeURIComponent(opts.workspace || ""),
-      encodeURIComponent(opts.model || ""),
-      encodeURIComponent(opts.nodeLimit || "all"),
-    ].join("|");
-    if (val === lastViewCookieVal) return;
-    lastViewCookieVal = val;
-    document.cookie = `mitok_v=${val}; Path=/; Max-Age=7776000; SameSite=Lax`;
-  } catch {
-    /* 忽略受限存储环境 */
-  }
-}
-
-/** 优先读取服务端 GET / 内联直出的首屏汇总（0ms），未命中时回退至 localStorage 秒开快照 */
-export function readInitialBootSummary(expectedKey: string, initQs: string): PersistentSummaryRecord | null {
-  try {
-    if (typeof window !== "undefined") {
-      const inl = window.__mitokInlineSummary;
-      if (inl && inl.qs === initQs && inl.data?.totals) {
-        return { data: inl.data, ...(inl.etag ? { etag: inl.etag } : {}) };
-      }
-    }
-  } catch {
-    /* 忽略异常并回退 */
-  }
-  return readBootSummarySnapshot(expectedKey);
-}
-
-/** 一次性消费服务端 GET / 内联的 __mitokInlineSummary（查询串匹配才采纳，消费后必删） */
-export function consumeInlineSummary(qs: string): { data: DashboardSummaryPayload; etag?: string; fresh: boolean } | null {
-  if (typeof window === "undefined") return null;
-  const entry = window.__mitokInlineSummary;
-  delete window.__mitokInlineSummary;
-  if (entry && entry.qs === qs && entry.data?.totals) {
-    return { data: entry.data, etag: entry.etag || undefined, fresh: entry.fresh === true };
-  }
-  return null;
 }
 
 /** 读取 localStorage 首屏秒开快照（校验键匹配与 totals 完整；仅无损快照携带 ETag 供 304 复验） */
@@ -224,14 +170,15 @@ export function writeBootSummarySnapshot(key: string, data: DashboardSummaryPayl
   }
 }
 
-/** 一次性消费 index.html 内联脚本的早启动 /api/summary fetch（查询串精确匹配才复用，检查后必删防陈旧复用） */
-export function consumeBootSummaryFetch(qs: string): { promise: Promise<Response | null>; etag?: string } | null {
+/** 一次性消费 index.html 内联脚本的早启动 /api/summary fetch（查询串精确匹配才复用，不匹配时主动中止防占流） */
+export function consumeBootSummaryFetch(qs: string): { promise: Promise<Response | null>; etag?: string; abort?: () => void } | null {
   if (typeof window === "undefined") return null;
   const entry = window.__mitokBootFetch;
   delete window.__mitokBootFetch;
   if (entry && entry.qs === qs && entry.promise) {
-    return { promise: entry.promise, etag: entry.etag || undefined };
+    return { promise: entry.promise, etag: entry.etag || undefined, abort: entry.abort };
   }
+  entry?.abort?.();
   return null;
 }
 

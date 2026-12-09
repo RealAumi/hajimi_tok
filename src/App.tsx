@@ -21,7 +21,7 @@ import {
 import { buildModelShortcuts, type ModelShortcutItem } from "@/lib/models";
 export { buildModelShortcuts, type ModelShortcutItem };
 import { bindPageResumeLifecycle, fetchWithRetry, isSilentFetchAbort } from "@/lib/resilientFetch";
-import { buildSummaryQueryString, clearPersistentSummaryCache, consumeBootSummaryFetch, consumeInlineSummary, createSummaryViewCache, CYCLE_STORAGE_KEY, isLoopbackOrigin, isSealedHistoricalCycle, pickPrefetchHistoryCycles, readInitialBootSummary, resolveCycleSelectLabels, resolveInitialCycle, syncViewPrefCookie, writeBootSummarySnapshot, writePersistentSummary } from "@/lib/summaryCache";
+import { buildSummaryQueryString, clearPersistentSummaryCache, consumeBootSummaryFetch, createSummaryViewCache, CYCLE_STORAGE_KEY, isLoopbackOrigin, isSealedHistoricalCycle, pickPrefetchHistoryCycles, readBootSummarySnapshot, resolveCycleSelectLabels, resolveInitialCycle, writeBootSummarySnapshot, writePersistentSummary } from "@/lib/summaryCache";
 import { groupByMainConversation } from "@/lib/conversationGroups";
 import { useDashboardAvatarMilestone } from "@/lib/avatarMilestones";
 import { useThemeState } from "@/lib/theme";
@@ -31,6 +31,7 @@ import { DailyUsageCard } from "@/components/DailyUsageCard";
 import { KpiCards } from "@/components/KpiCards";
 import { ModelCallChart, type NodeWindowKey } from "@/components/ModelCallChart";
 import { CompactHookIndicator } from "@/components/CompactHookIndicator";
+import { ConversationExplorer } from "@/components/ConversationExplorer";
 import { FamilyHeaderButton, FamilyPoolSection, useFamilyPoolState } from "@/components/FamilyPoolCard";
 import { GithubRepoButton } from "@/components/GithubRepoButton";
 import { SourceSwitcherBar } from "@/components/SourceSwitcherBar";
@@ -38,7 +39,6 @@ import { ThemeSwitcher } from "@/components/ThemeSwitcher";
 
 const loadDetailDialog = () => import("@/components/ConversationDetailDialog");
 const loadResetCalendar = () => import("@/components/ResetCalendarPage");
-const ConversationExplorer = lazy(() => import("@/components/ConversationExplorer").then((m) => ({ default: m.ConversationExplorer })));
 const ConversationDetailDialog = lazy(() => loadDetailDialog().then((m) => ({ default: m.ConversationDetailDialog })));
 const ResetCalendarPage = lazy(() => loadResetCalendar().then((m) => ({ default: m.ResetCalendarPage })));
 import { Badge } from "@/components/ui/badge";
@@ -99,13 +99,12 @@ export function App() {
   const [selectedModel, setSelectedModel] = useState<string>(initSelectedModel);
   const [appliedModel, setAppliedModel] = useState<string>(initSelectedModel);
   const theme = useThemeState();
-  // 首屏秒开快照（SWR）：优先命中服务端 GET / 内联 JSON，否则瞬显本地缓存的上次视图（无损快照携带 ETag 供 304 复验）
+  // 首屏秒开快照（SWR）：瞬显本地缓存的上次视图（无损快照携带 ETag 供 304 复验），后台并行拉取最新数据
   const bootSnapshot = useMemo(() => {
     const src = initViewPrefs.selectedSource ?? "all";
     const cyc = resolveInitialCycle();
     const ws = initViewPrefs.selectedWorkspace ?? "";
-    const nl = initViewPrefs.chartWindow === "150" ? "150" : initViewPrefs.chartWindow === "all" ? "" : "60";
-    return readInitialBootSummary(`${src}|${cyc}|${ws}|${initSelectedModel}`, buildSummaryQueryString({ source: src, cycle: cyc, workspace: ws, model: initSelectedModel, nodeLimit: nl }));
+    return readBootSummarySnapshot(`${src}|${cyc}|${ws}|${initSelectedModel}`);
   }, [initViewPrefs, initSelectedModel]);
   const [summary, setSummary] = useState<DashboardSummaryPayload | null>(bootSnapshot?.data ?? null);
   const summaryRef = useRef<DashboardSummaryPayload | null>(bootSnapshot?.data ?? null);
@@ -185,8 +184,7 @@ export function App() {
       selectedWorkspace,
       chartWindow,
     });
-    syncViewPrefCookie({ source: selectedSource, cycle, workspace: selectedWorkspace, model: selectedModel, nodeLimit: nodeLimitParam });
-  }, [selectedSource, selectedModel, selectedWorkspace, chartWindow, cycle, nodeLimitParam]);
+  }, [selectedSource, selectedModel, selectedWorkspace, chartWindow]);
 
   const applyViewData = useCallback(
     (data: DashboardSummaryPayload, syncSource = false) => {
@@ -260,21 +258,16 @@ export function App() {
           nodeLimit: nodeLimitParam,
           refresh: forceRefresh,
         });
-        const inline = !forceRefresh ? consumeInlineSummary(qs) : null;
-        if (inline?.fresh) {
-          cache.put(cacheKey, inline.data, inline.etag);
-          const resolvedSource = applyViewData(inline.data, true);
-          if (!selectedPeer) {
-            const bootKeep = chartWindowRef.current === "60" ? 60 : chartWindowRef.current === "150" ? 150 : 300;
-            window.setTimeout(() => writeBootSummarySnapshot(`${resolvedSource}|${cycle}|${selectedWorkspace}|${selectedModel}`, inline.data, bootKeep, inline.etag), 0);
-          }
-          setError(null);
-          return;
-        }
         const boot = !forceRefresh ? consumeBootSummaryFetch(qs) : null;
         let bootRes: Response | null = null;
         if (boot) {
-          bootRes = await boot.promise;
+          const onAbortBoot = () => boot.abort?.();
+          controller.signal.addEventListener("abort", onAbortBoot, { once: true });
+          try {
+            bootRes = await boot.promise;
+          } finally {
+            controller.signal.removeEventListener("abort", onAbortBoot);
+          }
           if (reqSeq !== requestSeqRef.current) return;
         }
         const res =
@@ -286,7 +279,7 @@ export function App() {
                   signal: controller.signal,
                   ...(hit?.etag ? { headers: { "If-None-Match": hit.etag } } : {}),
                 },
-                { retryDelaysMs: forceRefresh ? [300, 900] : [350, 1000, 2000] }
+                { retryDelaysMs: [300, 900] }
               );
         const nextBuildId = res.headers.get("X-Hamiji-Build") || "";
         if (nextBuildId) {
@@ -587,7 +580,7 @@ export function App() {
 
               {(() => {
                 const qw = summary?.quotaWindow;
-                if (!qw || (summary?.sources && summary.sources.length > 1 && appliedSource === "all") || qw.mode === "all") return null;
+                if (!qw || qw.mode !== cycle || (summary?.sources && summary.sources.length > 1 && appliedSource === "all") || qw.mode === "all") return null;
                 const endMs = qw.windowEnd ? Date.parse(qw.windowEnd) : Number.NaN;
                 const liveResetsInMs = Number.isFinite(endMs) ? Math.max(0, endMs - Date.now()) : qw.resetsInMs;
                 if (!qw.isIdleReset && liveResetsInMs <= 0) return null;
@@ -754,12 +747,10 @@ export function App() {
                 />
               </div>
               <div id="main-conversations" className="scroll-mt-24">
-                <Suspense fallback={<div className="h-48 animate-pulse rounded-xl border border-[var(--theme-border)] bg-[var(--theme-surface-solid)]/60" />}>
-                  <ConversationExplorer
-                    conversations={summary.conversations} selectedWorkspace={selectedWorkspace} onWorkspaceChange={setSelectedWorkspace}
-                    selectedModel={selectedModel} onModelChange={setSelectedModel} onInspectConversation={handleInspectConversation}
-                  />
-                </Suspense>
+                <ConversationExplorer
+                  conversations={summary.conversations} selectedWorkspace={selectedWorkspace} onWorkspaceChange={setSelectedWorkspace}
+                  selectedModel={selectedModel} onModelChange={setSelectedModel} onInspectConversation={handleInspectConversation}
+                />
               </div>
             </div>
           ) : null}

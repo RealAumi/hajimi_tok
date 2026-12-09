@@ -15,7 +15,7 @@
 - `quotaAlert.ts`｜默认静默的可选低配额阈值预警模块（支持 `MITOK_QUOTA_ALERT_PCT` / `MITOK_ALERT_WEBHOOK` / macOS 通知及 6h 冷却去重）
 - `quotaWake.ts`｜按需唤醒官方配额刷新控制器（新消耗 5m 陈旧即补刷、浏览器打开 30m 陈旧即补刷、夜间无消耗零请求，秒级感知隔夜提前重置）
 - `aggregatorHelpers.ts`｜服务端聚合辅助层：`WeakMap` TTL 缓存、15 分钟日桶键缓存、轻量列表剥离、跨周期单步精确投影与紧邻上周期环比汇总
-- `aggregator.ts`｜KPI（含本机/远端同步 Token 拆解与 7d 周期环比 `prevCycleComparison`）、模型、项目、TTL、自动同步本机与同账号副机 `live-quota` 重置日历与严格 `nodeLimit` 调用时间线聚合
+- `aggregator.ts`｜KPI（含本机/远端同步 Token 拆解与 7d 周期环比 `prevCycleComparison`）、模型、项目、TTL、自动同步本机与同账号副机 `live-quota` 重置日历与已初始化周校准落盘及严格 `nodeLimit` 调用时间线聚合
 - `multiSourceHelpers.ts`｜多源编排辅助层：跨目录/跨源扫描器去重合并、状态文件非破坏兼容继承与单账号 7d 周剩余配额徽章计算
 - `multiSource.ts`｜多账号共享扫描与 T3 索引、跨源 `conversationId` 去重、同账号多目录与副机脱敏账本及副机实时配额/健康状态（`peerStatuses`）合并、单源 `accountKey` 身份透出防云端副机误拆、融合已停用历史源与副机全历史总额的成就累计拆解、多源组合响应缓存、单账号周剩余配额直出与分账号状态隔离编排
 - `peerLedger.ts`｜跨机脱敏账本模型（`.json.gz` gzip 原子落盘兼容旧 `.json`、共享单次解析缓存、6 位小数费用舍入精简、副机全历史 `lifetimeTotalTokens` 透传）、匿名邮箱哈希账号匹配、副机实时配额与同步健康状态（`readPeerSyncStatuses`）、窗外历史差额提取、本机/同步/停用历史成就汇总与本机只读扫描适配层

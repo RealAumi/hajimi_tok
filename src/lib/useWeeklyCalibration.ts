@@ -14,6 +14,7 @@ import {
   type WeeklyQuotaCalibration,
 } from "@/lib/format";
 import { fetchWithRetry, isSilentFetchAbort } from "@/lib/resilientFetch";
+import { isLoopbackOrigin } from "@/lib/summaryCache";
 
 const WEEKLY_CALIBRATION_STORAGE_KEY = "agy_weekly_quota_calibrations_v1";
 
@@ -342,7 +343,8 @@ export function useWeeklyCalibration({
       (quotaWindow.mode === "7d" || quotaWindow.mode.startsWith("window:"))
   );
   const [calibrationsSynced, setCalibrationsSynced] = useState(false);
-  const [serverReadOnly, setServerReadOnly] = useState(false);
+  // 远程非环回镜像默认以只读态启动，使首屏 0ms 即采纳更新的 liveQuota（避免 GET /api/calibrations 慢或超时时闪现/卡死多日前旧周剩）
+  const [serverReadOnly, setServerReadOnly] = useState(() => !isLoopbackOrigin());
   const [calibrationSyncError, setCalibrationSyncError] = useState(() =>
     getDurableFailedOps(calStoreKey).size > 0 ? "周校准保存失败，恢复连接后自动重试" : ""
   );
@@ -419,7 +421,7 @@ export function useWeeklyCalibration({
       for (const k of createInitialTouchedKeys(calStoreKey)) userTouchedKeysRef.current.add(k);
     }
     setCalibrationsSynced(false);
-    setServerReadOnly(false);
+    setServerReadOnly(!isLoopbackOrigin());
 
     const listener: ScopeSyncListener = {
       userTouchedKeys: userTouchedKeysRef.current,

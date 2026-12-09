@@ -27,7 +27,7 @@ export function encodeStorageJson(value, maxBytes = MAX_STORAGE_JSON_BYTES) {
   if (Buffer.byteLength(json, "utf8") > maxBytes) {
     return { ok: false, status: 413, persisted: false, error: "Merged state exceeds storage size limit" };
   }
-  return { ok: true, gzBuf: zlib.gzipSync(json, { level: 6 }) };
+  return { ok: true, gzBuf: zlib.gzipSync(json, { level: 3 }) };
 }
 
 export function safeDecodeSegment(raw) {

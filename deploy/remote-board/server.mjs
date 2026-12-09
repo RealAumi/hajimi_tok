@@ -1,6 +1,6 @@
 /**
  * Input: Node 22 内置 http/fs/path/crypto/zlib 模块、./peerMerge.mjs、./peerStore.mjs、./snapshotOps.mjs、./familyStore.mjs、环境变量（VIEW_PASSWORD/PUSH_TOKEN/COOKIE_SECRET 及可选 ADMIN_PASSWORD/COOKIE_NAME/GCS_BUCKET/SNAPSHOT_FILE）、sw.js 与 dist/ 构建产物。
- * Output: 启动带口令门禁、SW 秒开 App Shell、增量快照接收（含 push/peer-ledger 后热视图预热入缓存）、1~N 人家庭拼车分摊与成员令牌管控及非阻塞双模式持久化（GCP GCS 或 VPS 本地磁盘）的 MiTok 远程看板 HTTP 服务。
+ * Output: 启动带口令门禁、SW 秒开 App Shell、增量快照接收（异步让出事件循环预热热视图入缓存）、实时官方 liveQuota 叠加只读周校准、1~N 人家庭拼车分摊与成员令牌管控及非阻塞双模式持久化（GCP GCS 或 VPS 本地磁盘）的 MiTok 远程看板 HTTP 服务。
  * Pos: 可直接部署至 GCP Cloud Run 或任意自有 VPS/Docker 的通用脱敏远程看板服务端模板（deploy/remote-board/server.mjs）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -12,7 +12,7 @@ import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { buildEmptyPeerViewShell, createPeerLedgerStore, findPeerConversationDetail, handlePeerLedgerRoute, mergePeerLedgersIntoSources, mergePeerLedgersIntoSummary } from "./peerMerge.mjs";
 import { createAuthLimiter, createWriteQueue, decodeJsonBody, encodeStorageJson, fetchGcsGeneration, gunzipSafe, parseCookies, readBody, readGcsObject, safeDecodeSegment, writeDiskAtomic, writeGcsObject } from "./peerStore.mjs";
-import { applyDeltaSnapshot, applySyncLabel, buildInlineBootHtml, buildPeerScopedViewShell, buildRemotePeerSyncStatuses, buildSummaryQueryStringServer, buildSyntheticConversationDetail, filterSummaryInMemory, finalizePeerScopedView, formatBeijingTime, optimizeAppHtml, parseSealedWindowBounds, parseViewCookie, resolveSummaryViewKey, sendCompressedHtml, slimSummaryForWire, stampFullViewRevs } from "./snapshotOps.mjs";
+import { applyDeltaSnapshot, applySyncLabel, buildPeerScopedViewShell, buildRemotePeerSyncStatuses, buildSyntheticConversationDetail, filterSummaryInMemory, finalizePeerScopedView, formatBeijingTime, optimizeAppHtml, overlayLiveCalibrations, parseSealedWindowBounds, resolveSummaryViewKey, sendCompressedHtml, slimSummaryForWire, stampFullViewRevs } from "./snapshotOps.mjs";
 import { createFamilyStore, handleFamilyRoute } from "./familyStore.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -51,7 +51,7 @@ const PWA_HEAD_INJECT = `    <meta name="robots" content="noindex, nofollow" />
 
 const SW_BOOT_SCRIPT = `<script>(function(){if("serviceWorker"in navigator){navigator.serviceWorker.register("/sw.js",{updateViaCache:"none"}).catch(function(){});}var f=window.fetch;if(typeof f==="function"){window.fetch=function(){return f.apply(this,arguments).then(function(r){if(r&&r.status===401&&"caches"in window){caches.keys().then(function(ks){ks.forEach(function(k){if(k.indexOf("mitok-shell-")===0||k.indexOf("mitok-history-")===0)caches.delete(k);});}).catch(function(){});}return r;});};}})();</script>`;
 
-const OPTIMIZED_DIST_HTML = optimizeAppHtml(RAW_DIST_HTML, DIST_DIR);
+const OPTIMIZED_DIST_HTML = optimizeAppHtml(RAW_DIST_HTML);
 const APP_HTML_HEAD = OPTIMIZED_DIST_HTML.includes("<title>MiTok</title>")
   ? OPTIMIZED_DIST_HTML.replace("<title>MiTok</title>", `<title>MiTok</title>\n${PWA_HEAD_INJECT}`)
   : OPTIMIZED_DIST_HTML.replace("</head>", `${PWA_HEAD_INJECT}\n  </head>`);
@@ -228,15 +228,23 @@ function sendCachedSummary(res, key, bypass, computeFn, req, extraHeaders) {
   return true;
 }
 
+/** 归一化单源/多源请求对应的权威来源键（单源下 all 与唯一 sourceId 共享同一份缓存，避免重复回算） */
+function resolveEffectiveSource(snap, sourceParam, cycle, model) {
+  return sourceParam === "all" || sourceParam.startsWith("peer:") || snap.summaries[`${sourceParam}|${cycle}|${model}`] || snap.summaries[`${sourceParam}|7d|`]
+    ? sourceParam
+    : "all";
+}
+
 /** 解析汇总视图键并构造稳定 ETag 缓存方案（请求路径与热视图预热共用，避免双处漂移） */
 function resolveSummaryCachePlan(snap, peerState, params) {
   const matchedKey = resolveSummaryViewKey(snap.summaries, params.sourceParam, params.cycle, params.model);
   if (!matchedKey) return null;
+  const effSource = resolveEffectiveSource(snap, params.sourceParam, params.cycle, params.model);
   const viewRev = snap.viewRevs?.[matchedKey] || snap.revision || snap.syncedAt || "";
   const dayBucket = params.isSealedHistory ? "sealed" : String(Math.floor((Date.now() + 28_800_000) / 86_400_000));
-  const etagKey = `${matchedKey}|${viewRev}|${snap.sourcesRev || ""}|${peerState?.revision || ""}|${dayBucket}|${params.sourceParam}|${params.peerParam}|${params.cycle}|${params.model}|${params.workspace}|${params.search}|${params.includeArchived}|${params.rawLimit || ""}`;
+  const etagKey = `${matchedKey}|${viewRev}|${snap.sourcesRev || ""}|${peerState?.revision || ""}|${dayBucket}|${effSource}|${params.peerParam}|${params.cycle}|${params.model}|${params.workspace}|${params.search}|${params.includeArchived}|${params.rawLimit || ""}`;
   const etag = `W/"${crypto.createHash("sha1").update(etagKey).digest("hex").slice(0, 16)}"`;
-  return { matchedKey, etagKey, etag };
+  return { matchedKey, effSource, etagKey, etag };
 }
 
 /** 计算目标视图的出网瘦身汇总载荷（来源/副机合并、内存筛选与死字段裁剪；params 需携带 matchedKey） */
@@ -244,7 +252,7 @@ function computeSummaryPayload(snap, peerState, params) {
   const { matchedKey, sourceParam, cycle, model, peerParam, workspace, search, includeArchived, nodeLimit } = params;
   const templateBase = snap.summaries[matchedKey];
   if (!templateBase) return null;
-  const effSource = sourceParam === "all" || sourceParam.startsWith("peer:") || snap.summaries[`${sourceParam}|${cycle}|${model}`] || snap.summaries[`${sourceParam}|7d|`] ? sourceParam : "all";
+  const effSource = params.effSource || resolveEffectiveSource(snap, sourceParam, cycle, model);
   const syncLabel = `远程只读镜像 · 同步于 ${formatBeijingTime(snap.syncedAt || snap.receivedAt)}`;
   const filterSources =
     (effSource !== "all" ? snap.sourcesByFilter?.[`single|${cycle}|${model}`] || snap.sourcesByFilter?.[`single|${cycle}|`] : null) ||
@@ -273,66 +281,36 @@ function computeSummaryPayload(snap, peerState, params) {
   return slimSummaryForWire(filterSummaryInMemory(withPeers, workspace, search, includeArchived, nodeLimit));
 }
 
-/** 快照更新后预热热视图（全量/唯一单源 x 三配额池 x 7d/60 节点）入 LRU 缓存，使首个用户 GET 直接命中内存免 CPU 回算 */
-async function prewarmHotViews(snap) {
-  try {
-    if (!snap?.summaries) return;
-    if (typeof peerStore.isReady !== "function" || !peerStore.isReady()) return;
-    const peerState = await peerStore.get(false, true);
-    const sources = ["all"];
-    if (Array.isArray(snap.sources) && snap.sources.length === 1 && snap.sources[0]?.id && snap.sources[0].id !== "all") sources.push(snap.sources[0].id);
-    for (const sourceParam of sources) {
-      for (const model of ["", "pool:gemini", "pool:claude"]) {
-        const params = { sourceParam, peerParam: "", cycle: "7d", model, workspace: "", search: "", includeArchived: true, nodeLimit: 60, rawLimit: "60" };
+let prewarmGen = 0;
+const yieldEventLoop = () => new Promise((resolve) => setImmediate(resolve));
+
+/** 异步让出事件循环地预热核心 7d 热视图（不阻塞 push/peer 响应与并发用户 GET，新版写入自动取消旧预热） */
+function scheduleHotViewPrewarm(snap) {
+  if (!snap?.summaries || typeof peerStore.isReady !== "function" || !peerStore.isReady()) return;
+  const gen = ++prewarmGen;
+  setImmediate(async () => {
+    try {
+      const peerState = await peerStore.get(false, true);
+      for (const model of ["pool:gemini", "", "pool:claude"]) {
+        if (gen !== prewarmGen) return;
+        const params = { sourceParam: "all", peerParam: "", cycle: "7d", model, workspace: "", search: "", includeArchived: true, nodeLimit: 60, rawLimit: "60" };
         const plan = resolveSummaryCachePlan(snap, peerState, params);
         if (!plan || summaryRespCache.has(plan.etagKey)) continue;
-        const payload = computeSummaryPayload(snap, peerState, { ...params, matchedKey: plan.matchedKey });
+        const payload = computeSummaryPayload(snap, peerState, { ...params, matchedKey: plan.matchedKey, effSource: plan.effSource });
         if (!payload) continue;
         const body = JSON.stringify(payload);
         const entry = { body, gz: body.length >= 4096 ? zlib.gzipSync(body, { level: 3 }) : null, totals: payload.totals || null };
         if (summaryRespCache.size >= 128) summaryRespCache.delete(summaryRespCache.keys().next().value);
         summaryRespCache.set(plan.etagKey, entry);
+        await yieldEventLoop();
       }
-    }
-  } catch { /* 预热失败不阻塞推送主流程 */ }
+    } catch { /* 预热失败不影响主服务 */ }
+  });
 }
 
 const htmlRespCache = new Map();
 const sendHtml = (res, status, html, extraHeaders = {}, req = null, cacheKey = "") =>
   sendCompressedHtml(res, status, html, extraHeaders, req, htmlRespCache, cacheKey);
-
-/** 构造带预热首屏 JSON 与零 JS 真数值 KPI 预览的 1-RTT 主页 HTML（仅在内存态就绪时内联，绝不阻塞等待冷盘） */
-async function buildAppHtmlForRequest(req) {
-  try {
-    if (!snapshotCache?.summaries || typeof peerStore.isReady !== "function" || !peerStore.isReady()) {
-      return { html: APP_HTML, cacheKey: `base:${BUILD_ID}` };
-    }
-    const peerState = await peerStore.get(false, true);
-    const pref = parseViewCookie(parseCookies(req).mitok_v);
-    const params = {
-      sourceParam: pref.sourceParam, peerParam: "", cycle: pref.cycle, model: pref.model,
-      workspace: pref.workspace, search: "", includeArchived: true,
-      nodeLimit: pref.nodeLimit, rawLimit: pref.rawLimit, isSealedHistory: parseSealedWindowBounds(pref.cycle).isSealed,
-    };
-    const plan = resolveSummaryCachePlan(snapshotCache, peerState, params);
-    if (!plan) return { html: APP_HTML, cacheKey: `base:${BUILD_ID}` };
-    const htmlKey = `app:${BUILD_ID}:${plan.etagKey}`;
-    if (htmlRespCache.has(htmlKey)) return { html: "", cacheKey: htmlKey };
-    let entry = summaryRespCache.get(plan.etagKey);
-    if (!entry) {
-      const val = computeSummaryPayload(snapshotCache, peerState, { ...params, matchedKey: plan.matchedKey });
-      if (!val) return { html: APP_HTML, cacheKey: `base:${BUILD_ID}` };
-      const body = JSON.stringify(val);
-      entry = { body, gz: body.length >= 4096 ? zlib.gzipSync(body, { level: 3 }) : null, totals: val.totals || null };
-      if (summaryRespCache.size >= 128) summaryRespCache.delete(summaryRespCache.keys().next().value);
-      summaryRespCache.set(plan.etagKey, entry);
-    }
-    const qs = buildSummaryQueryStringServer(params);
-    return { html: buildInlineBootHtml(APP_HTML, { qs, etag: plan.etag, bodyJson: entry.body, totals: entry.totals }), cacheKey: htmlKey };
-  } catch {
-    return { html: APP_HTML, cacheKey: `base:${BUILD_ID}` };
-  }
-}
 
 const COMPRESSIBLE_EXTS = new Set([".js", ".mjs", ".css", ".svg", ".json"]);
 const distAssetCache = new Map();
@@ -484,7 +462,7 @@ const server = http.createServer(async (req, res) => {
     if (await handlePeerLedgerRoute(req, res, pathname, peerStore, {
       extractToken: extractPushToken, isTokenValid: (t) => safeEqual(t, PUSH_TOKEN), readBody: (r) => readBody(r, MAX_BODY_BYTES), sendJson,
     })) {
-      if (pathname === "/api/peer-ledger" && req.method === "POST" && res.statusCode === 200) await prewarmHotViews(snapshotCache);
+      if (pathname === "/api/peer-ledger" && req.method === "POST" && res.statusCode === 200) scheduleHotViewPrewarm(snapshotCache);
       return;
     }
 
@@ -551,9 +529,9 @@ const server = http.createServer(async (req, res) => {
           snapshotCache = nextSnap;
           snapshotGeneration = writeRes.generation ?? attemptGen;
           snapshotLoadedAt = Date.now();
-          await prewarmHotViews(nextSnap);
           return {
             status: 200,
+            prewarmSnap: nextSnap,
             body: payload?.mode === "delta"
               ? { ok: true, mode: "delta", revision: nextSnap.revision, patchedViews: Object.keys(payload.viewPatches || {}).length, uploadGzBytes: rawBuf.length, persisted: true, receivedAt: nextSnap.receivedAt }
               : { ok: true, mode: "full", revision: nextSnap.revision, viewCount: Object.keys(nextSnap.summaries).length, uploadGzBytes: rawBuf.length, persisted: true, receivedAt: nextSnap.receivedAt },
@@ -562,6 +540,7 @@ const server = http.createServer(async (req, res) => {
         return { status: 503, body: { ok: false, persisted: false, error: "Storage write failed" } };
       });
       sendJson(res, pushRes.status, pushRes.body);
+      if (pushRes.prewarmSnap) scheduleHotViewPrewarm(pushRes.prewarmSnap);
       return;
     }
 
@@ -572,12 +551,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if ((pathname === "/" || pathname === "/calendar") && req.method === "GET") {
-      if (pathname === "/") {
-        const built = await buildAppHtmlForRequest(req);
-        sendHtml(res, 200, built.html, { "X-Mitok-App": "1", "X-Hamiji-Build": BUILD_ID }, req, built.cacheKey);
-      } else {
-        sendHtml(res, 200, APP_HTML, { "X-Mitok-App": "1", "X-Hamiji-Build": BUILD_ID }, req, `base:${BUILD_ID}`);
-      }
+      sendHtml(res, 200, APP_HTML, { "X-Mitok-App": "1", "X-Hamiji-Build": BUILD_ID }, req, `base:${BUILD_ID}`);
       return;
     }
 
@@ -618,8 +592,9 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === "/api/calibrations") {
-      const snap = await getSnapshot(false);
-      const curEntries = (snap?.calibrations?.[sourceParam] || snap?.calibrations?.all || {}).calibrations || {};
+      const [snap, peerState] = await Promise.all([getSnapshot(false), peerStore.get(false, true)]);
+      const rawEntries = (snap?.calibrations?.[sourceParam] || snap?.calibrations?.all || {}).calibrations || {};
+      const curEntries = overlayLiveCalibrations(rawEntries, snap, peerState, sourceParam);
       if (req.method === "GET") {
         sendJson(res, 200, { calibrations: curEntries, initialized: true, readOnly: true }, req);
         return;
@@ -712,7 +687,7 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
-      const served = sendCachedSummary(res, plan.etagKey, forceRefresh, () => computeSummaryPayload(snap, peerState, summaryParams), req, { ETag: plan.etag, "X-Hamiji-Build": BUILD_ID });
+      const served = sendCachedSummary(res, plan.etagKey, forceRefresh, () => computeSummaryPayload(snap, peerState, { ...summaryParams, effSource: plan.effSource }), req, { ETag: plan.etag, "X-Hamiji-Build": BUILD_ID });
       if (!served) sendJson(res, 404, { error: "Summary view not found" }, req);
       return;
     }
@@ -747,5 +722,5 @@ server.headersTimeout = 66_000;
 server.listen(PORT, HOST, () => {
   const mode = GCS_BUCKET ? `gcs://${GCS_BUCKET}/${GCS_OBJECT}` : `disk:${SNAPSHOT_FILE}`;
   console.log(`[mitok-remote] listening on http://${HOST}:${PORT} (${mode})`);
-  void Promise.all([getSnapshot(false), peerStore.get(false), familyStore.get(false)]).then(([snap]) => prewarmHotViews(snap)).catch(() => {});
+  void Promise.all([getSnapshot(false), peerStore.get(false), familyStore.get(false)]).then(([snap]) => scheduleHotViewPrewarm(snap)).catch(() => {});
 });
