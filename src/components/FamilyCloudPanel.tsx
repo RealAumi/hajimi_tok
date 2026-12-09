@@ -5,7 +5,7 @@
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { useState } from "react";
-import { Check, Cloud, Copy, ExternalLink, LogIn, LogOut, RefreshCw, Trophy } from "lucide-react";
+import { Check, Cloud, Copy, ExternalLink, LogIn, LogOut, RefreshCw, SlidersHorizontal, Trophy } from "lucide-react";
 import type { FamilyCloudState, FamilyDashboardPayload } from "@/types/telemetry";
 import { buildArenaTabUrl } from "@/arena/arenaApi";
 import { Button } from "@/components/ui/button";
@@ -87,6 +87,8 @@ export function FamilyCloudPanel({ cloud, data, busy, onCall, onClose }: FamilyC
   const [showSetup, setShowSetup] = useState(false);
   const [arenaAnon, setArenaAnon] = useState(cloud.arenaAnonymous !== false);
   const [arenaAlias, setArenaAlias] = useState(cloud.arenaAlias || "");
+  const [calOpen, setCalOpen] = useState(false);
+  const [calInput, setCalInput] = useState("");
 
   const renderArenaOptInCard = () => {
     const optIn = Boolean(cloud.arenaOptIn);
@@ -311,6 +313,76 @@ export function FamilyCloudPanel({ cloud, data, busy, onCall, onClose }: FamilyC
           </div>
         </div>
       )}
+
+      {(cloud.availableSources?.length || 0) > 1 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-surface-elevated)]/35 px-3 py-2 text-xs">
+          <div>
+            <div className="font-medium text-[var(--theme-text)]">家庭车统计账号</div>
+            <div className="text-[11px] text-[var(--theme-text-muted)]">仅选家庭号同步进车队；榜单竞技台仍汇总全部账号</div>
+          </div>
+          <select
+            disabled={busy}
+            value={cloud.familySourceId || "all"}
+            onChange={(e) => void onCall("/api/family/cloud/source", { sourceId: e.target.value }, "已切换家庭车上报账号并重新同步。")}
+            className="h-7 max-w-[180px] rounded-md border border-[var(--theme-border)] bg-[var(--theme-surface)] px-2 text-xs text-[var(--theme-text)]"
+            aria-label="选择家庭车统计账号"
+          >
+            <option value="all">全部账号（汇总）</option>
+            {(cloud.availableSources || []).map((s) => (
+              <option key={s.id} value={s.id}>{s.label}</option>
+            ))}
+          </select>
+        </div>
+      )}
+
+      <div className="space-y-2 rounded-xl border border-[var(--theme-border)] px-3 py-2 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="font-mono text-[11.5px] text-[var(--theme-text-secondary)] tabular-nums">
+            {data.pool.officialRemainingPct !== null
+              ? `7d 总池剩 ${data.pool.officialRemainingPct}%${data.pool.estimatedPoolCapUsd ? ` · 推演满额 ≈ $${data.pool.estimatedPoolCapUsd}` : ""}`
+              : "未获取总池剩余 %（车内任意 1 人填一次即可推演全车额度）"}
+          </span>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => {
+              setCalInput(data.pool.officialRemainingPct !== null ? String(data.pool.officialRemainingPct) : "");
+              setCalOpen((v) => !v);
+            }}
+            className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-[var(--theme-border)] px-2 py-0.5 text-[11px] text-[var(--theme-text-secondary)] hover:bg-[var(--theme-surface-elevated)]"
+          >
+            <SlidersHorizontal className="size-3" />
+            {data.pool.officialRemainingPct !== null ? "校准余量" : "填余量推演额度"}
+          </button>
+        </div>
+        {calOpen && (
+          <div className="flex items-center gap-1.5">
+            <Input
+              type="number"
+              min={0}
+              max={100}
+              step={0.1}
+              value={calInput}
+              onChange={(e) => setCalInput(e.target.value)}
+              placeholder="输入当前总池剩余 %（如 45）"
+              className="h-7 min-w-0 flex-1 font-mono text-xs"
+            />
+            <Button
+              type="button"
+              size="xs"
+              disabled={busy || calInput.trim() === "" || !Number.isFinite(Number(calInput)) || Number(calInput) < 0 || Number(calInput) > 100}
+              onClick={() => {
+                const pct = Number(calInput);
+                setCalOpen(false);
+                void onCall("/api/family/cloud/calibrate", { remainingPct: pct }, `已上报总池剩余 ${pct}%，全车额度已刷新。`);
+              }}
+              className="h-7 px-2.5 text-xs"
+            >
+              上报
+            </Button>
+          </div>
+        )}
+      </div>
 
       <div className="space-y-1.5 rounded-xl border border-[var(--theme-border)] p-3">
         <div className="flex items-center justify-between gap-2 text-xs font-medium text-[var(--theme-text)]">

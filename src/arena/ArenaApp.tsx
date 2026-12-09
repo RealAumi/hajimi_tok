@@ -22,6 +22,7 @@ import {
   pgCall,
   pgPublicSelect,
   saveCustomArenaConfig,
+  submitOnlineFamilyCalibration,
   type ArenaClientConfig,
   type ArenaPeriod,
   type ArenaRawEntry,
@@ -481,6 +482,11 @@ export function ArenaApp() {
               runAction(async (s) => {
                 await pgCall(cfg, s, `mitok_family_members?group_id=eq.${encodeURIComponent(gid)}&user_uid=eq.${encodeURIComponent(uid)}`, { method: "PATCH", prefer: "return=minimal", body: { action } });
               }, action === "pause" ? "已下发暂停提醒。" : "已恢复该成员配额。")
+            }
+            onCalibrateRemaining={(gid, remainingPct) =>
+              runAction(async (s) => {
+                await submitOnlineFamilyCalibration(cfg, s, gid, remainingPct);
+              }, `已上报总池剩余 ${remainingPct}%，全车额度推演已更新。`)
             }
             onLeaveGroup={(gid, deleteGroup) =>
               runAction(async (s) => {

@@ -541,6 +541,8 @@ export interface FamilyCloudState {
   arenaAlias?: string; // 榜单竞技台显示花名（留空默认用 SSO 姓名或匿名代号）
   arenaAnonymous?: boolean; // 是否以匿名花名身份展示在榜单竞技台
   arenaUrl?: string; // 可选：统一线上竞技台与家庭车看板网址
+  familySourceId?: string; // 家庭车上报绑定的本机单账号源 ID（留空或 "all" 表示全部账号；榜单始终统计全部）
+  availableSources?: Array<{ id: string; label: string }>; // 本机发现的本地数据源列表（多账号时供家庭车单独绑定）
   error?: string; // 最近一次云端请求错误提示
   groups: Array<{ id: string; name: string; seatCount: number; inviteCode: string; isOwner: boolean }>;
 }

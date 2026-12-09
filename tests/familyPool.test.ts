@@ -563,6 +563,13 @@ describe("Generic Supabase/PostgREST family cloud sync bridge", () => {
       }).then((r) => r.json());
       expect(pauseDash.members.find((m: { id: string }) => m.id === "uid-bob").status).toBe("paused");
 
+      // 4.5. 校验家庭车绑定单账号（/source）与手动上报余量推演满额（/calibrate）：家庭车按单源上报、榜单保持 all，且 manual-cal 零成本累加
+      const srcRes = await fetch(`${base}/api/family/cloud/source`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sourceId: "t3:family" }) }).then((r) => r.json());
+      expect(srcRes.cloud.familySourceId).toBe("t3:family");
+      const calRes = await fetch(`${base}/api/family/cloud/calibrate`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ remainingPct: 40 }) }).then((r) => r.json());
+      expect(calRes.pool.officialRemainingPct).toBe(40);
+      expect(calRes.pool.estimatedPoolCapUsd).toBeGreaterThan(0);
+
       // 5. 自愿开启榜单竞技台（默认花名模式，无需显式传 anonymous），校验仅传聚合总值含缓存率与 TPS；关闭即删库下榜
       const arenaOn = await fetch(`${base}/api/family/cloud/arena`, {
         method: "POST",
@@ -609,7 +616,7 @@ describe("Generic Supabase/PostgREST family cloud sync bridge", () => {
         today_date: "2026-12-07", today_tokens: 500_000, today_cost_usd: 12,
         week_tokens: 2_000_000, week_cost_usd: 40, week_call_count: 50, week_cache_hit_rate: 0.9, week_avg_tps: 80,
         lifetime_tokens: 9_000_000, lifetime_cache_hit_rate: 0.88, lifetime_avg_tps: 75,
-        week_models: [{ m: "Gemini 4 Neon", t: 1_800_000, c: 38, n: 45, h: 0.92, tps: 76 }, { m: "Gemini 3 Flash", t: 200_000, c: 2, n: 5, h: 0.72, tps: 150 }],
+        week_models: [{ m: "Gemini 4 Neon", t: 1_800_000, c: 38, n: 45, h: 0.92, tps: 76 }, { m: "Orchestrator", t: 500_000, c: 9, n: 10, h: 0.9, tps: 50 }, { m: "Gemini 3 Flash", t: 200_000, c: 2, n: 5, h: 0.72, tps: 150 }],
         synced_at: "2026-12-07T10:00:00Z",
       },
       {
@@ -624,6 +631,7 @@ describe("Generic Supabase/PostgREST family cloud sync bridge", () => {
     const weekBoard = computeArenaBoard(entries, "7d", "tokens", "u2", "2026-12-07");
     expect(weekBoard.rows[0].userUid).toBe("u1");
     expect(weekBoard.rows[0].primaryModel).toBe("Gemini 4 Neon");
+    expect(weekBoard.availableModels.some((m) => m.modelName === "Orchestrator")).toBe(false);
     expect(weekBoard.rows[0].primaryModelShare).toBeCloseTo(0.9, 3);
     expect(weekBoard.selfRow?.rank).toBe(2);
     // 全员均值按消耗量（Token）加权：(0.9*2M+0.7*1M)/3M=0.8333，TPS=(80*2M+40*1M)/3M=66.7；中位数按人头为 0.8 与 60
@@ -683,6 +691,7 @@ describe("Generic Supabase/PostgREST family cloud sync bridge", () => {
       byModel: [
         { modelName: "Gemini 4 Neon (XHigh)", modelId: "neon", conversationCount: 1, callCount: 4, inputTokens: totTok * 0.7, cacheReadTokens: 0, outputTokens: 8000, thinkingTokens: 0, responseTokens: 8000, totalTokens: Math.round(totTok * 0.8), cacheHitRate: 0.9, avgLatencyMs: 800, avgOutputTps: 65, avgStreamingTps: 100, estimatedCostUsd: 8, cacheSavedUsd: 1, shareOfTotalTokens: 0.8 },
         { modelName: "Gemini 4 Neon (High)", modelId: "neon", conversationCount: 1, callCount: 1, inputTokens: totTok * 0.2, cacheReadTokens: 0, outputTokens: 2000, thinkingTokens: 0, responseTokens: 2000, totalTokens: Math.round(totTok * 0.2), cacheHitRate: 0.8, avgLatencyMs: 700, avgOutputTps: 85, avgStreamingTps: 110, estimatedCostUsd: 2, cacheSavedUsd: 0.2, shareOfTotalTokens: 0.2 },
+        { modelName: "Orchestrator", modelId: "orchestrator", conversationCount: 1, callCount: 1, inputTokens: 1000, cacheReadTokens: 0, outputTokens: 500, thinkingTokens: 0, responseTokens: 500, totalTokens: 1500, cacheHitRate: 0.5, avgLatencyMs: 500, avgOutputTps: 40, avgStreamingTps: 60, estimatedCostUsd: 0.1, cacheSavedUsd: 0, shareOfTotalTokens: 0.01 },
       ],
       byWorkspace: [], conversations: [], availableWorkspaces: [], availableModels: [],
     });
@@ -719,25 +728,12 @@ describe("Generic Supabase/PostgREST family cloud sync bridge", () => {
     await new Promise<void>((resolve) => srv.listen(port, "127.0.0.1", () => resolve()));
     const base = `http://127.0.0.1:${port}`;
     try {
-      const r1 = await fetch(`${base}/api/family`);
-      const etag = r1.headers.get("etag");
-      expect(r1.status).toBe(200);
-      expect(etag).toBeTruthy();
-      const r304 = await fetch(`${base}/api/family`, { headers: { "If-None-Match": etag || "" } });
-      expect(r304.status).toBe(304);
-
-      await fetch(`${base}/api/family/cloud/config`, {
-        method: "PUT", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url: "https://demo.supabase.co", anonKey: "eyJhbGciOiJIUzI1NiJ9.demo-anon-key", authProvider: "sso", providerLabel: "SSO" }),
-      });
-      await fetch(`${base}/api/family/cloud/session`, {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ accessToken: "fake.jwt.tok", refreshToken: "ref-1" }),
-      });
-      await fetch(`${base}/api/family/cloud/arena`, {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ optIn: true, anonymous: false, alias: "本地旧名" }),
-      });
+      const r1 = await fetch(`${base}/api/family`), etag = r1.headers.get("etag");
+      expect([r1.status, Boolean(etag)]).toEqual([200, true]);
+      expect((await fetch(`${base}/api/family`, { headers: { "If-None-Match": etag || "" } })).status).toBe(304);
+      await fetch(`${base}/api/family/cloud/config`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url: "https://demo.supabase.co", anonKey: "eyJhbGciOiJIUzI1NiJ9.demo-anon-key", authProvider: "sso", providerLabel: "SSO" }) });
+      await fetch(`${base}/api/family/cloud/session`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ accessToken: "fake.jwt.tok", refreshToken: "ref-1" }) });
+      await fetch(`${base}/api/family/cloud/arena`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ optIn: true, anonymous: false, alias: "本地旧名" }) });
       expect(postCount).toBe(1);
 
       // 模拟在线上网页改花名并切匿名，且本地有新消耗；backgroundSync 应只 PATCH 指标并把云端花名回写本地

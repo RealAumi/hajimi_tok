@@ -5,7 +5,7 @@
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { useState } from "react";
-import { Check, Copy, PauseCircle, PlayCircle, RefreshCw, Sparkles, Users } from "lucide-react";
+import { Check, Copy, PauseCircle, PlayCircle, RefreshCw, SlidersHorizontal, Sparkles, Users } from "lucide-react";
 import type { OnlineFamilyDetail, OnlineFamilyGroup } from "@/arena/arenaApi";
 import { formatPercent, formatTokens, formatUsd } from "@/lib/format";
 import { Badge } from "@/components/ui/badge";
@@ -22,6 +22,7 @@ export interface ArenaFamilyTabProps {
   onRotateInvite: (groupId: string) => Promise<void>;
   onUpdateSeats: (groupId: string, seatCount: number) => Promise<void>;
   onMemberAction: (groupId: string, memberUid: string, action: "normal" | "pause") => Promise<void>;
+  onCalibrateRemaining: (groupId: string, remainingPct: number) => Promise<void>;
   onLeaveGroup: (groupId: string, deleteGroup: boolean) => Promise<void>;
 }
 
@@ -51,12 +52,15 @@ export function ArenaFamilyTab({
   onRotateInvite,
   onUpdateSeats,
   onMemberAction,
+  onCalibrateRemaining,
   onLeaveGroup,
 }: ArenaFamilyTabProps) {
   const [seats, setSeats] = useState(5);
   const [code, setCode] = useState("");
   const [copied, setCopied] = useState(false);
   const [confirmLeave, setConfirmLeave] = useState(false);
+  const [calOpen, setCalOpen] = useState(false);
+  const [calInput, setCalInput] = useState("");
 
   const handleCopy = async (text: string) => {
     try {
@@ -107,7 +111,7 @@ export function ArenaFamilyTab({
     );
   }
 
-  const { group, isOwner, officialRemainingPct, officialResetInHours, graceActive, members } = detail;
+  const { group, isOwner, officialRemainingPct, officialResetInHours, estimatedPoolCapUsd, graceActive, members } = detail;
   const resetHint = formatReset(officialResetInHours);
   const emptySeats = Math.max(0, group.seat_count - members.length);
 
@@ -123,7 +127,7 @@ export function ArenaFamilyTab({
             </Badge>
             {officialRemainingPct !== null && (
               <Badge variant="outline" className="h-5 font-mono text-[10.5px] tabular-nums">
-                7d 总池剩 {officialRemainingPct}%{resetHint ? ` · ${resetHint}` : ""}
+                7d 总池剩 {officialRemainingPct}%{estimatedPoolCapUsd ? ` · 推演满额 ≈ ${formatUsd(estimatedPoolCapUsd)}` : ""}{resetHint ? ` · ${resetHint}` : ""}
               </Badge>
             )}
             {graceActive && (
@@ -145,17 +149,97 @@ export function ArenaFamilyTab({
                 {groups.map((g) => (<option key={g.id} value={g.id}>{g.name}（{g.seat_count}人）</option>))}
               </select>
             )}
+            <Button
+              type="button"
+              variant={officialRemainingPct === null ? "default" : "outline"}
+              size="xs"
+              disabled={busy}
+              onClick={() => {
+                setCalInput(officialRemainingPct !== null ? String(officialRemainingPct) : "");
+                setCalOpen((v) => !v);
+              }}
+              className="h-7 gap-1 px-2 text-xs"
+            >
+              <SlidersHorizontal className="size-3" />
+              {officialRemainingPct === null ? "填余量推演额度" : "校准余量"}
+            </Button>
             <Button type="button" variant="outline" size="xs" onClick={() => void handleCopy(group.invite_code)} className="h-7 gap-1 font-mono text-xs">
               {copied ? <Check className="size-3 text-emerald-500" /> : <Copy className="size-3" />}
               {copied ? "已复制" : `邀请码 ${group.invite_code}`}
             </Button>
-            {isOwner && (
+            {calOpen && (
+          <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--theme-accent-border)] bg-[var(--theme-accent-soft)]/35 px-3 py-2 text-xs">
+            <span className="text-[var(--theme-text-secondary)]">主动上报当前总池剩余 %（全车共享，按等效美元动态推演满额）：</span>
+            <div className="flex items-center gap-1.5">
+              <Input
+                type="number"
+                min={0}
+                max={100}
+                step={0.1}
+                value={calInput}
+                onChange={(e) => setCalInput(e.target.value)}
+                placeholder="如 45"
+                className="h-7 w-24 font-mono text-xs"
+              />
+              <Button
+                type="button"
+                size="xs"
+                disabled={busy || calInput.trim() === "" || !Number.isFinite(Number(calInput)) || Number(calInput) < 0 || Number(calInput) > 100}
+                onClick={() => {
+                  const pct = Number(calInput);
+                  void onCalibrateRemaining(group.id, pct).then(() => setCalOpen(false));
+                }}
+                className="h-7 px-2.5 text-xs"
+              >
+                保存
+              </Button>
+              <Button type="button" variant="ghost" size="xs" onClick={() => setCalOpen(false)} className="h-7 text-xs">
+                取消
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {isOwner && (
               <Button type="button" variant="ghost" size="xs" disabled={busy} onClick={() => void onRotateInvite(group.id)} className="h-7 w-7 p-0 text-[var(--theme-text-muted)]" title="重置邀请码（旧码失效）">
                 <RefreshCw className={`size-3.5 ${busy ? "animate-spin" : ""}`} />
               </Button>
             )}
           </div>
         </div>
+
+        {calOpen && (
+          <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--theme-accent-border)] bg-[var(--theme-accent-soft)]/35 px-3 py-2 text-xs">
+            <span className="text-[var(--theme-text-secondary)]">主动上报当前总池剩余 %（全车共享，按等效美元动态推演满额）：</span>
+            <div className="flex items-center gap-1.5">
+              <Input
+                type="number"
+                min={0}
+                max={100}
+                step={0.1}
+                value={calInput}
+                onChange={(e) => setCalInput(e.target.value)}
+                placeholder="如 45"
+                className="h-7 w-24 font-mono text-xs"
+              />
+              <Button
+                type="button"
+                size="xs"
+                disabled={busy || calInput.trim() === "" || !Number.isFinite(Number(calInput)) || Number(calInput) < 0 || Number(calInput) > 100}
+                onClick={() => {
+                  const pct = Number(calInput);
+                  void onCalibrateRemaining(group.id, pct).then(() => setCalOpen(false));
+                }}
+                className="h-7 px-2.5 text-xs"
+              >
+                保存
+              </Button>
+              <Button type="button" variant="ghost" size="xs" onClick={() => setCalOpen(false)} className="h-7 text-xs">
+                取消
+              </Button>
+            </div>
+          </div>
+        )}
 
         {isOwner && (
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--theme-border)]/70 pt-2.5 text-xs">

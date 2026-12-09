@@ -28,6 +28,7 @@ export interface SupabaseFamilyLocalConfig {
   arenaAlias?: string;
   arenaAnonymous?: boolean;
   arenaUrl?: string;
+  familySourceId?: string;
 }
 
 export interface SupabaseFamilyBridgeOptions {
@@ -210,25 +211,27 @@ export function createSupabaseFamilyBridge(
 
   async function syncSelfUsage(cfg: SupabaseFamilyLocalConfig, groupId: string, force = false): Promise<void> {
     if (!cfg.userUid || (!force && Date.now() - lastSyncedAtMs < SYNC_THROTTLE_MS)) return;
-    const summary = provider.getSummary({ source: "all", cycle: "7d" as QuotaCycleMode, nodeLimit: 0 });
+    const targetSource = cfg.familySourceId && cfg.familySourceId !== "all" ? cfg.familySourceId : "all";
+    const summary = provider.getSummary({ source: targetSource, cycle: "7d" as QuotaCycleMode, nodeLimit: 0 });
     const lqEntries = Object.values(summary.liveQuota || {}).filter((x) => x && Number.isFinite(x.remainingPct));
     lqEntries.sort((a, b) => a.remainingPct - b.remainingPct);
     const live = lqEntries[0];
+    // 无 agy 实时快照时，兜底读取该源近 7 天内手工校准的剩余百分比，让全车自动推演总池额度
+    const calMap = !live ? provider.getCalibrations?.(targetSource === "all" ? undefined : targetSource) || {} : {};
+    const calEntries = Object.values(calMap).filter((c) => c && Number.isFinite(c.remainingPct) && Date.now() - Date.parse(c.calibratedAt || "") < 7 * 86_400_000);
+    calEntries.sort((a, b) => Date.parse(b.calibratedAt || "") - Date.parse(a.calibratedAt || ""));
+    const livePct = live ? Math.round(live.remainingPct * 10) / 10 : calEntries[0] ? Math.round(calEntries[0].remainingPct * 10) / 10 : null;
     const highCtx = (summary.conversations || []).filter((c) => (Number(c.peakContextUsed) || 0) >= HIGH_CONTEXT_THRESHOLD).length;
     const row = {
       group_id: groupId, user_uid: cfg.userUid, device_id: cfg.deviceId || sanitizeDeviceId(),
       cycle_key: "7d", pool_key: "all",
       cost_usd: Math.round((Number(summary.totals.estimatedCostUsd) || 0) * 10000) / 10000,
       today_cost_usd: Math.round((Number(summary.totals.todayEstimatedCostUsd) || 0) * 10000) / 10000,
-      total_tokens: Math.round(Number(summary.totals.totalTokens) || 0),
-      call_count: Math.round(Number(summary.totals.callCount) || 0),
-      cache_hit_rate: Math.round((Number(summary.totals.cacheHitRate) || 0) * 10000) / 10000,
-      high_context_calls: highCtx,
-      official_remaining_pct: live ? Math.round(live.remainingPct * 10) / 10 : null,
-      official_reset_time: live?.resetTime || null,
-      synced_at: new Date().toISOString(),
+      total_tokens: Math.round(Number(summary.totals.totalTokens) || 0), call_count: Math.round(Number(summary.totals.callCount) || 0),
+      cache_hit_rate: Math.round((Number(summary.totals.cacheHitRate) || 0) * 10000) / 10000, high_context_calls: highCtx,
+      official_remaining_pct: livePct, official_reset_time: live?.resetTime || null, synced_at: new Date().toISOString(),
     };
-    const sig = `${groupId}|${row.cost_usd}|${row.today_cost_usd}|${row.total_tokens}|${row.call_count}|${row.cache_hit_rate}|${row.high_context_calls}|${row.official_remaining_pct}|${row.official_reset_time}`;
+    const sig = `${groupId}|${targetSource}|${row.cost_usd}|${row.today_cost_usd}|${row.total_tokens}|${row.call_count}|${row.cache_hit_rate}|${row.high_context_calls}|${row.official_remaining_pct}|${row.official_reset_time}`;
     if (!force && sig === lastUsageSig) { lastSyncedAtMs = Date.now(); return; }
     const r = await pgFetch(cfg, "mitok_family_usage?on_conflict=group_id,user_uid,device_id,cycle_key,pool_key", {
       method: "POST", prefer: "resolution=merge-duplicates,return=minimal", body: row,
@@ -254,7 +257,7 @@ export function createSupabaseFamilyBridge(
     for (const row of byModel || []) {
       const t = Math.round(Number(row.totalTokens) || 0);
       const m = String(row.modelName || "").replace(/\s*\([^)]*\)\s*$/g, "").trim().slice(0, 64);
-      if (!m || t <= 0) continue;
+      if (!m || t <= 0 || m.toLowerCase() === "orchestrator") continue;
       const cur = map.get(m) || { t: 0, c: 0, n: 0, hw: 0, tpsW: 0, tpsDen: 0 };
       const tps = Number(row.avgOutputTps) || 0;
       cur.t += t; cur.c += Number(row.estimatedCostUsd) || 0; cur.n += Math.round(Number(row.callCount) || 0);
@@ -374,28 +377,19 @@ export function createSupabaseFamilyBridge(
     if (!cfg) {
       return { configured: false, loggedIn: false, url: "", authProvider: "", providerLabel: "云端账号", groups: [] };
     }
+    const availableSources = (provider.getSourceMetas?.() || []).map((s) => ({ id: s.id, label: s.label }));
     return {
-      configured: true,
-      loggedIn: Boolean(cfg.accessToken && cfg.userUid),
-      url: cfg.url,
-      authProvider: cfg.authProvider,
-      providerLabel: cfg.providerLabel,
-      userUid: cfg.userUid,
-      userLabel: cfg.userLabel,
-      activeGroupId: cfg.activeGroupId,
-      arenaOptIn: Boolean(cfg.arenaOptIn),
-      arenaAlias: cfg.arenaAlias || "",
-      arenaAnonymous: cfg.arenaAnonymous !== false,
-      arenaUrl: cfg.arenaUrl || "",
-      groups: [],
-      ...extras,
+      configured: true, loggedIn: Boolean(cfg.accessToken && cfg.userUid), url: cfg.url, authProvider: cfg.authProvider,
+      providerLabel: cfg.providerLabel, userUid: cfg.userUid, userLabel: cfg.userLabel, activeGroupId: cfg.activeGroupId,
+      arenaOptIn: Boolean(cfg.arenaOptIn), arenaAlias: cfg.arenaAlias || "", arenaAnonymous: cfg.arenaAnonymous !== false,
+      arenaUrl: cfg.arenaUrl || "", familySourceId: cfg.familySourceId || "all", availableSources, groups: [], ...extras,
     };
   }
 
   async function getDashboard(opts: { forceSync?: boolean; cycle?: string; model?: string } = {}): Promise<{ active: boolean; payload?: FamilyDashboardPayload; cloud: FamilyCloudState }> {
     const rawCfg = loadCfg();
     if (!rawCfg) return { active: false, cloud: buildCloudMeta(null) };
-    const dashKey = `${rawCfg.url}|${rawCfg.userUid || ""}|${rawCfg.activeGroupId || ""}|${rawCfg.arenaOptIn ? 1 : 0}|${rawCfg.arenaAlias || ""}|${rawCfg.arenaAnonymous !== false ? 1 : 0}`;
+    const dashKey = `${rawCfg.url}|${rawCfg.userUid || ""}|${rawCfg.activeGroupId || ""}|${rawCfg.familySourceId || "all"}|${rawCfg.arenaOptIn ? 1 : 0}|${rawCfg.arenaAlias || ""}|${rawCfg.arenaAnonymous !== false ? 1 : 0}`;
     if (!opts.forceSync && cachedDash && cachedDash.key === dashKey && Date.now() - cachedDash.at < 30_000) {
       return cachedDash.res;
     }
@@ -456,8 +450,9 @@ export function createSupabaseFamilyBridge(
     for (const u of usageRows) {
       const ts = Date.parse(u.synced_at || "") || 0;
       if (u.official_remaining_pct !== null && Number.isFinite(Number(u.official_remaining_pct)) && nowMs - ts < 7 * 86_400_000) {
-        if (!bestLive || ts > bestLive.ts) {
-          bestLive = { pct: Number(u.official_remaining_pct), reset: String(u.official_reset_time || ""), ts };
+        if (!bestLive || ts >= bestLive.ts) {
+          const prevReset: string = bestLive ? bestLive.reset : "";
+          bestLive = { pct: Number(u.official_remaining_pct), reset: String(u.official_reset_time || prevReset), ts };
         }
       }
       const cur = usageByUid.get(u.user_uid) || { costUsd: 0, todayCostUsd: 0, totalTokens: 0, callCount: 0, weightedHit: 0, highCtx: 0, devices: new Set<string>(), lastSeenMs: 0 };
@@ -555,6 +550,9 @@ export function createSupabaseFamilyBridge(
     let latestUsageMs = 0;
     for (const u of usageByUid.values()) if (u.lastSeenMs > latestUsageMs) latestUsageMs = u.lastSeenMs;
     const poolSyncedAt = latestUsageMs > 0 ? new Date(latestUsageMs).toISOString() : "";
+    const estimatedPoolCapUsd = officialPoolUsedPct !== null && officialPoolUsedPct >= 5 && reportedTotalCostUsd > 0
+      ? Math.round(reportedTotalCostUsd / (officialPoolUsedPct / 100))
+      : null;
     const payload: FamilyDashboardPayload = {
       mode: "local", configured: true, canManage: isOwner, cloud,
       config: {
@@ -568,13 +566,15 @@ export function createSupabaseFamilyBridge(
         cycle: "7d", model: opts.model || "",
         reportedTotalCostUsd: Math.round(reportedTotalCostUsd * 10000) / 10000, reportedTotalTokens, reportedCallCount,
         officialRemainingPct, officialResetTime, officialResetInHours,
-        estimatedPoolCapUsd: null, capSource: "none", impliedPoolUsedUsd: null, unattributedCostUsd: null, unattributedPct: null,
+        estimatedPoolCapUsd, capSource: estimatedPoolCapUsd !== null ? "official" : "none",
+        impliedPoolUsedUsd: estimatedPoolCapUsd !== null && officialPoolUsedPct !== null ? Math.round(estimatedPoolCapUsd * (officialPoolUsedPct / 100)) : null,
+        unattributedCostUsd: null, unattributedPct: null,
         graceActive, memberCount: activeGroup.seat_count, activeMemberCount: members.length, syncedAt: poolSyncedAt,
       },
       members,
     };
     const out = { active: true, payload, cloud };
-    cachedDash = { at: Date.now(), key: `${cfg.url}|${cfg.userUid || ""}|${cfg.activeGroupId || ""}|${cfg.arenaOptIn ? 1 : 0}|${cfg.arenaAlias || ""}|${cfg.arenaAnonymous !== false ? 1 : 0}`, res: out };
+    cachedDash = { at: Date.now(), key: `${cfg.url}|${cfg.userUid || ""}|${cfg.activeGroupId || ""}|${cfg.familySourceId || "all"}|${cfg.arenaOptIn ? 1 : 0}|${cfg.arenaAlias || ""}|${cfg.arenaAnonymous !== false ? 1 : 0}`, res: out };
     return out;
   }
 
@@ -716,28 +716,37 @@ export function createSupabaseFamilyBridge(
       const ownerName = String(body.displayName || cfg.userLabel || "车主").trim().slice(0, 32);
       const r = await pgFetch(cfg, "rpc/mitok_create_family_group", { method: "POST", body: { p_name: name, p_seat_count: seatCount, p_owner_name: ownerName } });
       if (!r.ok) { replyJson(r.status, { error: r.error || "创建失败" }); return true; }
-      const created = r.data as { id?: string };
-      if (created?.id) { cfg.activeGroupId = created.id; saveCfg(cfg); }
+      const created = r.data as { id?: string }; if (created?.id) { cfg.activeGroupId = created.id; saveCfg(cfg); }
       return replyDash(true);
     }
-
     if (pathname === "/api/family/cloud/join" && req.method === "POST") {
-      const body = await readJsonBody(req, 8192);
-      const inviteCode = String(body.inviteCode || "").trim().toUpperCase();
+      const body = await readJsonBody(req, 8192), inviteCode = String(body.inviteCode || "").trim().toUpperCase();
       if (!inviteCode) { replyJson(400, { error: "请输入 8 位邀请码" }); return true; }
-      const displayName = String(body.displayName || cfg.userLabel || "成员").trim().slice(0, 32);
-      const r = await pgFetch(cfg, "rpc/mitok_join_family_group", { method: "POST", body: { p_invite_code: inviteCode, p_display_name: displayName } });
+      const r = await pgFetch(cfg, "rpc/mitok_join_family_group", { method: "POST", body: { p_invite_code: inviteCode, p_display_name: String(body.displayName || cfg.userLabel || "成员").trim().slice(0, 32) } });
       if (!r.ok) { replyJson(r.status, { error: r.error || "加入失败" }); return true; }
-      const joined = r.data as { id?: string };
-      if (joined?.id) { cfg.activeGroupId = joined.id; saveCfg(cfg); }
+      const joined = r.data as { id?: string }; if (joined?.id) { cfg.activeGroupId = joined.id; saveCfg(cfg); }
       return replyDash(true);
     }
 
     if (pathname === "/api/family/cloud/select" && req.method === "POST") {
-      const body = await readJsonBody(req, 4096);
-      cfg.activeGroupId = String(body.groupId || "").trim() || undefined;
-      saveCfg(cfg);
-      return replyDash(true);
+      const body = await readJsonBody(req, 4096); cfg.activeGroupId = String(body.groupId || "").trim() || undefined;
+      saveCfg(cfg); return replyDash(true);
+    }
+    if (pathname === "/api/family/cloud/source" && req.method === "POST") {
+      const nextSrc = String((await readJsonBody(req, 4096)).sourceId || "").trim();
+      cfg.familySourceId = nextSrc && nextSrc !== "all" ? nextSrc : undefined;
+      saveCfg(cfg); lastUsageSig = ""; lastSyncedAtMs = 0; return replyDash(true);
+    }
+    if (pathname === "/api/family/cloud/calibrate" && req.method === "POST") {
+      if (!cfg.activeGroupId) { replyJson(400, { error: "未选中家庭组" }); return true; }
+      const pct = Number((await readJsonBody(req, 4096)).remainingPct);
+      if (!Number.isFinite(pct) || pct < 0 || pct > 100) { replyJson(400, { error: "剩余百分比需在 0 ~ 100 之间" }); return true; }
+      const r = await pgFetch(cfg, "mitok_family_usage?on_conflict=group_id,user_uid,device_id,cycle_key,pool_key", {
+        method: "POST", prefer: "resolution=merge-duplicates,return=minimal",
+        body: { group_id: cfg.activeGroupId, user_uid: cfg.userUid, device_id: "manual-cal", cycle_key: "7d", pool_key: "all", cost_usd: 0, today_cost_usd: 0, total_tokens: 0, call_count: 0, cache_hit_rate: 0, high_context_calls: 0, official_remaining_pct: Math.round(pct * 10) / 10, official_reset_time: null, synced_at: new Date().toISOString() },
+      });
+      if (!r.ok) { replyJson(r.status, { error: r.error || "上报余量失败" }); return true; }
+      return replyDash(false);
     }
     if (pathname === "/api/family/cloud/rotate-invite" && req.method === "POST") {
       if (!cfg.activeGroupId) { replyJson(400, { error: "未选中家庭组" }); return true; }
@@ -747,51 +756,41 @@ export function createSupabaseFamilyBridge(
     }
     if (pathname === "/api/family/cloud/seats" && req.method === "POST") {
       if (!cfg.activeGroupId) { replyJson(400, { error: "未选中家庭组" }); return true; }
-      const body = await readJsonBody(req, 4096);
-      const seatCount = Math.max(2, Math.min(32, Math.round(Number(body.seatCount) || 5)));
+      const seatCount = Math.max(2, Math.min(32, Math.round(Number((await readJsonBody(req, 4096)).seatCount) || 5)));
       const r = await pgFetch(cfg, `mitok_family_groups?id=eq.${encodeURIComponent(cfg.activeGroupId)}`, { method: "PATCH", prefer: "return=minimal", body: { seat_count: seatCount, updated_at: new Date().toISOString() } });
       if (!r.ok) { replyJson(r.status, { error: r.error || "更新人数失败" }); return true; }
       return replyDash();
     }
     if (pathname === "/api/family/cloud/leave" && req.method === "POST") {
       if (!cfg.activeGroupId) { replyJson(400, { error: "未选中家庭组" }); return true; }
-      const body = await readJsonBody(req, 4096);
-      const r = body.deleteGroup
-        ? await pgFetch(cfg, `mitok_family_groups?id=eq.${encodeURIComponent(cfg.activeGroupId)}`, { method: "DELETE" })
-        : await pgFetch(cfg, `mitok_family_members?group_id=eq.${encodeURIComponent(cfg.activeGroupId)}&user_uid=eq.${encodeURIComponent(cfg.userUid)}`, { method: "DELETE" });
+      const del = Boolean((await readJsonBody(req, 4096)).deleteGroup);
+      const r = await pgFetch(cfg, del ? `mitok_family_groups?id=eq.${encodeURIComponent(cfg.activeGroupId)}` : `mitok_family_members?group_id=eq.${encodeURIComponent(cfg.activeGroupId)}&user_uid=eq.${encodeURIComponent(cfg.userUid)}`, { method: "DELETE" });
       if (!r.ok) { replyJson(r.status, { error: r.error || "操作失败" }); return true; }
       cfg.activeGroupId = undefined; saveCfg(cfg); clearCloudBudgetSnapshot();
-      lastSyncedAtMs = 0; lastUsageSig = ""; lastBudgetSig = ""; lastEmptyGroupsAt = 0;
-      return replyDash();
+      lastSyncedAtMs = 0; lastUsageSig = ""; lastBudgetSig = ""; lastEmptyGroupsAt = 0; return replyDash();
     }
     const mAct = pathname.match(/^\/api\/family\/cloud\/members\/([^/]+)\/action$/);
     if (mAct && req.method === "POST") {
       if (!cfg.activeGroupId) { replyJson(400, { error: "未选中家庭组" }); return true; }
-      const targetUid = decodeURIComponent(mAct[1]);
-      const body = await readJsonBody(req, 4096);
-      const patch: Record<string, unknown> = {};
+      const body = await readJsonBody(req, 4096), patch: Record<string, unknown> = {};
       if (body.action === "pause" || body.action === "warn" || body.action === "normal") patch.action = body.action;
       if (body.weight !== undefined && Number(body.weight) > 0) patch.weight = Math.round(Number(body.weight) * 100) / 100;
       if (Object.keys(patch).length === 0) { replyJson(400, { error: "无有效更新字段" }); return true; }
-      const r = await pgFetch(cfg, `mitok_family_members?group_id=eq.${encodeURIComponent(cfg.activeGroupId)}&user_uid=eq.${encodeURIComponent(targetUid)}`, { method: "PATCH", prefer: "return=minimal", body: patch });
+      const r = await pgFetch(cfg, `mitok_family_members?group_id=eq.${encodeURIComponent(cfg.activeGroupId)}&user_uid=eq.${encodeURIComponent(decodeURIComponent(mAct[1]))}`, { method: "PATCH", prefer: "return=minimal", body: patch });
       if (!r.ok) { replyJson(r.status, { error: r.error || "更新失败" }); return true; }
       return replyDash();
     }
-
-    replyJson(404, { error: "Cloud family endpoint not found" });
-    return true;
+    replyJson(404, { error: "Cloud family endpoint not found" }); return true;
   }
 
   /** 守护进程后台自主低频同步（未开浏览器也能保持榜单/家庭车与 Hook 预算新鲜，无变化时零网络请求） */
   async function backgroundSync(): Promise<void> {
     const rawCfg = loadCfg();
-    if (!rawCfg || !rawCfg.accessToken || !rawCfg.userUid) return;
-    if (!rawCfg.arenaOptIn && !rawCfg.activeGroupId) return;
+    if (!rawCfg || !rawCfg.accessToken || !rawCfg.userUid || (!rawCfg.arenaOptIn && !rawCfg.activeGroupId)) return;
     const cfg = await ensureAccessToken(rawCfg);
     if (!cfg || !cfg.userUid) return;
     if (cfg.arenaOptIn) await syncArenaEntry(cfg, false, "auto");
     if (cfg.activeGroupId) await syncSelfUsage(cfg, cfg.activeGroupId, false);
   }
-
   return { getDashboard, backgroundSync, handleCloudHttpRoute };
 }

@@ -230,6 +230,8 @@ export interface OnlineFamilyDetail {
   isOwner: boolean;
   officialRemainingPct: number | null;
   officialResetInHours: number | null;
+  reportedTotalCostUsd: number;
+  estimatedPoolCapUsd: number | null;
   graceActive: boolean;
   members: OnlineFamilyMember[];
 }
@@ -454,7 +456,7 @@ function normalizeArenaModels(raw: unknown): ArenaModelStat[] {
     const obj = item as Partial<ArenaModelStat>;
     const m = String(obj.m || "").replace(/\s*\([^)]*\)\s*$/g, "").trim();
     const t = Math.max(0, Number(obj.t) || 0);
-    if (!m || t <= 0) continue;
+    if (!m || t <= 0 || m.toLowerCase() === "orchestrator" || m.toLowerCase() === "unknown model") continue;
     const cur = merged.get(m) || { t: 0, c: 0, n: 0, hw: 0, tpsW: 0, tpsDen: 0 };
     const h = Math.max(0, Math.min(1, Number(obj.h) || 0));
     const tps = Math.max(0, Number(obj.tps) || 0);
@@ -623,7 +625,10 @@ export async function fetchOnlineFamilyDetail(
   for (const u of usageRows || []) {
     const ts = Date.parse(u.synced_at || "") || 0;
     if (u.official_remaining_pct !== null && Number.isFinite(Number(u.official_remaining_pct)) && nowMs - ts < 7 * 86_400_000) {
-      if (!bestLive || ts > bestLive.ts) bestLive = { pct: Number(u.official_remaining_pct), reset: String(u.official_reset_time || ""), ts };
+      if (!bestLive || ts >= bestLive.ts) {
+        const prevReset: string = bestLive ? bestLive.reset : "";
+        bestLive = { pct: Number(u.official_remaining_pct), reset: String(u.official_reset_time || prevReset), ts };
+      }
     }
     const cur = usageByUid.get(u.user_uid) || { costUsd: 0, totalTokens: 0, weightedHit: 0, lastSeenMs: 0 };
     const tok = Number(u.total_tokens) || 0;
@@ -643,6 +648,10 @@ export async function fetchOnlineFamilyDetail(
   const list = memberRows || [];
   const totalWeight = list.reduce((a, m) => a + (Number(m.weight) > 0 ? Number(m.weight) : 1), 0) + Math.max(0, group.seat_count - list.length) || 1;
   const reportedTotalCost = list.reduce((s, m) => s + (usageByUid.get(m.user_uid)?.costUsd || 0), 0);
+  const estimatedPoolCapUsd =
+    officialPoolUsedPct !== null && officialPoolUsedPct >= 5 && reportedTotalCost > 0
+      ? Math.round(reportedTotalCost / (officialPoolUsedPct / 100))
+      : null;
 
   const members: OnlineFamilyMember[] = list.map((m) => {
     const u = usageByUid.get(m.user_uid);
@@ -677,5 +686,44 @@ export async function fetchOnlineFamilyDetail(
   });
   members.sort((a, b) => b.costUsd - a.costUsd || a.label.localeCompare(b.label));
 
-  return { group, isOwner: group.owner_uid === session.userUid, officialRemainingPct, officialResetInHours, graceActive, members };
+  return {
+    group,
+    isOwner: group.owner_uid === session.userUid,
+    officialRemainingPct,
+    officialResetInHours,
+    reportedTotalCostUsd: Math.round(reportedTotalCost * 10000) / 10000,
+    estimatedPoolCapUsd,
+    graceActive,
+    members,
+  };
+}
+
+/** 家庭车任意成员主动上报当前总池剩余百分比（独立 device_id="manual-cal"，零成本干扰，全车即时反推满额） */
+export async function submitOnlineFamilyCalibration(
+  cfg: ArenaClientConfig,
+  session: ArenaSession,
+  groupId: string,
+  remainingPct: number
+): Promise<void> {
+  const pct = Math.max(0, Math.min(100, Math.round(remainingPct * 10) / 10));
+  await pgCall(cfg, session, "mitok_family_usage?on_conflict=group_id,user_uid,device_id,cycle_key,pool_key", {
+    method: "POST",
+    prefer: "resolution=merge-duplicates,return=minimal",
+    body: {
+      group_id: groupId,
+      user_uid: session.userUid,
+      device_id: "manual-cal",
+      cycle_key: "7d",
+      pool_key: "all",
+      cost_usd: 0,
+      today_cost_usd: 0,
+      total_tokens: 0,
+      call_count: 0,
+      cache_hit_rate: 0,
+      high_context_calls: 0,
+      official_remaining_pct: pct,
+      official_reset_time: null,
+      synced_at: new Date().toISOString(),
+    },
+  });
 }
