@@ -104,6 +104,7 @@ describe("scripts/remote-push.mjs hardening", () => {
         prev: Record<string, unknown> | null,
         next: Record<string, unknown>
       ) => { fields?: Record<string, unknown> } | null;
+      sanitizeRemoteSource: (src: Record<string, unknown>) => Record<string, unknown>;
     };
 
     expect(mod.parseFiniteInt("60s", 60_000, 15_000)).toBe(60_000);
@@ -125,6 +126,43 @@ describe("scripts/remote-push.mjs hardening", () => {
     const delta = mod.buildViewDelta(prevView, nextView);
     expect(delta?.fields).toEqual({ liveQuota: null });
     expect(JSON.parse(JSON.stringify(delta))).toEqual({ fields: { liveQuota: null } });
+
+    const sanitized = mod.sanitizeRemoteSource({
+      id: "t3:a",
+      label: "T3 (41afae33)",
+      dataDir: "/Users/secret/.t3/providers/antigravity/41afae33/antigravity-acp",
+      accountKey: "abcdef0123456789",
+      accountEmail: "alice@example.com",
+    });
+    expect(sanitized).toEqual({
+      id: "t3:a",
+      label: "T3 (41afae33)",
+      dataDir: "",
+      accountKey: "abcdef0123456789",
+    });
+    expect("accountEmail" in sanitized).toBe(false);
+
+    // T3 孤儿目录无 acp 日志时，能从 antigravity-cli 日志或状态目录 live-quota.json 补全完整邮箱
+    const t3Tmp = mkTmp("mitok-t3-email-fallback-");
+    const t3Root = path.join(t3Tmp, ".t3", "userdata");
+    const stateRoot = path.join(t3Tmp, ".hamiji-sta");
+    const hashCli = "41afae3300000000000000000000000000000000000000000000000000000000";
+    const hashLive = "66e6f76400000000000000000000000000000000000000000000000000000000";
+    fs.mkdirSync(path.join(t3Root, "providers", "antigravity", hashCli, "antigravity-acp"), { recursive: true });
+    fs.mkdirSync(path.join(t3Root, "providers", "antigravity", hashCli, "antigravity-cli", "log"), { recursive: true });
+    fs.writeFileSync(
+      path.join(t3Root, "providers", "antigravity", hashCli, "antigravity-cli", "log", "cli-20261209_100000.log"),
+      "Using file-based token storage\napplyAuthResult: email=cli.user@example.com, authMethod=consumer\n"
+    );
+    fs.mkdirSync(path.join(t3Root, "providers", "antigravity", hashLive, "antigravity-acp"), { recursive: true });
+    fs.mkdirSync(path.join(stateRoot, "sources", "t3_66e6f764"), { recursive: true });
+    fs.writeFileSync(
+      path.join(stateRoot, "sources", "t3_66e6f764", "live-quota.json"),
+      JSON.stringify({ updatedAt: new Date().toISOString(), accountEmail: "live.user@example.com", pools: {} })
+    );
+    const discovered = discoverLocalDataSources({ homeDir: t3Tmp, t3UserdataDir: t3Root, stateRootDir: stateRoot });
+    expect(discovered.find((s) => s.id === "t3:41afae33")?.accountEmail).toBe("cli.user@example.com");
+    expect(discovered.find((s) => s.id === "t3:66e6f764")?.accountEmail).toBe("live.user@example.com");
   });
 });
 

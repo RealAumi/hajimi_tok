@@ -324,7 +324,12 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
                     ) : (
                       <Monitor className="size-3.5 shrink-0 text-[var(--theme-text-muted)]" />
                     )}
-                    <span className="max-w-[116px] truncate sm:max-w-[150px]">{src.label}</span>
+                    <span className="max-w-[132px] truncate sm:max-w-none">{src.label}</span>
+                    {src.accountEmail && !src.label.toLowerCase().includes(src.accountEmail.toLowerCase()) && (
+                      <span className="max-w-[168px] truncate font-mono text-[10.5px] font-normal text-[var(--theme-text-muted)] sm:max-w-none">
+                        {src.accountEmail}
+                      </span>
+                    )}
                     <span className="hidden rounded bg-[var(--theme-surface-elevated)] px-1 py-0.5 font-mono text-[9.5px] leading-none text-[var(--theme-text-muted)] sm:inline">
                       {kindLabel}
                     </span>
@@ -351,6 +356,9 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
                   <span>{src.label}</span>
                   <span className="font-mono text-[10px] opacity-75">{kindLabel}</span>
                 </div>
+                {src.accountEmail && !src.label.toLowerCase().includes(src.accountEmail.toLowerCase()) && (
+                  <div className="font-mono text-[10.5px] opacity-85">{src.accountEmail}</div>
+                )}
                 <div className="font-mono">
                   {formatUsd(src.estimatedCostUsd)} · {formatTokens(src.totalTokens)} · 今日{" "}
                   {formatUsd(src.todayEstimatedCostUsd)}

@@ -323,13 +323,24 @@ export function FamilyCloudPanel({ cloud, data, busy, onCall, onClose }: FamilyC
           <select
             disabled={busy}
             value={cloud.familySourceId || "all"}
+            title={(() => {
+              const hit = (cloud.availableSources || []).find((s) => s.id === (cloud.familySourceId || "all"));
+              if (!hit) return "全部账号（汇总）";
+              return hit.accountEmail && !hit.label.toLowerCase().includes(hit.accountEmail.toLowerCase())
+                ? `${hit.label} · ${hit.accountEmail}`
+                : hit.label;
+            })()}
             onChange={(e) => void onCall("/api/family/cloud/source", { sourceId: e.target.value }, "已切换家庭车上报账号并重新同步。")}
-            className="h-7 max-w-[180px] rounded-md border border-[var(--theme-border)] bg-[var(--theme-surface)] px-2 text-xs text-[var(--theme-text)]"
+            className="h-7 max-w-full rounded-md border border-[var(--theme-border)] bg-[var(--theme-surface)] px-2 text-xs text-[var(--theme-text)] sm:max-w-[260px]"
             aria-label="选择家庭车统计账号"
           >
             <option value="all">全部账号（汇总）</option>
             {(cloud.availableSources || []).map((s) => (
-              <option key={s.id} value={s.id}>{s.label}</option>
+              <option key={s.id} value={s.id}>
+                {s.accountEmail && !s.label.toLowerCase().includes(s.accountEmail.toLowerCase())
+                  ? `${s.label} · ${s.accountEmail}`
+                  : s.label}
+              </option>
             ))}
           </select>
         </div>

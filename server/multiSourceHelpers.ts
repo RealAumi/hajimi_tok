@@ -326,6 +326,7 @@ export function buildSourceInfo(
     cacheHitRate: summary.totals.cacheHitRate,
     lastActiveAt,
     ...(accountKey ? { accountKey } : {}),
+    ...(meta.accountEmail ? { accountEmail: meta.accountEmail } : {}),
     ...(meta.mergedKinds && meta.mergedKinds.length > 1 ? { mergedKinds: meta.mergedKinds } : {}),
     ...(weeklyQuota ? { weeklyQuota } : {}),
   };

@@ -315,6 +315,7 @@ export interface DataSourceInfo {
   cacheHitRate: number; // 当前筛选条件下缓存命中率（0 ~ 1）
   lastActiveAt: string; // 最近活跃时间 ISO-8601
   accountKey?: string; // 匿名 16 位邮箱单向哈希（供跨机同账号自动归并，不暴露明文邮箱）
+  accountEmail?: string; // 仅本机看板展示用的完整账号邮箱（推送远端镜像与跨机账本前自动剥离）
   mergedKinds?: DataSourceKind[]; // 若按 Google 账号自动合并了多端目录（如 T3 + 原生），列出所含端类型
   weeklyQuota?: {
     gemini?: SourcePoolQuotaBadge; // Gemini 池当前 7d 周剩余摘要
@@ -423,7 +424,7 @@ export interface TelemetryProvider {
   getConversationDetail(conversationId: string, source?: string, includeGroup?: boolean): ConversationDetail | null;
   getHealth(source?: string): DataSourceHealth;
   getSources?(): DataSourceInfo[];
-  getSourceMetas?(): Array<Pick<DataSourceInfo, "id" | "label" | "kind" | "dataDir">>;
+  getSourceMetas?(): Array<Pick<DataSourceInfo, "id" | "label" | "kind" | "dataDir" | "accountEmail">>;
   getResets?(source?: string): QuotaResetEvent[];
   addReset?(
     input: { timestamp: string; pool: "all" | "gemini" | "claude"; note?: string },
@@ -542,7 +543,7 @@ export interface FamilyCloudState {
   arenaAnonymous?: boolean; // 是否以匿名花名身份展示在榜单竞技台
   arenaUrl?: string; // 可选：统一线上竞技台与家庭车看板网址
   familySourceId?: string; // 家庭车上报绑定的本机单账号源 ID（留空或 "all" 表示全部账号；榜单始终统计全部）
-  availableSources?: Array<{ id: string; label: string }>; // 本机发现的本地数据源列表（多账号时供家庭车单独绑定）
+  availableSources?: Array<{ id: string; label: string; accountEmail?: string }>; // 本机发现的本地数据源列表（多账号时供家庭车单独绑定，本机侧附带完整邮箱便于识别）
   error?: string; // 最近一次云端请求错误提示
   groups: Array<{ id: string; name: string; seatCount: number; inviteCode: string; isOwner: boolean }>;
 }

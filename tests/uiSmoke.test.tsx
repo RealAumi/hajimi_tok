@@ -28,6 +28,7 @@ import { ConversationExplorer } from "@/components/ConversationExplorer";
 import { DailyUsageCard } from "@/components/DailyUsageCard";
 import { KpiCards } from "@/components/KpiCards";
 import { ModelCallChart } from "@/components/ModelCallChart";
+import { FamilyCloudPanel } from "@/components/FamilyCloudPanel";
 import { SourceSwitcherBar } from "@/components/SourceSwitcherBar";
 import { ThemeSwitcher } from "@/components/ThemeSwitcher";
 import { computeArenaBoard, type ArenaRawEntry } from "@/arena/arenaApi";
@@ -733,5 +734,58 @@ describe("core UI components SSR smoke render", () => {
     expect(resolveCallNodeCacheMeta([smallPrev, smallDiluted], [smallDiluted])[0].kind).toBe("normal");
     expect(resolveCallNodeCacheMeta([smallDiluted], [smallDiluted])[0].kind).toBe("normal");
     expect(resolveCallNodeCacheMeta([realShortMiss], [realShortMiss])[0]).toEqual({ kind: "miss", gapMs: 17_000, ttlStatus: "short-miss" });
+  });
+
+  it("renders full accountEmail in SourceSwitcherBar and FamilyCloudPanel source selector without duplicating email", () => {
+    const baseSrc = {
+      dataDir: "", exists: true, conversationCount: 1, callCount: 2, totalTokens: 1000,
+      todayTotalTokens: 0, todayEstimatedCostUsd: 0, estimatedCostUsd: 1, cacheHitRate: 0.9, lastActiveAt: "",
+    };
+    const switcherHtml = renderToStaticMarkup(
+      <TooltipProvider>
+        <SourceSwitcherBar
+          sources={[
+            { ...baseSrc, id: "t3:41afae33", label: "T3 (41afae33)", kind: "t3", accountEmail: "alice@example.com" },
+            { ...baseSrc, id: "native", label: "原生 Antigravity", kind: "native", accountEmail: "bob@example.com" },
+          ]}
+          activeSource="all"
+          onSelectSource={() => {}}
+        />
+      </TooltipProvider>
+    );
+    expect(switcherHtml).toContain("alice@example.com");
+    expect(switcherHtml).toContain("bob@example.com");
+
+    const familyHtml = renderToStaticMarkup(
+      <FamilyCloudPanel
+        cloud={{
+          configured: true, loggedIn: true, url: "https://example.supabase.co", authProvider: "google",
+          providerLabel: "Google", userUid: "u1", userLabel: "Alice", activeGroupId: "g1", isGroupOwner: true,
+          familySourceId: "t3:41afae33",
+          availableSources: [
+            { id: "t3:41afae33", label: "T3 (41afae33)", accountEmail: "alice@example.com" },
+            { id: "t3:dup", label: "bob@example.com", accountEmail: "bob@example.com" },
+          ],
+          groups: [{ id: "g1", name: "拼车群", seatCount: 2, inviteCode: "ABCD1234", isOwner: true }],
+        }}
+        data={{
+          mode: "local", configured: true, canManage: true,
+          config: { enabled: true, rules: { poolName: "拼车群", warnPct: 80, limitPct: 100, graceHoursBeforeReset: 24, graceMinPoolRemainingPct: 40 }, members: [] },
+          pool: {
+            cycle: "7d", model: "all", reportedTotalCostUsd: 10, reportedTotalTokens: 1000, reportedCallCount: 2,
+            officialRemainingPct: 50, officialResetTime: "", officialResetInHours: 48, estimatedPoolCapUsd: 20,
+            capSource: "official", impliedPoolUsedUsd: 10, unattributedCostUsd: 0, unattributedPct: 0,
+            graceActive: false, memberCount: 2, activeMemberCount: 1, syncedAt: "",
+          },
+          members: [],
+        }}
+        busy={false}
+        onCall={async () => {}}
+        onClose={() => {}}
+      />
+    );
+    expect(familyHtml).toContain("T3 (41afae33) · alice@example.com");
+    expect(familyHtml).toContain(">bob@example.com</option>");
+    expect(familyHtml).not.toContain("bob@example.com · bob@example.com");
   });
 });

@@ -411,10 +411,17 @@ async function pullPeerLedgersToLocal(forceFull = false) {
   }
 }
 
+/** 剥离本机路径与明文邮箱，确保远端看板镜像不落盘账号隐私 */
+export function sanitizeRemoteSource(src) {
+  if (!src || typeof src !== "object") return src;
+  const { accountEmail: _email, ...rest } = src;
+  return { ...rest, dataDir: "" };
+}
+
 async function fetchCurrentLocalState(includeHistorical) {
   const srcResp = await fetchLocalJson("/api/sources");
   const rawSources = Array.isArray(srcResp.sources) ? srcResp.sources : [];
-  const sources = rawSources.map((s) => ({ ...s, dataDir: "" }));
+  const sources = rawSources.map(sanitizeRemoteSource);
   const sourceIds = rawSources.length > 1 ? ["all", ...rawSources.map((s) => s.id)] : ["all"];
 
   const resets = {};
@@ -428,7 +435,7 @@ async function fetchCurrentLocalState(includeHistorical) {
     if (!Array.isArray(raw?.sources)) return;
     const key = sid === "all" ? `${cyc}|${mod}` : `single|${cyc}|${mod}`;
     if (sid !== "all" && sourcesByFilter[key]) return;
-    sourcesByFilter[key] = raw.sources.map((s) => ({ ...s, dataDir: "" }));
+    sourcesByFilter[key] = raw.sources.map(sanitizeRemoteSource);
   };
 
   for (const sid of sourceIds) {

@@ -21,7 +21,7 @@ export interface DiscoveredDataSource {
   stateDir?: string; // 该数据源独立状态目录（用于隔离周校准与重置记录）
   legacyStateDir?: string; // 升级前旧 slug 唯一对应的遗留状态目录（仅无碰撞时提供，供非破坏继承）
   liveQuotaPath?: string; // 明确绑定的官方 live-quota.json 路径（仅绑给与 agy 钥匙串同账号的源，绝不串号）
-  accountEmail?: string; // 内部归并用的小写账号邮箱（仅服务端本地匹配，不暴露前端）
+  accountEmail?: string; // 本机归并与本地看板展示用的小写账号邮箱（推送远端镜像与跨机账本前自动剥离）
   mergedKinds?: DataSourceKind[]; // 归并包含的客户端类型列表（如 ["t3", "native"]）
 }
 
@@ -309,7 +309,7 @@ export function discoverLocalDataSources(
         const instanceKey = meta?.instanceKey || ent.name.slice(0, 8);
         const id = `t3:${instanceKey}`;
         const label = meta?.label || `T3 (${ent.name.slice(0, 8)})`;
-        const accountEmail = detectAccountEmailFromLogs([acpDir]);
+        const profileDir = path.join(t3ProvidersDir, ent.name);
         const rawSlug = sanitizeSourceSlug(id);
         const lowerRawSlug = rawSlug.toLowerCase();
         rawSlugCounts.set(lowerRawSlug, (rawSlugCounts.get(lowerRawSlug) ?? 0) + 1);
@@ -318,8 +318,7 @@ export function discoverLocalDataSources(
           id,
           label,
           acpDir,
-          profileDir: path.join(t3ProvidersDir, ent.name),
-          accountEmail,
+          profileDir,
           rawSlug,
           lowerRawSlug,
         });
@@ -344,15 +343,20 @@ export function discoverLocalDataSources(
             );
           }
         }
+        const stateDir = path.join(stateRoot, "sources", finalSlug);
+        const accountEmail =
+          detectAccountEmailFromLogs([c.acpDir, path.join(c.profileDir, "antigravity-cli")]) ??
+          readLiveQuotaAccountEmail(path.join(stateDir, "live-quota.json")) ??
+          (legacyStateDir ? readLiveQuotaAccountEmail(path.join(legacyStateDir, "live-quota.json")) : undefined);
         results.push({
           id: c.id,
           label: c.label,
           kind: "t3",
           dataDir: c.acpDir,
           profileDir: c.profileDir,
-          stateDir: path.join(stateRoot, "sources", finalSlug),
+          stateDir,
           ...(legacyStateDir ? { legacyStateDir } : {}),
-          ...(c.accountEmail ? { accountEmail: c.accountEmail } : {}),
+          ...(accountEmail ? { accountEmail } : {}),
         });
       }
     } catch {

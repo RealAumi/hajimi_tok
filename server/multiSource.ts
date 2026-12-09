@@ -173,7 +173,7 @@ export function createMultiSourceTelemetryService(
     };
     return {
       ...base,
-      getSourceMetas: () => [{ id: only.id, label: only.label, kind: only.kind, dataDir: only.dataDir }],
+      getSourceMetas: () => [{ id: only.id, label: only.label, kind: only.kind, dataDir: only.dataDir, ...(only.accountEmail ? { accountEmail: only.accountEmail } : {}) }],
       getSources: () => {
         const wq = getSingleWeeklyQuota();
         if (singleSourcesVal && singleSourcesKey === singleWeeklyKey) return singleSourcesVal;
@@ -318,7 +318,7 @@ export function createMultiSourceTelemetryService(
 
   return {
     getSourceMetas() {
-      return entries.map((e) => ({ id: e.meta.id, label: e.meta.label, kind: e.meta.kind, dataDir: e.meta.dataDir }));
+      return entries.map((e) => ({ id: e.meta.id, label: e.meta.label, kind: e.meta.kind, dataDir: e.meta.dataDir, ...(e.meta.accountEmail ? { accountEmail: e.meta.accountEmail } : {}) }));
     },
 
     getSources() {

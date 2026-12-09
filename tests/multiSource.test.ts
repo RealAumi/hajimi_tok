@@ -578,6 +578,8 @@ describe("Multi-Source Service, HTTP API & CLI (server/multiSource.ts)", () => {
     expect(allSummary.sources).toHaveLength(2);
     const selfCard = allSummary.sources?.find((s) => s.id === "t3:self_t3");
     const workCard = allSummary.sources?.find((s) => s.id === "t3:work_t3");
+    expect([selfCard?.accountEmail, workCard?.accountEmail]).toEqual(["self@example.com", "work@example.com"]);
+    expect(service.getSourceMetas?.().find((s) => s.id === "t3:work_t3")?.accountEmail).toBe("work@example.com");
     expect(selfCard?.totalTokens).toBe(1_020_000 + 102_000 + 51_000);
     expect(selfCard?.mergedKinds).toEqual(["t3", "native"]);
     expect(selfCard?.weeklyQuota?.gemini?.remainingPct).toBe(62.1);
