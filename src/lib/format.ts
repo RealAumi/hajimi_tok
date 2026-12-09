@@ -336,6 +336,77 @@ export function buildResetCalendarItems(
   return items.sort((a, b) => a.timestampMs - b.timestampMs);
 }
 
+/** 重置日历单条展示语义四态（实际重置 / 待到期 +7d / 已满 +7d / 被提前重置覆盖） */
+export type ResetCalendarItemState = "actual" | "upcoming" | "completed" | "superseded";
+
+/** 重置日历条目的展示状态与文案摘要 */
+export interface ResetCalendarItemMeta {
+  state: ResetCalendarItemState;
+  poolShort: string;
+  pillLabel: string;
+  statusLabel: string;
+  originTimeText: string | null;
+  supersededTimeText: string | null;
+}
+
+const POOL_SHORT_LABEL: Record<QuotaResetEvent["pool"], string> = {
+  all: "双池",
+  gemini: "Gem",
+  claude: "Cla",
+};
+
+/**
+ * 职责：统一解析重置日历项的四态语义与展示文案，区分「实际」「待到期 +7d」「已满 7d」与「被提前重置覆盖」。
+ * 参数：item — 日历条目；nowMs — 当前参考时间戳（默认 Date.now()）。
+ * 返回值：ResetCalendarItemMeta 状态与文案结构。
+ */
+export function resolveResetCalendarItemMeta(
+  item: ResetCalendarItem,
+  nowMs = Date.now()
+): ResetCalendarItemMeta {
+  const poolShort = POOL_SHORT_LABEL[item.pool];
+  if (item.kind === "actual") {
+    return {
+      state: "actual",
+      poolShort,
+      pillLabel: `${item.timeText} ${poolShort}`,
+      statusLabel: "实际重置",
+      originTimeText: null,
+      supersededTimeText: null,
+    };
+  }
+  const originTimeText = formatDateTime(new Date(item.timestampMs - SEVEN_DAYS_MS).toISOString()).slice(0, 11);
+  if (item.supersededByMs !== null) {
+    const supersededTimeText = formatDateTime(new Date(item.supersededByMs).toISOString()).slice(0, 11);
+    return {
+      state: "superseded",
+      poolShort,
+      pillLabel: `${item.timeText} ${poolShort}+7d`,
+      statusLabel: "原定 +7d（已提前重置）",
+      originTimeText,
+      supersededTimeText,
+    };
+  }
+  if (item.timestampMs <= nowMs) {
+    return {
+      state: "completed",
+      poolShort,
+      pillLabel: `${item.timeText} ${poolShort}+7d`,
+      statusLabel: "已满 +7d",
+      originTimeText,
+      supersededTimeText: null,
+    };
+  }
+  return {
+    state: "upcoming",
+    poolShort,
+    pillLabel: `${item.timeText} ${poolShort}+7d`,
+    statusLabel: "预计 +7d",
+    originTimeText,
+    supersededTimeText: null,
+  };
+}
+
 /**
  * 职责：根据百分比数值列表（0~100）计算自适应 5% 步进的 Y 轴上下界。
  * 参数：values — 可见数据点的百分比数值数组（0~100）。

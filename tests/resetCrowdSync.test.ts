@@ -16,6 +16,7 @@ import {
   fetchCrowdSharedResets,
   reportOfficialResetsToSupabase,
 } from "../server/sharedResetSync";
+import { buildResetCalendarItems, resolveResetCalendarItemMeta } from "../src/lib/format";
 
 const tmpDirs: string[] = [];
 function mkTmp(): string {
@@ -407,5 +408,36 @@ describe("Layer 2: Supabase crowd-sourced reset sync", () => {
       p_cycle_start_at: "2026-12-08T06:00:00.000Z",
       p_prev_cycle_start_at: "2026-12-06T00:00:00.000Z",
     });
+  });
+
+  it("resolves reset calendar four-state metadata and pool-tagged +7d labels", () => {
+    const items = buildResetCalendarItems(
+      [
+        { id: "r-old-cla", timestamp: "2026-11-25T00:00:00.000Z", pool: "claude", note: "", source: "local" },
+        { id: "r-gem-1", timestamp: "2026-12-03T07:41:00.000Z", pool: "gemini", note: "", source: "local" },
+        { id: "r-gem-2", timestamp: "2026-12-05T21:51:00.000Z", pool: "gemini", note: "", source: "local" },
+      ],
+      Date.parse("2026-12-09T10:00:00.000Z")
+    );
+    const nowMs = Date.parse("2026-12-09T10:00:00.000Z");
+    const byKey = new Map(items.map((it) => [it.key, resolveResetCalendarItemMeta(it, nowMs)]));
+
+    expect(byKey.get("actual-r-gem-1")?.state).toBe("actual");
+    expect(byKey.get("actual-r-gem-1")?.pillLabel).toMatch(/Gem$/);
+
+    // 11-25 Cla 到 12-02 满 7 天未被打断 -> completed
+    expect(byKey.get("natural-r-old-cla")?.state).toBe("completed");
+    expect(byKey.get("natural-r-old-cla")?.pillLabel).toMatch(/Cla\+7d$/);
+
+    // 12-03 Gem 被 12-05 Gem 提前打断 -> superseded
+    expect(byKey.get("natural-r-gem-1")?.state).toBe("superseded");
+    expect(byKey.get("natural-r-gem-1")?.pillLabel).toMatch(/Gem\+7d$/);
+    expect(byKey.get("natural-r-gem-1")?.originTimeText).not.toBeNull();
+    expect(byKey.get("natural-r-gem-1")?.supersededTimeText).not.toBeNull();
+
+    // 12-05 Gem 的 12-12 +7d 尚未到来 -> upcoming
+    expect(byKey.get("natural-r-gem-2")?.state).toBe("upcoming");
+    expect(byKey.get("natural-r-gem-2")?.pillLabel).toMatch(/Gem\+7d$/);
+    expect(byKey.get("natural-r-gem-2")?.supersededTimeText).toBeNull();
   });
 });

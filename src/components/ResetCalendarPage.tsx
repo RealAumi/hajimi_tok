@@ -18,8 +18,10 @@ import {
   buildResetCalendarItems,
   formatCycleCountdown,
   formatDateTime,
+  resolveResetCalendarItemMeta,
   toLocalDayKey,
   type ResetCalendarItem,
+  type ResetCalendarItemState,
 } from "@/lib/format";
 import { useAvatarMilestoneState } from "@/lib/avatarMilestones";
 import type { ThemeController } from "@/lib/theme";
@@ -44,6 +46,26 @@ const POOL_LABEL: Record<QuotaResetEvent["pool"], string> = {
   all: "双池",
   gemini: "Gemini",
   claude: "Claude",
+};
+const ACTUAL_POOL_BG: Record<QuotaResetEvent["pool"], string> = {
+  all: "bg-emerald-600",
+  gemini: "bg-sky-600",
+  claude: "bg-violet-600",
+};
+const NATURAL_DOT_CLS: Record<Exclude<ResetCalendarItemState, "actual">, string> = {
+  upcoming: "border border-dashed border-amber-500 bg-amber-500/25",
+  completed: "border border-dashed border-[var(--theme-border-strong)] bg-[var(--theme-surface-muted)]",
+  superseded: "border border-dashed border-[var(--theme-border)] bg-[var(--theme-surface-muted)] opacity-55",
+};
+const NATURAL_PILL_CLS: Record<Exclude<ResetCalendarItemState, "actual">, string> = {
+  upcoming: "border border-dashed border-amber-500/75 bg-amber-500/12 font-medium text-amber-800 dark:text-amber-300",
+  completed: "border border-dashed border-[var(--theme-border-strong)]/60 bg-[var(--theme-surface-muted)]/60 text-[var(--theme-text-muted)]",
+  superseded: "border border-dashed border-[var(--theme-border)] bg-[var(--theme-surface-muted)]/50 text-[var(--theme-text-muted)] opacity-60 line-through",
+};
+const NATURAL_DETAIL_DOT_CLS: Record<Exclude<ResetCalendarItemState, "actual">, string> = {
+  upcoming: "bg-amber-500",
+  completed: "bg-[var(--theme-border-strong)]",
+  superseded: "bg-[var(--theme-border)]",
 };
 
 /** 将 Date 对象格式化为 datetime-local 输入框所需的 YYYY-MM-DDTHH:mm 本地文本 */
@@ -306,7 +328,9 @@ export function ResetCalendarPage({
                   <SelectContent>
                     {sources.map((src) => (
                       <SelectItem key={src.id} value={src.id}>
-                        {src.label}
+                        {src.accountEmail && !src.label.toLowerCase().includes(src.accountEmail.toLowerCase())
+                          ? `${src.label} · ${src.accountEmail}`
+                          : src.label}
                       </SelectItem>
                     ))}
                   </SelectContent>
@@ -448,19 +472,31 @@ export function ResetCalendarPage({
                   </div>
                 </div>
 
-                {/* 极简图例 */}
-                <div className="flex flex-wrap items-center gap-3 text-[11px] text-[var(--theme-text-muted)]">
+                {/* 直观图例：分池实底（实际重置）+ 三态虚线（预计 / 已满 / 已提前重置覆盖） */}
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[11px] text-[var(--theme-text-muted)]">
                   <span className="inline-flex items-center gap-1.5">
-                    <span className="inline-block size-2 rounded-full bg-emerald-500" />
-                    实际
+                    <span className="inline-block size-2 rounded-full bg-sky-600" />
+                    Gem
                   </span>
                   <span className="inline-flex items-center gap-1.5">
+                    <span className="inline-block size-2 rounded-full bg-violet-600" />
+                    Cla
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="inline-block size-2 rounded-full bg-emerald-600" />
+                    双池
+                  </span>
+                  <span aria-hidden="true" className="text-[var(--theme-border-strong)]">|</span>
+                  <span className="inline-flex items-center gap-1.5">
                     <span className="inline-block size-2 rounded-xs border border-dashed border-amber-500 bg-amber-500/15" />
-                    +7d 自然
+                    待到期 +7d
                   </span>
                   <span className="inline-flex items-center gap-1.5">
                     <span className="inline-block size-2 rounded-xs border border-dashed border-[var(--theme-border-strong)] bg-[var(--theme-surface-muted)]" />
-                    已覆盖
+                    已满 7d
+                  </span>
+                  <span className="inline-flex items-center gap-1 rounded border border-dashed border-[var(--theme-border)] bg-[var(--theme-surface-muted)]/50 px-1.5 py-px text-[10px] line-through opacity-75">
+                    被提前重置
                   </span>
                 </div>
               </div>
@@ -524,23 +560,16 @@ export function ResetCalendarPage({
                       {hasItems && (
                         <div className="flex flex-wrap items-center justify-center gap-1 pt-0.5 sm:hidden">
                           {dayItems.map((it) => {
-                            const isActual = it.kind === "actual";
-                            const isSuperseded =
-                              it.kind === "natural" && it.supersededByMs !== null;
-                            const dotCls = isActual
-                              ? it.pool === "claude"
-                                ? "bg-violet-600"
-                                : it.pool === "gemini"
-                                  ? "bg-sky-600"
-                                  : "bg-emerald-600"
-                              : isSuperseded
-                                ? "border border-dashed border-[var(--theme-border-strong)] bg-[var(--theme-surface-muted)]"
-                                : "border border-dashed border-amber-500 bg-amber-500/25";
+                            const meta = resolveResetCalendarItemMeta(it, nowMs);
+                            const dotCls =
+                              meta.state === "actual"
+                                ? ACTUAL_POOL_BG[it.pool]
+                                : NATURAL_DOT_CLS[meta.state];
                             return (
                               <span
                                 key={it.key}
                                 className={`inline-block h-2 w-2 rounded-full ${dotCls}`}
-                                aria-label={`${it.timeText} ${isActual ? POOL_LABEL[it.pool] : "+7d"}`}
+                                aria-label={`${meta.pillLabel} ${meta.statusLabel}`}
                               />
                             );
                           })}
@@ -550,25 +579,18 @@ export function ResetCalendarPage({
                       {/* 桌面端（>=640px）：完整时间胶囊 + 悬浮明细 */}
                       <div className="hidden space-y-1 sm:block">
                         {dayItems.map((it) => {
-                          const isActual = it.kind === "actual";
-                          const isSuperseded = it.kind === "natural" && it.supersededByMs !== null;
-                          const pillCls = isActual
-                            ? it.pool === "claude"
-                              ? "bg-violet-600 text-white"
-                              : it.pool === "gemini"
-                                ? "bg-sky-600 text-white"
-                                : "bg-emerald-600 text-white"
-                            : isSuperseded
-                              ? "border border-dashed border-[var(--theme-border)] bg-[var(--theme-surface-muted)] text-[var(--theme-text-muted)] line-through"
-                              : "border border-dashed border-amber-500/65 bg-amber-500/10 text-amber-800 dark:text-amber-300";
+                          const meta = resolveResetCalendarItemMeta(it, nowMs);
+                          const pillCls =
+                            meta.state === "actual"
+                              ? `${ACTUAL_POOL_BG[it.pool]} text-white`
+                              : NATURAL_PILL_CLS[meta.state];
 
                           const pillTitle = [
-                            `${isActual ? "实际重置" : "+7d 自然重置"} · ${POOL_LABEL[it.pool]}`,
+                            `${meta.statusLabel} · ${POOL_LABEL[it.pool]}`,
                             formatDateTime(new Date(it.timestampMs).toISOString()),
+                            meta.originTimeText ? `源自 ${meta.originTimeText} 重置 +7 天` : "",
+                            meta.supersededTimeText ? `已于 ${meta.supersededTimeText} 提前重置` : "",
                             it.note || "",
-                            isSuperseded && it.supersededByMs
-                              ? `已于 ${formatDateTime(new Date(it.supersededByMs).toISOString()).slice(0, 11)} 提前重置`
-                              : "",
                           ]
                             .filter(Boolean)
                             .join("\n");
@@ -579,14 +601,7 @@ export function ResetCalendarPage({
                               title={pillTitle}
                               className={`cursor-pointer truncate rounded-md px-1.5 py-0.5 font-mono text-[10px] leading-tight tabular-nums ${pillCls}`}
                             >
-                              {it.timeText}{" "}
-                              {isActual
-                                ? it.pool === "all"
-                                  ? "双池"
-                                  : it.pool === "gemini"
-                                    ? "Gem"
-                                    : "Cla"
-                                : "+7d"}
+                              {meta.pillLabel}
                             </div>
                           );
                         })}
@@ -613,41 +628,37 @@ export function ResetCalendarPage({
                   </div>
                   <div className="space-y-1.5">
                     {(itemsByDay.get(selectedDayKey) ?? []).map((it) => {
-                      const isActual = it.kind === "actual";
-                      const isSuperseded = it.kind === "natural" && it.supersededByMs !== null;
+                      const meta = resolveResetCalendarItemMeta(it, nowMs);
+                      const dotCls =
+                        meta.state === "actual"
+                          ? ACTUAL_POOL_BG[it.pool]
+                          : NATURAL_DETAIL_DOT_CLS[meta.state];
                       return (
                         <div
                           key={it.key}
                           className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-surface-solid)] px-2.5 py-1.5"
                         >
                           <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                            <span className={`inline-block size-2 shrink-0 rounded-full ${dotCls}`} />
                             <span
-                              className={`inline-block size-2 shrink-0 rounded-full ${
-                                isActual
-                                  ? it.pool === "claude"
-                                    ? "bg-violet-600"
-                                    : it.pool === "gemini"
-                                      ? "bg-sky-600"
-                                      : "bg-emerald-600"
-                                  : isSuperseded
-                                    ? "bg-[var(--theme-border-strong)]"
-                                    : "bg-amber-500"
+                              className={`font-mono font-semibold text-[var(--theme-text)] tabular-nums ${
+                                meta.state === "superseded" ? "line-through opacity-70" : ""
                               }`}
-                            />
-                            <span className="font-mono font-semibold text-[var(--theme-text)] tabular-nums">
+                            >
                               {it.timeText}
                             </span>
                             <Badge variant="secondary" className="h-4.5 px-1.5 text-[10px]">
-                              {isActual ? "实际" : "+7d 自然"} · {POOL_LABEL[it.pool]}
+                              {meta.statusLabel} · {POOL_LABEL[it.pool]}
                             </Badge>
-                            {isSuperseded && it.supersededByMs && (
+                            {meta.supersededTimeText && (
                               <span className="text-[10.5px] text-[var(--theme-text-muted)]">
-                                已于{" "}
-                                {formatDateTime(new Date(it.supersededByMs).toISOString()).slice(
-                                  0,
-                                  11
-                                )}{" "}
-                                提前重置
+                                已于 {meta.supersededTimeText} 提前重置
+                                {meta.originTimeText ? `（源自 ${meta.originTimeText}）` : ""}
+                              </span>
+                            )}
+                            {!meta.supersededTimeText && meta.originTimeText && (
+                              <span className="text-[10.5px] text-[var(--theme-text-muted)]">
+                                源自 {meta.originTimeText} 重置
                               </span>
                             )}
                             {it.note && (
