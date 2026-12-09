@@ -85,7 +85,7 @@ export function FamilyCloudPanel({ cloud, data, busy, onCall, onClose }: FamilyC
   const [copied, setCopied] = useState(false);
   const [confirmLeave, setConfirmLeave] = useState(false);
   const [showSetup, setShowSetup] = useState(false);
-  const [arenaAnon, setArenaAnon] = useState(Boolean(cloud.arenaAnonymous));
+  const [arenaAnon, setArenaAnon] = useState(cloud.arenaAnonymous !== false);
   const [arenaAlias, setArenaAlias] = useState(cloud.arenaAlias || "");
 
   const renderArenaOptInCard = () => {
@@ -120,17 +120,17 @@ export function FamilyCloudPanel({ cloud, data, busy, onCall, onClose }: FamilyC
             <div className="inline-flex rounded-lg border border-[var(--theme-border)] bg-[var(--theme-surface)] p-0.5 text-[11px]">
               <button
                 type="button"
-                onClick={() => { setArenaAnon(false); setArenaAlias(""); submitArena(true, false, ""); }}
-                className={`cursor-pointer rounded-md px-2 py-0.5 ${!arenaAnon ? "bg-[var(--theme-accent)] text-white" : "text-[var(--theme-text-secondary)]"}`}
-              >
-                SSO 实名
-              </button>
-              <button
-                type="button"
                 onClick={() => { setArenaAnon(true); }}
                 className={`cursor-pointer rounded-md px-2 py-0.5 ${arenaAnon ? "bg-[var(--theme-accent)] text-white" : "text-[var(--theme-text-secondary)]"}`}
               >
-                匿名/花名
+                花名
+              </button>
+              <button
+                type="button"
+                onClick={() => { setArenaAnon(false); setArenaAlias(""); submitArena(true, false, ""); }}
+                className={`cursor-pointer rounded-md px-2 py-0.5 ${!arenaAnon ? "bg-[var(--theme-accent)] text-white" : "text-[var(--theme-text-secondary)]"}`}
+              >
+                SSO 名称
               </button>
             </div>
             {arenaAnon && (
@@ -138,7 +138,7 @@ export function FamilyCloudPanel({ cloud, data, busy, onCall, onClose }: FamilyC
                 <Input
                   value={arenaAlias}
                   onChange={(e) => setArenaAlias(e.target.value)}
-                  placeholder="留空自动分配匿名代号"
+                  placeholder="输入花名，留空自动分配"
                   className="h-7 min-w-0 flex-1 text-xs"
                 />
                 <Button type="button" size="xs" disabled={busy} onClick={() => submitArena(true, true, arenaAlias)} className="h-7 px-2.5 text-xs">

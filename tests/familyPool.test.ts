@@ -563,11 +563,11 @@ describe("Generic Supabase/PostgREST family cloud sync bridge", () => {
       }).then((r) => r.json());
       expect(pauseDash.members.find((m: { id: string }) => m.id === "uid-bob").status).toBe("paused");
 
-      // 5. 自愿开启榜单竞技台（匿名花名），校验仅传聚合总值含缓存率与 TPS；关闭即删库下榜
+      // 5. 自愿开启榜单竞技台（默认花名模式，无需显式传 anonymous），校验仅传聚合总值含缓存率与 TPS；关闭即删库下榜
       const arenaOn = await fetch(`${base}/api/family/cloud/arena`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ optIn: true, anonymous: true, alias: "幽灵码农" }),
+        body: JSON.stringify({ optIn: true, alias: "幽灵码农" }),
       });
       expect(arenaOn.status).toBe(200);
       const lastArena = arenaBodies.at(-1);

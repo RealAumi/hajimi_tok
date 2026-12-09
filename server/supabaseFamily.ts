@@ -239,7 +239,7 @@ export function createSupabaseFamilyBridge(
   function resolveArenaDisplayName(cfg: SupabaseFamilyLocalConfig): string {
     const alias = String(cfg.arenaAlias || "").trim().slice(0, 32);
     if (alias) return alias;
-    if (cfg.arenaAnonymous) return `匿名极客 #${(cfg.userUid || "0000").replace(/-/g, "").slice(0, 4).toUpperCase()}`;
+    if (cfg.arenaAnonymous !== false) return `匿名极客 #${(cfg.userUid || "0000").replace(/-/g, "").slice(0, 4).toUpperCase()}`;
     return String(cfg.userLabel || "极客").trim().slice(0, 32) || "极客";
   }
 
@@ -294,7 +294,7 @@ export function createSupabaseFamilyBridge(
       synced_at: nowIso, updated_at: nowIso,
     };
     const metricSig = `${metrics.today_date}|${metrics.today_tokens}|${metrics.week_tokens}|${metrics.week_call_count}|${metrics.week_cache_hit_rate}|${metrics.week_avg_tps}|${metrics.lifetime_tokens}|${weekModels[0]?.m ?? ""}:${weekModels[0]?.t ?? 0}:${weekModels.length}:${todayModels.length}`;
-    const fullSig = mode === "upsert" ? `${metricSig}|${resolveArenaDisplayName(cfg)}|${Boolean(cfg.arenaAnonymous)}` : metricSig;
+    const fullSig = mode === "upsert" ? `${metricSig}|${resolveArenaDisplayName(cfg)}|${cfg.arenaAnonymous !== false}` : metricSig;
     if (!force && fullSig === lastArenaSig) { lastArenaSyncedAtMs = Date.now(); return true; }
 
     const applyCloudProfile = (row: { display_name?: string; is_anonymous?: boolean }) => {
@@ -320,7 +320,7 @@ export function createSupabaseFamilyBridge(
         p_lifetime_tokens: metrics.lifetime_tokens, p_lifetime_cache_hit_rate: metrics.lifetime_cache_hit_rate, p_lifetime_avg_tps: metrics.lifetime_avg_tps,
         p_upsert_entry: upsertEntry,
         p_display_name: upsertEntry ? resolveArenaDisplayName(cfg) : null,
-        p_is_anonymous: upsertEntry ? Boolean(cfg.arenaAnonymous) : null,
+        p_is_anonymous: upsertEntry ? cfg.arenaAnonymous !== false : null,
         ...(withModels ? { p_today_models: todayModels, p_week_models: weekModels, p_lifetime_models: lifetimeModels } : {}),
       },
     });
@@ -353,7 +353,7 @@ export function createSupabaseFamilyBridge(
     }
     const r = await pgFetch(cfg, "mitok_arena_entries?on_conflict=user_uid", {
       method: "POST", prefer: "resolution=merge-duplicates,return=minimal",
-      body: { user_uid: cfg.userUid, display_name: resolveArenaDisplayName(cfg), is_anonymous: Boolean(cfg.arenaAnonymous), opted_in: true, ...metrics },
+      body: { user_uid: cfg.userUid, display_name: resolveArenaDisplayName(cfg), is_anonymous: cfg.arenaAnonymous !== false, opted_in: true, ...metrics },
     });
     if (r.ok) {
       if (!cfg.arenaRowCreated) { cfg.arenaRowCreated = true; saveCfg(cfg); }
@@ -385,7 +385,7 @@ export function createSupabaseFamilyBridge(
       activeGroupId: cfg.activeGroupId,
       arenaOptIn: Boolean(cfg.arenaOptIn),
       arenaAlias: cfg.arenaAlias || "",
-      arenaAnonymous: Boolean(cfg.arenaAnonymous),
+      arenaAnonymous: cfg.arenaAnonymous !== false,
       arenaUrl: cfg.arenaUrl || "",
       groups: [],
       ...extras,
@@ -395,7 +395,7 @@ export function createSupabaseFamilyBridge(
   async function getDashboard(opts: { forceSync?: boolean; cycle?: string; model?: string } = {}): Promise<{ active: boolean; payload?: FamilyDashboardPayload; cloud: FamilyCloudState }> {
     const rawCfg = loadCfg();
     if (!rawCfg) return { active: false, cloud: buildCloudMeta(null) };
-    const dashKey = `${rawCfg.url}|${rawCfg.userUid || ""}|${rawCfg.activeGroupId || ""}|${rawCfg.arenaOptIn ? 1 : 0}|${rawCfg.arenaAlias || ""}|${rawCfg.arenaAnonymous ? 1 : 0}`;
+    const dashKey = `${rawCfg.url}|${rawCfg.userUid || ""}|${rawCfg.activeGroupId || ""}|${rawCfg.arenaOptIn ? 1 : 0}|${rawCfg.arenaAlias || ""}|${rawCfg.arenaAnonymous !== false ? 1 : 0}`;
     if (!opts.forceSync && cachedDash && cachedDash.key === dashKey && Date.now() - cachedDash.at < 30_000) {
       return cachedDash.res;
     }
@@ -574,7 +574,7 @@ export function createSupabaseFamilyBridge(
       members,
     };
     const out = { active: true, payload, cloud };
-    cachedDash = { at: Date.now(), key: `${cfg.url}|${cfg.userUid || ""}|${cfg.activeGroupId || ""}|${cfg.arenaOptIn ? 1 : 0}|${cfg.arenaAlias || ""}|${cfg.arenaAnonymous ? 1 : 0}`, res: out };
+    cachedDash = { at: Date.now(), key: `${cfg.url}|${cfg.userUid || ""}|${cfg.activeGroupId || ""}|${cfg.arenaOptIn ? 1 : 0}|${cfg.arenaAlias || ""}|${cfg.arenaAnonymous !== false ? 1 : 0}`, res: out };
     return out;
   }
 
@@ -695,7 +695,7 @@ export function createSupabaseFamilyBridge(
 
     if (pathname === "/api/family/cloud/arena" && req.method === "POST") {
       const body = await readJsonBody(req, 4096);
-      const optIn = Boolean(body.optIn), anonymous = Boolean(body.anonymous), alias = String(body.alias ?? "").trim().slice(0, 32);
+      const optIn = Boolean(body.optIn), anonymous = body.anonymous !== false, alias = String(body.alias ?? "").trim().slice(0, 32);
       const updated: SupabaseFamilyLocalConfig = { ...cfg, arenaOptIn: optIn, arenaAnonymous: anonymous, arenaAlias: alias };
       saveCfg(updated);
       if (optIn) {

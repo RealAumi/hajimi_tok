@@ -325,17 +325,17 @@ export function ArenaLeaderboardTab({
               <div className="inline-flex rounded-lg border border-[var(--theme-border)] bg-[var(--theme-surface)] p-0.5 text-[11px]">
                 <button
                   type="button"
-                  onClick={() => { setIsAnon(false); setAliasInput(userLabel); }}
-                  className={`cursor-pointer rounded-md px-2 py-1 ${!isAnon ? "bg-[var(--theme-accent)] text-white" : "text-[var(--theme-text-secondary)]"}`}
-                >
-                  SSO 实名
-                </button>
-                <button
-                  type="button"
                   onClick={() => { setIsAnon(true); if (aliasInput === userLabel) setAliasInput(`匿名极客 #${selfRow.userUid.replace(/-/g, "").slice(0, 4).toUpperCase()}`); }}
                   className={`cursor-pointer rounded-md px-2 py-1 ${isAnon ? "bg-[var(--theme-accent)] text-white" : "text-[var(--theme-text-secondary)]"}`}
                 >
-                  匿名花名
+                  花名
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setIsAnon(false); setAliasInput(userLabel); }}
+                  className={`cursor-pointer rounded-md px-2 py-1 ${!isAnon ? "bg-[var(--theme-accent)] text-white" : "text-[var(--theme-text-secondary)]"}`}
+                >
+                  SSO 名称
                 </button>
               </div>
               <Input
