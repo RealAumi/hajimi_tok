@@ -433,6 +433,12 @@ describe("lean scripts/update.mjs & scripts/service.mjs", () => {
       expect(fs.existsSync(plistPath)).toBe(true);
       expect((await runScript(SERVICE_SCRIPT, sb, ["stop"])).status).toBe(0);
       expect(fs.existsSync(plistPath)).toBe(false);
+      // 纯 T3 Code 机器（无 ~/.gemini）安装常驻时也应自动触发 400K Hook 注册
+      const t3OnlyHome = path.join(sb.baseDir, "t3-only-home");
+      fs.mkdirSync(path.join(t3OnlyHome, ".t3", "userdata", "providers", "antigravity"), { recursive: true });
+      expect((await runScript(SERVICE_SCRIPT, sb, ["install"], { HOME: t3OnlyHome, AGY_SKIP_STATUSLINE_INSTALL: "1" })).status).toBe(0);
+      expect(fs.existsSync(compactMarker)).toBe(true);
+      expect((await runScript(SERVICE_SCRIPT, sb, ["stop"], { HOME: t3OnlyHome })).status).toBe(0);
     },
     20_000
   );

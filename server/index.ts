@@ -660,12 +660,13 @@ function startSilentAutoUpdateLoop(onSupervisorRestart: () => void): () => void 
   };
 }
 
-/** 生产常驻启动及每 30 分钟幂等自愈 400K 压缩提醒 Hook（尊重退订标记与 AGY_SKIP_COMPACT_HOOK=1） */
+/** 生产常驻启动及每 30 分钟幂等自愈 400K 压缩提醒 Hook（覆盖原生 ~/.gemini 与 T3 Code，尊重退订标记与 AGY_SKIP_COMPACT_HOOK=1） */
 function startCompactHookSelfHealLoop(): () => void {
   if (!IS_CANONICAL_PROD_INSTANCE || process.env.AGY_SKIP_COMPACT_HOOK === "1") return () => undefined;
   const hookScript = path.join(REPO_ROOT, "scripts", "compact-reminder-hook.mjs");
   const runOnce = () => {
-    if (!fs.existsSync(hookScript) || !fs.existsSync(path.join(os.homedir(), ".gemini"))) return;
+    const t3Dir = path.join(process.env.T3_USERDATA_DIR?.trim() || path.join(os.homedir(), ".t3", "userdata"), "providers", "antigravity");
+    if (!fs.existsSync(hookScript) || (!fs.existsSync(path.join(os.homedir(), ".gemini")) && !fs.existsSync(t3Dir))) return;
     execFile(process.execPath, [hookScript, "--auto-install"], { timeout: 5000 }, () => undefined);
   };
   runOnce();

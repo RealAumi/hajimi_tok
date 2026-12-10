@@ -23,4 +23,4 @@
 - `familyLocal.ts`｜本地模式家庭拼车控制器（持久化 `~/.hamiji-sta/family-config.json`、复用云端分摊算法、委托 `/api/family/cloud/*` 通用 Supabase 云同步桥并同步本机预算快照至 `~/.config/mitok/family-budget.json`）
 - `supabaseFamily.ts`｜零依赖通用 Supabase/PostgREST 家庭拼车与自愿上榜竞技台云同步桥（OAuth/SSO/邮箱登录、Token 自动续期、RLS 隔离建组与 8 位邀请码入组、本机脱敏 7d 家庭车上报与 `mitok_arena_entries` 周期榜单同步）
 - `app.ts`｜HTTP API（`/api/*`、`GET /api/sources`、`GET /api/hook/compact/status`、`POST /api/hook/compact/repair`、`/api/family*`、`?source=`、`nodeLimit`、可选 `/api/summary` SWR 非阻塞回源、`summary`/`conversations/:id` `WeakMap` 序列化+ETag 304+gzip 缓存）与不可变静态资源内存缓存托管
-- `index.ts`｜本地常驻服务入口（`:4318`，启用 SWR 非阻塞响应）、多账号编排、本地家庭车控制器挂载、可选低配额预警轮询、400K 压缩提醒启动与每 30 分钟幂等自愈、每 30 分钟远端 `shared-resets.json` 静默同步、每 10 分钟后台静默自更新、可选仓库外后置远程发版钩子，以及支持单/多账号、每 10 分钟 ±15% 抖动按需刷新、手动刷新接口与有界失败重试的 `agy` 官方周剩同步
+- `index.ts`｜本地常驻服务入口（`:4318`，启用 SWR 非阻塞响应）、多账号编排、本地家庭车控制器挂载、可选低配额预警轮询、400K 压缩提醒（原生与 T3 Code 隔离目录）启动与每 30 分钟幂等自愈、每 30 分钟远端 `shared-resets.json` 静默同步、每 10 分钟后台静默自更新、可选仓库外后置远程发版钩子，以及支持单/多账号、每 10 分钟 ±15% 抖动按需刷新、手动刷新接口与有界失败重试的 `agy` 官方周剩同步

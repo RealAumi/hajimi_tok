@@ -3,10 +3,11 @@
 - `install.sh`｜防误下 ZIP 的一行标准安装脚本（校验 git、Node >=22.12 与 npm、克隆/更新仓库、`npm ci` 构建并在 macOS 自动注册常驻服务）
 - `build-server.mjs`｜利用内置 `esbuild` 将 `server/index.ts` 预编译为单文件纯 Node 22 ESM 产物 `build/server.mjs`，供常驻服务脱离 `tsx` 直跑以降低内存
 - `dev.mjs`｜开发期并行拉起后端 API（`:4318`）与 Vite 热更新（`:5173`）
-- `service.mjs`｜macOS `launchd` 常驻服务管理（`install / restart / stop / status`，优先运行预编译 `build/server.mjs` 并自动迁移旧 `tsx` plist，含 PATH/HOME 与守护策略退订开关持久写入 plist 及可选 `statusLine` / 400K 压缩 Hook 注册）
+- `service.mjs`｜macOS `launchd` 常驻服务管理（`install / restart / stop / status`，优先运行预编译 `build/server.mjs` 并自动迁移旧 `tsx` plist，含 PATH/HOME 与守护策略退订开关持久写入 plist 及可选 `statusLine` / 原生与 T3 Code 400K 压缩 Hook 注册）
 - `update.mjs`｜手动与常驻后台共用自更新脚本（进程锁、干净工作区校验、`git fetch` + `pull --ff-only`、`.git/mitok-last-build-head` 陈旧构建兜底补编、按需 `npm ci` + `build` 失败自动回滚 `reset --hard` 与依赖、XML 反转义 plist 识别、重启常驻与可选仓库外 `~/.config/mitok/post-update.sh` 远程同步钩子）
 - `statusline-bridge.mjs`｜可选 `agy` CLI 官方 `statusLine` 配额桥接（支持 `--install` 无侵入升级旧 Node 路径并拒绝覆盖自定义包装命令，及 `--login` 多账号隔离周剩同步与退出码校验）
-- `compact-reminder-hook.mjs`｜Antigravity 全局 400K 上下文 `/compact` 与家庭拼车预算联合轻量软提醒 Hook（`PreInvocation` + `Stop` 单次兜底、1 行素色引用 + 单行裸 `/compact` 复制框防桌面端粘贴漏触发斜杠菜单、遗留旧脚本自迁移、配置与运行日志体检 `--status`，拒绝覆盖含 shell 串接符的自定义包装命令）
+- `compact-reminder-hook.mjs`｜Antigravity 与 T3 Code 全局 400K 上下文 `/compact` 与家庭拼车预算联合轻量软提醒 Hook 运行时入口（`PreInvocation` + `Stop` 单次兜底、1 行素色引用 + 单行裸 `/compact` 复制框防桌面端粘贴漏触发斜杠菜单，并重导出多端生命周期与健康体检接口）
+- `compact-hook-lifecycle.mjs`｜400K 压缩提醒 Hook 多端生命周期管理与健康体检（自动发现原生 `~/.gemini` 与全部活跃 T3 Code 隔离 `providers/antigravity/*/config/hooks.json`、软链保护与真实路径去重、遗留旧脚本自迁移、拒绝覆盖自定义与含 shell 串接符命令、Antigravity 与 T3 ACP 日志报错/待重启联合体检 `--status`）
 - `family-budget-hook.mjs`｜本地家庭拼车 / 个人预算分级软提醒护栏模块（读取 `~/.config/mitok/family-budget.json`，支持 80% 周期单次预警、100% 红线冷却提醒、车主暂停提醒与重置前宽限静默）
 - `remote-push.mjs`｜通用脱敏本机双向增量同步守护脚本（串行 `setTimeout` 轮询防重入、`POLL_MS` 有限数校验、单源去重仅推 `all`、按三池各自 `available7dCycles` 全量补齐历史窗口、上传前剔除死字段与子代理/空 `cacheTtl`、忽略 `resetsInMs` 时钟抖动防空推、视图删除字段显式置 `null`、按会话 Delta Pull 增量拉回副机账本至 `~/.hamiji-sta/peers`，并响应云端捎带的远程配额刷新指令触发本机刷新后回执）
 - `peer-push.mjs`｜副机与家庭拼车成员一键匿名接入（`npm run family:join -- --url ... --token ...`）、AntiGravity/T3/Pi 脱敏账本真增量同步（Pi 源严格拆源带 `kind: "pi"` 且不传 `accountKey`/`targetSourceId`/`liveQuota`）、本人预算回写/心跳与定时安装 CLI（默认 14 天窗口并按步裁剪超期旧步、参数有限数校验、配额清空增量置 `null`、保留 `PEER_TARGET_SOURCE` 等自定义键、`--no-warnings` + XML 转义 plist 与卸载轮询）

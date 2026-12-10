@@ -1,10 +1,11 @@
 /**
- * Input: vitest 断言工具、node:fs/net/os/path/child_process，server/app HTTP 服务工厂以及 scripts/compact-reminder-hook.mjs 导出函数。
- * Output: 覆盖 400K 上下文软提醒 Hook 的触发阈值、零熔断、防宿主 metadata panic 回归、极简 1 行引用 + 裸 `/compact` 模板、Stop 单次兜底与防死循环、周期去重、CHECKPOINT/回落重置、跨块 UTF-8 边界、CLI 管道、遗留旧脚本安全迁移、配置/日志健康体检及 /api/hook/compact/* HTTP 路由测试。
+ * Input: vitest 断言工具、node:crypto/fs/net/os/path/child_process，server/app HTTP 服务工厂以及 scripts/compact-reminder-hook.mjs 导出函数。
+ * Output: 覆盖 400K 上下文软提醒 Hook 的触发阈值、零熔断、防宿主 metadata panic 回归、极简 1 行引用 + 裸 `/compact` 模板、Stop 单次兜底与防死循环、周期去重、CHECKPOINT/回落重置、跨块 UTF-8 边界、CLI 管道、遗留旧脚本安全迁移、原生与 T3 Code 多端隔离目录/软链保护/自定义防覆盖/ACP 日志体检及 /api/hook/compact/* HTTP 路由测试。
  * Pos: 可选 400K 压缩软提醒 Hook 单元测试套件（tests/compactReminder.test.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
@@ -23,21 +24,38 @@ interface HookModule {
   CARD_HEADING_PREFIX: string;
   handlePreInvocation: (payload: Record<string, unknown>, extraOpts?: { optOutPath?: string | null }) => Record<string, unknown>;
   handleStop: (payload: Record<string, unknown>, extraOpts?: { optOutPath?: string | null }) => Record<string, unknown>;
-  installCompactReminderHook: (opts?: { hooksPath?: string; expectedCmd?: string; auto?: boolean; optOutPath?: string | null }) => {
+  installCompactReminderHook: (opts?: {
+    hooksPath?: string;
+    homeDir?: string;
+    geminiDir?: string;
+    t3UserdataDir?: string;
+    expectedCmd?: string;
+    auto?: boolean;
+    optOutPath?: string | null;
+  }) => {
     installed: boolean;
     reason: string;
   };
-  disableCompactReminderHook: (opts?: { optOutPath?: string }) => {
+  disableCompactReminderHook: (opts?: { optOutPath?: string; homeDir?: string }) => {
     disabled: boolean;
     reason: string;
   };
-  uninstallCompactReminderHook: (opts?: { hooksPath?: string; expectedCmd?: string; optOutPath?: string | null }) => {
+  uninstallCompactReminderHook: (opts?: {
+    hooksPath?: string;
+    homeDir?: string;
+    geminiDir?: string;
+    t3UserdataDir?: string;
+    expectedCmd?: string;
+    optOutPath?: string | null;
+  }) => {
     removed: boolean;
     reason: string;
   };
   inspectCompactReminderHookHealth: (opts?: {
     geminiDir?: string;
     hooksPath?: string;
+    homeDir?: string;
+    t3UserdataDir?: string;
     optOutPath?: string | null;
     lastOkPath?: string | null;
     logPath?: string;
@@ -588,5 +606,175 @@ describe("400K Context Compact Soft-Reminder Hook", () => {
     fs.rmSync(optOutPath, { force: true });
     expect(mod.handlePreInvocation({ transcriptPath: crossPath, modelName: "gemini-4-neon" }, { optOutPath })).toHaveProperty("injectSteps");
     expect(mod.handleStop({ transcriptPath: crossPath, terminationReason: "NO_TOOL_CALL" }, { optOutPath })).toHaveProperty("decision", "continue");
+  });
+
+  it("discovers, installs, inspects, and uninstalls across native ~/.gemini and isolated T3 Code profiles without leaking native hooks", async () => {
+    const mod = (await import(pathToFileURL(SCRIPT_ABS).href)) as HookModule;
+    const homeDir = mkTmp("hamiji-compact-t3-");
+    const nativeHooksPath = path.join(homeDir, ".gemini", "config", "hooks.json");
+    const t3Root = path.join(homeDir, ".t3", "userdata");
+    const defaultHash = crypto.createHash("sha256").update("antigravity").digest("hex");
+    const disabledHash = crypto.createHash("sha256").update("antigravity_old").digest("hex");
+    const t3DefaultDir = path.join(t3Root, "providers", "antigravity", defaultHash);
+    const t3DisabledDir = path.join(t3Root, "providers", "antigravity", disabledHash);
+    const t3HooksPath = path.join(t3DefaultDir, "config", "hooks.json");
+    const t3DisabledHooksPath = path.join(t3DisabledDir, "config", "hooks.json");
+
+    fs.mkdirSync(path.dirname(nativeHooksPath), { recursive: true });
+    fs.mkdirSync(path.join(t3DefaultDir, "antigravity-acp"), { recursive: true });
+    fs.mkdirSync(path.join(t3DefaultDir, "config"), { recursive: true });
+    fs.mkdirSync(path.join(t3DisabledDir, "antigravity-acp"), { recursive: true });
+    fs.writeFileSync(
+      path.join(t3Root, "settings.json"),
+      JSON.stringify({
+        providerInstances: {
+          antigravity: { driver: "antigravity", displayName: "Antigravity", enabled: true },
+          antigravity_old: { driver: "antigravity", displayName: "旧号", enabled: false },
+        },
+      }),
+      "utf8"
+    );
+    // 原生已有 lcu + 已注册 400K Hook，但 T3 Code 隔离目录缺少 hooks.json -> 体检必须报红而非假绿
+    fs.writeFileSync(nativeHooksPath, JSON.stringify({ lcu: { enabled: true, SessionStart: [] } }), "utf8");
+    expect(mod.installCompactReminderHook({ hooksPath: nativeHooksPath }).installed).toBe(true);
+    const before = mod.inspectCompactReminderHookHealth({ homeDir });
+    expect(before.status).toBe("error");
+    expect(before.canRepair).toBe(true);
+    expect(before.summary).toContain("T3 Code");
+
+    // 自动安装补齐 T3 Code，且不把原生 lcu 混入 T3，也不触碰已禁用的 T3 实例
+    const inst = mod.installCompactReminderHook({ homeDir, auto: true });
+    expect(inst.installed).toBe(true);
+    expect(fs.existsSync(t3HooksPath)).toBe(true);
+    expect(fs.existsSync(t3DisabledHooksPath)).toBe(false);
+    const t3Json = JSON.parse(fs.readFileSync(t3HooksPath, "utf8")) as Record<string, unknown>;
+    expect(mod.HOOK_KEY in t3Json).toBe(true);
+    expect("lcu" in t3Json).toBe(false);
+    const nativeJson = JSON.parse(fs.readFileSync(nativeHooksPath, "utf8")) as Record<string, unknown>;
+    expect("lcu" in nativeJson).toBe(true);
+
+    const after = mod.inspectCompactReminderHookHealth({ homeDir });
+    expect(after.status).toBe("ok");
+    expect(after.detail).toContain("原生 Antigravity");
+    expect(after.detail).toContain("T3 Code");
+
+    // T3 ACP 活跃日志报错与重启提示均可被体检捕获
+    const now = new Date(2026, 11, 10, 10, 30, 0).getTime();
+    const t3LogDir = path.join(t3DefaultDir, "antigravity-acp", "log");
+    fs.mkdirSync(t3LogDir, { recursive: true });
+    const t3LogPath = path.join(t3LogDir, "acp-server-20261210_102000-999.log");
+    const hooksOld = new Date(2026, 11, 10, 10, 15, 0);
+    fs.utimesSync(t3HooksPath, hooksOld, hooksOld);
+    fs.writeFileSync(
+      t3LogPath,
+      "I1210 10:20:00.000000 1 serve.go:30] Starting ACP server (pid 999)\n" +
+      'E1210 10:28:00.123456 9 provider.go:34] pre-invocation hook "jsonhook__context-compact-reminder_PreInvocation_0_0" failed: exit status 1\n',
+      "utf8"
+    );
+    const logTime = new Date(2026, 11, 10, 10, 29, 0);
+    fs.utimesSync(t3LogPath, logTime, logTime);
+    const t3Err = mod.inspectCompactReminderHookHealth({ homeDir, nowMs: now });
+    expect(t3Err.status).toBe("error");
+    expect(t3Err.recentErrorCount).toBe(1);
+    expect(t3Err.summary).toContain("T3 Code");
+    const hooksNewer = new Date(2026, 11, 10, 10, 29, 30);
+    fs.utimesSync(t3HooksPath, hooksNewer, hooksNewer);
+    const t3Restart = mod.inspectCompactReminderHookHealth({ homeDir, nowMs: now });
+    expect(t3Restart.status).toBe("warn");
+    expect(t3Restart.needsRestart).toBe(true);
+    expect(t3Restart.summary).toContain("T3 Code");
+
+    // 卸载同时清理原生与 T3（含已停用但残留 hooks.json 的历史实例），并保留其他 Hook
+    fs.mkdirSync(path.dirname(t3DisabledHooksPath), { recursive: true });
+    fs.copyFileSync(t3HooksPath, t3DisabledHooksPath);
+    const un = mod.uninstallCompactReminderHook({ homeDir });
+    expect(un.removed).toBe(true);
+    expect(mod.HOOK_KEY in JSON.parse(fs.readFileSync(nativeHooksPath, "utf8"))).toBe(false);
+    expect("lcu" in JSON.parse(fs.readFileSync(nativeHooksPath, "utf8"))).toBe(true);
+    expect(mod.HOOK_KEY in JSON.parse(fs.readFileSync(t3HooksPath, "utf8"))).toBe(false);
+    expect(mod.HOOK_KEY in JSON.parse(fs.readFileSync(t3DisabledHooksPath, "utf8"))).toBe(false);
+  });
+
+  it("preserves user symlinks, protects custom T3 hooks, and supports T3-only machines without creating ~/.gemini", async () => {
+    const mod = (await import(pathToFileURL(SCRIPT_ABS).href)) as HookModule;
+
+    // 1. T3 hooks.json 软链指向原生 hooks.json（含先建软链后补建原生文件场景）：绝不破坏软链
+    const symHome = mkTmp("hamiji-compact-sym-");
+    const nativeHooks = path.join(symHome, ".gemini", "config", "hooks.json");
+    const t3Hash = crypto.createHash("sha256").update("antigravity").digest("hex");
+    const t3ConfigDir = path.join(symHome, ".t3", "userdata", "providers", "antigravity", t3Hash, "config");
+    const t3Hooks = path.join(t3ConfigDir, "hooks.json");
+    fs.mkdirSync(path.dirname(nativeHooks), { recursive: true });
+    fs.mkdirSync(t3ConfigDir, { recursive: true });
+    fs.symlinkSync(nativeHooks, t3Hooks);
+
+    const preSym = mod.inspectCompactReminderHookHealth({ homeDir: symHome });
+    expect(preSym.status).toBe("error");
+    expect(preSym.canRepair).toBe(true);
+    expect(mod.installCompactReminderHook({ homeDir: symHome }).installed).toBe(true);
+    expect(fs.lstatSync(t3Hooks).isSymbolicLink()).toBe(true);
+    expect(mod.inspectCompactReminderHookHealth({ homeDir: symHome }).status).toBe("ok");
+    expect(mod.uninstallCompactReminderHook({ homeDir: symHome }).removed).toBe(true);
+    expect(fs.lstatSync(t3Hooks).isSymbolicLink()).toBe(true);
+
+    // 指向外部不存在目标的失效软链：绝不覆盖，体检报 error 且 canRepair=false
+    const brokenHome = mkTmp("hamiji-compact-broken-sym-");
+    const brokenConfig = path.join(brokenHome, ".t3", "userdata", "providers", "antigravity", t3Hash, "config");
+    const brokenHooks = path.join(brokenConfig, "hooks.json");
+    fs.mkdirSync(brokenConfig, { recursive: true });
+    fs.symlinkSync(path.join(brokenHome, "nonexistent.json"), brokenHooks);
+    const brokenHealth = mod.inspectCompactReminderHookHealth({ homeDir: brokenHome });
+    expect(brokenHealth.status).toBe("error");
+    expect(brokenHealth.canRepair).toBe(false);
+    expect(mod.installCompactReminderHook({ homeDir: brokenHome }).installed).toBe(false);
+    expect(fs.lstatSync(brokenHooks).isSymbolicLink()).toBe(true);
+
+    // 2. 纯 T3 Code 机器（无 ~/.gemini）+ 多实例含自定义脚本：不误建 ~/.gemini，不覆盖自定义，部分修复/无改动准确返回状态
+    const t3OnlyHome = mkTmp("hamiji-compact-t3only-");
+    const t3Root = path.join(t3OnlyHome, ".t3", "userdata");
+    const hashA = crypto.createHash("sha256").update("acct_a").digest("hex");
+    const hashB = crypto.createHash("sha256").update("acct_b").digest("hex");
+    const hooksA = path.join(t3Root, "providers", "antigravity", hashA, "config", "hooks.json");
+    const hooksB = path.join(t3Root, "providers", "antigravity", hashB, "config", "hooks.json");
+    fs.mkdirSync(path.dirname(hooksA), { recursive: true });
+    fs.mkdirSync(path.dirname(hooksB), { recursive: true });
+    fs.writeFileSync(
+      path.join(t3Root, "settings.json"),
+      JSON.stringify({
+        providerInstances: {
+          acct_a: { driver: "antigravity", displayName: "主号", enabled: true },
+          acct_b: { driver: "antigravity", displayName: "自定义250K", enabled: true },
+        },
+      }),
+      "utf8"
+    );
+    fs.writeFileSync(
+      hooksB,
+      JSON.stringify({ [mod.HOOK_KEY]: { enabled: true, PreInvocation: [{ type: "command", command: "node /custom/250k.mjs" }] } }),
+      "utf8"
+    );
+    expect(mod.inspectCompactReminderHookHealth({ homeDir: t3OnlyHome }).status).toBe("error");
+    expect(mod.installCompactReminderHook({ homeDir: t3OnlyHome, auto: true }).installed).toBe(true);
+    expect(fs.existsSync(path.join(t3OnlyHome, ".gemini"))).toBe(false);
+    expect(mod.HOOK_KEY in JSON.parse(fs.readFileSync(hooksA, "utf8"))).toBe(true);
+    expect(JSON.parse(fs.readFileSync(hooksB, "utf8"))[mod.HOOK_KEY].PreInvocation[0].command).toBe("node /custom/250k.mjs");
+    // 再次尝试修复：主号无改动且自定义号跳过 -> installed=false，体检为 warn 且 canRepair=false
+    expect(mod.installCompactReminderHook({ homeDir: t3OnlyHome, auto: false }).installed).toBe(false);
+    const warnHealth = mod.inspectCompactReminderHookHealth({ homeDir: t3OnlyHome });
+    expect(warnHealth.status).toBe("warn");
+    expect(warnHealth.canRepair).toBe(false);
+
+    // 3. 空环境（无 ~/.gemini 且无 T3）-> unavailable 且 --auto-install 零写入
+    const emptyHome = mkTmp("hamiji-compact-empty-");
+    expect(mod.inspectCompactReminderHookHealth({ homeDir: emptyHome }).status).toBe("unavailable");
+    expect(mod.installCompactReminderHook({ homeDir: emptyHome, auto: true }).installed).toBe(false);
+    expect(fs.existsSync(path.join(emptyHome, ".gemini"))).toBe(false);
+
+    // 4. CLI 端到端 --auto-install 与 --status 在隔离 HOME 下自动发现 T3
+    const cliOut = execFileSync(process.execPath, [SCRIPT_ABS, "--status"], {
+      env: { ...process.env, HOME: t3OnlyHome, T3_USERDATA_DIR: "" },
+      encoding: "utf8",
+    });
+    expect((JSON.parse(cliOut) as CompactHookHealth).status).toBe("warn");
   });
 });

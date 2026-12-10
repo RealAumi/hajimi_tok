@@ -4,7 +4,7 @@
 - `server.test.ts`｜HTTP `/api/*` 路由、来源安全边界、符号链接防护，以及按需配额刷新策略、单/多账号信号采集、失败重试状态机与入口判定单测
 - `multiSource.test.ts`｜T3 Code 多账号自动发现、多源合并/隔离聚合、公共重置继承、`nodeLimit` 与 `ETag 304` 单测
 - `regressions.test.ts`｜零写入 WAL 快照、双源步号冲突、失败重试、跨池一致性、损坏保护与 `statusLine` 桥接回归测试
-- `compactReminder.test.ts`｜可选 400K 上下文压缩轻量软提醒 Hook 触发、去重、防 `metadata` panic 回归、极简 1 行引用模板、`Stop` 单次兜底与防死循环、UTF-8 分块边界、无侵入安装/遗留自迁移、配置/日志健康体检及 `/api/hook/compact/*` HTTP 路由单测
+- `compactReminder.test.ts`｜可选 400K 上下文压缩轻量软提醒 Hook 触发、去重、防 `metadata` panic 回归、极简 1 行引用模板、`Stop` 单次兜底与防死循环、UTF-8 分块边界、原生与 T3 Code 多端隔离目录无侵入安装/软链保护/自定义防覆盖/ACP 日志体检、遗留自迁移及 `/api/hook/compact/*` HTTP 路由单测
 - `update.test.ts`｜轻量手动更新（`update.mjs` 含空格/中文/符号链接入口识别、外部 `git pull` 陈旧构建补编与 `npm ci` 回滚）与常驻服务管理（`service.mjs` PATH/HOME 与守护退订开关持久化、`AGY_SKIP_STATUSLINE_INSTALL=1`、旧 plist 迁移、回滚与防误删）隔离沙箱测试
 - `scriptsHardening.test.ts`｜远程部署密钥 YAML 转义、SSH 主机与目录安全引号、`post-update.sh` 锁与模板指纹、`COOKIE_NAME` 环境变量校验、plist XML 转义、`POLL_MS`/副机参数有限数校验、增量补丁删除置 `null`、副机 env 键保留、Hook 包装命令防覆盖与 `decide-ops.mjs` 失败降级/脱敏回归测试
 - `workspaceNormalize.test.ts`｜git/T3/Swarm 工作树项目归并、未绑定与临时目录合为「临时对话」、空壳会话过滤、T3 归档状态同步与子代理继承、跨源去重与落盘缓存单测

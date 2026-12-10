@@ -243,13 +243,18 @@ function resolveEffectiveEnvFlag(key, persistedEnv) {
   return typeof persistedEnv[key] === "string" ? persistedEnv[key].trim() : "";
 }
 
-/** 幂等自动注册 400K 压缩软提醒 Hook（尊重用户退订、当前 shell 或 plist 中持久化的 AGY_SKIP_COMPACT_HOOK=1，不阻塞服务启停） */
+/** 幂等自动注册 400K 压缩软提醒 Hook（覆盖原生 ~/.gemini 与 T3 Code 隔离目录，尊重用户退订与 AGY_SKIP_COMPACT_HOOK=1，不阻塞服务启停） */
 function ensureCompactReminderHook(persistedEnv = readPersistedPlistEnv()) {
   const compactHookScript = path.join(ROOT, "scripts", "compact-reminder-hook.mjs");
+  const t3ProvidersDir = path.join(
+    resolveEffectiveEnvFlag("T3_USERDATA_DIR", persistedEnv) || path.join(os.homedir(), ".t3", "userdata"),
+    "providers",
+    "antigravity"
+  );
   if (
     resolveEffectiveEnvFlag("AGY_SKIP_COMPACT_HOOK", persistedEnv) === "1" ||
     !fs.existsSync(compactHookScript) ||
-    !fs.existsSync(path.join(os.homedir(), ".gemini"))
+    (!fs.existsSync(path.join(os.homedir(), ".gemini")) && !fs.existsSync(t3ProvidersDir))
   ) {
     return;
   }
