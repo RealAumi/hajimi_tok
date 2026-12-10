@@ -1,6 +1,6 @@
 /**
- * Input: vitest 断言工具、node:crypto/fs/os/path/sqlite/zlib/url、server/{piScanner,scannerParsers,protobuf,sources,multiSource,peerLedger} 与 scripts/peer-push.mjs 导出纯函数。
- * Output: 验证 Pi JSONL 解析与严格 provider 过滤、四模型官方牌价核算与增量磁盘缓存、零凭证发现与多源服务严格拆源隔离、副机账本 Pi 隔离及脱敏 peer-push 载荷与增量补丁。
+ * Input: vitest 断言工具、node:crypto/fs/os/path/sqlite/zlib/url、server/{piScanner,opencodeScanner,scannerParsers,protobuf,sources,multiSource,peerLedger} 与 scripts/peer-push.mjs 导出纯函数。
+ * Output: 验证 Pi/omp JSONL 解析（含 omp 标题与 inheritedThroughEntryId 防复算）与 OpenCode SQLite（providerID=google-ai-plan）只读采集、四模型官方牌价核算与增量缓存、零凭证发现与多源服务严格拆源隔离、副机账本隔离及脱敏 peer-push 载荷与增量补丁。
  * Pos: Pi Google AI Ultra 独立数据源（server/piScanner.ts 链路）端到端单元测试套件（tests/piSource.test.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -17,8 +17,21 @@ import {
   createPeerLedgerScanner, hashAccountEmail, readPeerLiveQuotaSnapshots, writePeerLedgersToDir,
 } from "../server/peerLedger";
 import {
-  createPiTelemetryScanner, hasPiGoogleAiUltraSessions, listPiSessionFiles, parsePiSessionFile,
+  OMP_GOOGLE_AI_ULTRA_LABEL,
+  OMP_GOOGLE_AI_ULTRA_SOURCE_ID,
+  createPiTelemetryScanner,
+  hasPiGoogleAiUltraSessions,
+  listPiSessionFiles,
+  parsePiSessionFile,
 } from "../server/piScanner";
+import {
+  OPENCODE_GOOGLE_AI_PLAN_LABEL,
+  OPENCODE_GOOGLE_AI_PLAN_PROVIDER,
+  OPENCODE_GOOGLE_AI_PLAN_SOURCE_ID,
+  createOpenCodeTelemetryScanner,
+  hasOpenCodeGoogleAiPlanSessions,
+  scanOpenCodeGoogleAiPlanDb,
+} from "../server/opencodeScanner";
 import { concatBytes, encodeBytesField, encodeStringField, encodeVarintField } from "../server/protobuf";
 import { getFileSig } from "../server/scannerParsers";
 import { discoverLocalDataSources } from "../server/sources";
@@ -445,5 +458,174 @@ describe("Anonymized peer-push payload & delta patches (scripts/peer-push.mjs)",
     const piPatch = delta.accountPatches.find((p) => p.sourceId === "pi:google-ai-ultra")!;
     expect(piPatch).toBeDefined();
     expect([piPatch.kind, piPatch.accountKey, piPatch.targetSourceId]).toEqual(["pi", undefined, undefined]);
+  });
+});
+
+describe("omp (Oh My Pi) & OpenCode Google AI Ultra sources (zero-guess upstream schemas)", () => {
+  it("parses omp JSONL titles & inheritedThroughEntryId fork dedupe and isolates pi:omp from Antigravity quota", () => {
+    const homeDir = mkTempDir("agy-omp-source-");
+    const ompSessionsDir = path.join(homeDir, ".omp", "agent", "sessions");
+    // 创建不可读 agent.db 凭证库模拟零凭证读取约束
+    const agentDbPath = path.join(homeDir, ".omp", "agent", "agent.db");
+    fs.mkdirSync(path.dirname(agentDbPath), { recursive: true });
+    fs.writeFileSync(agentDbPath, "secret-dpop-key", { mode: 0o000 });
+
+    try {
+      const forkFile = path.join(ompSessionsDir, "omp-fork.jsonl");
+      writeJsonl(forkFile, [
+        { type: "session", id: "omp-sess-fork", title: "Initial OMP Title", inheritedThroughEntryId: "e-parent-2", timestamp: new Date(NOW_MS - 2 * HOUR).toISOString(), cwd: "/Users/demo/proj-omp" },
+        { type: "title_change", title: "Renamed OMP Fork" },
+        { type: "message", id: "e-parent-1", timestamp: new Date(NOW_MS - 2 * HOUR + 1000).toISOString(), message: { role: "user", content: "Parent user prompt" } },
+        { ...piAssistant({ tsMs: NOW_MS - 2 * HOUR + 2000, model: "gemini-4-neon", input: 99_000, output: 9_000, totalTokens: 108_000 }), id: "e-parent-2" },
+        // fork 之后的新步骤应被计费，付费 google provider 仍被严格排除
+        { ...piAssistant({ tsMs: NOW_MS - HOUR, provider: "google", model: "gemini-4-neon", input: 50_000, output: 5_000, totalTokens: 55_000 }), id: "e-paid-key" },
+        { ...piAssistant({ tsMs: NOW_MS - HOUR + 5000, model: "gemini-flash-lite-latest", input: 2_000, output: 1_000, totalTokens: 3_000, thinkingLevel: "low" }), id: "e-child-1" },
+      ]);
+
+      const parsed = parsePiSessionFile(forkFile, undefined, { id: OMP_GOOGLE_AI_ULTRA_SOURCE_ID, label: OMP_GOOGLE_AI_ULTRA_LABEL })!;
+      expect(parsed).not.toBeNull();
+      expect(parsed.sourceId).toBe("pi:omp");
+      expect(parsed.sourceLabel).toBe("omp · Google AI Ultra");
+      expect(parsed.title).toBe("Renamed OMP Fork");
+      expect(parsed.steps).toHaveLength(1);
+      expect(parsed.totalTokens).toBe(3_000);
+      expect(parsed.steps[0].modelName).toBe("Gemini Flash-Lite (Low)");
+
+      const sources = discoverLocalDataSources({ homeDir });
+      expect(sources).toHaveLength(1);
+      expect(sources[0]).toMatchObject({ id: "pi:omp", label: "omp · Google AI Ultra", kind: "pi", dataDir: ompSessionsDir });
+
+      const svc = createMultiSourceTelemetryService(undefined, undefined, { homeDir, isolated: true });
+      const sum = svc.getSummary({ source: "pi:omp", cycle: "7d", nowMs: NOW_MS });
+      expect(sum.totals.totalTokens).toBe(3_000);
+      expect(sum.liveQuota).toBeUndefined();
+    } finally {
+      fs.chmodSync(agentDbPath, 0o600);
+    }
+  });
+
+  it("reads OpenCode opencode.db google-ai-plan rows read-only with fork dedupe, reasoning output split, and peer-push isolation", async () => {
+    const homeDir = mkTempDir("agy-opencode-source-");
+    const dbPath = path.join(homeDir, ".local", "share", "opencode", "opencode.db");
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE session_v2 (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        parent_id TEXT,
+        fork_session_id TEXT,
+        directory TEXT NOT NULL,
+        title TEXT,
+        time_created INTEGER NOT NULL,
+        time_updated INTEGER NOT NULL,
+        time_archived INTEGER
+      );
+      CREATE TABLE session_message (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        type TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        time_created INTEGER NOT NULL,
+        time_updated INTEGER NOT NULL,
+        data TEXT NOT NULL
+      );
+      CREATE TABLE credential (id TEXT PRIMARY KEY, secret TEXT);
+      INSERT INTO credential VALUES ('cred_1', 'must-never-be-read');
+    `);
+
+    const tBase = NOW_MS - 2 * HOUR;
+    const insSess = db.prepare("INSERT INTO session_v2 VALUES (?, 'proj1', ?, ?, ?, ?, ?, ?, ?)");
+    const insMsg = db.prepare("INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)");
+
+    // 1. 主会话（含 Neon Ultra + 付费 google API Key + 0-token 报错）
+    insSess.run("ses_main", null, null, "/Users/demo/app-oc", "OpenCode Main", tBase, tBase + 10_000, null);
+    insMsg.run("msg_1", "ses_main", "assistant", 1, tBase + 1000, tBase + 4000, JSON.stringify({
+      model: { providerID: OPENCODE_GOOGLE_AI_PLAN_PROVIDER, id: "gemini-4-neon", variant: "xhigh" },
+      tokens: { input: 1000, output: 400, reasoning: 600, cache: { read: 2000, write: 500 } },
+      time: { created: tBase + 1000, firstToken: tBase + 1500, completed: tBase + 4000 },
+      finish: "stop",
+      content: [{ type: "tool", name: "bash" }, { type: "text", text: "done" }],
+    }));
+    insMsg.run("msg_paid", "ses_main", "assistant", 2, tBase + 5000, tBase + 6000, JSON.stringify({
+      model: { providerID: "google", id: "gemini-4-neon" },
+      tokens: { input: 99_000, output: 9_000, reasoning: 0, cache: { read: 0, write: 0 } },
+      time: { created: tBase + 5000, completed: tBase + 6000 },
+    }));
+    insMsg.run("msg_err0", "ses_main", "assistant", 3, tBase + 7000, tBase + 7000, JSON.stringify({
+      model: { providerID: OPENCODE_GOOGLE_AI_PLAN_PROVIDER, id: "gemini-4-neon" },
+      tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+      error: { name: "TimeoutError" },
+    }));
+
+    // 2. Fork 会话：早于 fork time_created 的继承消息不复算，仅统计之后的新消息
+    insSess.run("ses_fork", null, "ses_main", "/Users/demo/app-oc", null, tBase + 20_000, tBase + 25_000, null);
+    insMsg.run("msg_fu", "ses_fork", "user", 1, tBase + 19_000, tBase + 19_000, JSON.stringify({ text: "Fallback OpenCode Prompt" }));
+    insMsg.run("msg_f_old", "ses_fork", "assistant", 2, tBase + 10_000, tBase + 10_000, JSON.stringify({
+      model: { providerID: OPENCODE_GOOGLE_AI_PLAN_PROVIDER, id: "gemini-4-carbon" },
+      tokens: { input: 88_000, output: 8_000, reasoning: 0, cache: { read: 0, write: 0 } },
+    }));
+    insMsg.run("msg_f_new", "ses_fork", "assistant", 3, tBase + 22_000, tBase + 23_000, JSON.stringify({
+      model: { providerID: OPENCODE_GOOGLE_AI_PLAN_PROVIDER, id: "gemini-4-hydrogen", variant: "high" },
+      tokens: { input: 500, output: 200, reasoning: 300, cache: { read: 0, write: 0 } },
+    }));
+
+    // 3. 关联子会话与孤儿子会话（父会话未走 Ultra）
+    insSess.run("ses_child", "ses_main", null, "/Users/demo/app-oc", "Subagent", tBase + 30_000, tBase + 31_000, null);
+    insMsg.run("msg_c1", "ses_child", "assistant", 1, tBase + 30_500, tBase + 31_000, JSON.stringify({
+      model: { providerID: OPENCODE_GOOGLE_AI_PLAN_PROVIDER, id: "gemini-3.5-flash-lite" },
+      tokens: { input: 400, output: 100, reasoning: 0, cache: { read: 0, write: 0 } },
+    }));
+    insSess.run("ses_orphan", "ses_non_ultra_parent", null, "/Users/demo/app-oc", "Orphan Child", tBase + 32_000, tBase + 33_000, null);
+    insMsg.run("msg_o1", "ses_orphan", "assistant", 1, tBase + 32_500, tBase + 33_000, JSON.stringify({
+      model: { providerID: OPENCODE_GOOGLE_AI_PLAN_PROVIDER, id: "gemini-4-carbon" },
+      tokens: { input: 300, output: 100, reasoning: 0, cache: { read: 0, write: 0 } },
+    }));
+    db.close();
+
+    expect(hasOpenCodeGoogleAiPlanSessions(dbPath)).toBe(true);
+    const { conversations } = scanOpenCodeGoogleAiPlanDb(dbPath);
+    const byId = new Map(conversations.map((c) => [c.conversationId, c]));
+    expect(byId.size).toBe(4);
+
+    // 主会话：input=1000+500=1500, cacheRead=2000, output=400+600=1000 (thinking=600, response=400), total=4500
+    const main = byId.get("ses_main")!;
+    expect([main.inputTokens, main.cacheReadTokens, main.outputTokens, main.thinkingTokens, main.responseTokens, main.totalTokens]).toEqual([1500, 2000, 1000, 600, 400, 4500]);
+    expect([main.steps[0].modelName, main.steps[0].latencyMs, main.steps[0].ttftMs]).toEqual(["Gemini 4 Neon (XHigh)", 3000, 500]);
+    expect(main.toolUsageCounts).toEqual({ bash: 1 });
+    expect(main.subagentCount).toBe(1);
+    expect(main.sourceId).toBe(OPENCODE_GOOGLE_AI_PLAN_SOURCE_ID);
+    expect(main.sourceLabel).toBe(OPENCODE_GOOGLE_AI_PLAN_LABEL);
+    // Neon 官方价：$3/1M input, $0.15/1M cacheRead, $15/1M output
+    expect(main.estimatedCostUsd).toBeCloseTo((1500 * 3 + 2000 * 0.15 + 1000 * 15) / 1e6, 8);
+
+    // Fork 仅统计 22_000 的新消息，且无标题时回退 user 文本预览
+    const fork = byId.get("ses_fork")!;
+    expect([fork.totalTokens, fork.title, fork.steps[0].modelName]).toEqual([1000, "Fallback OpenCode Prompt", "Gemini 4 Hydrogen (High)"]);
+
+    // 关联子会话保持 parentConversationId；孤儿子会话提升为顶层防丢失
+    expect([byId.get("ses_child")!.parentConversationId, byId.get("ses_child")!.nestingDepth]).toEqual(["ses_main", 1]);
+    expect([byId.get("ses_orphan")!.parentConversationId, byId.get("ses_orphan")!.nestingDepth]).toEqual(["", 0]);
+
+    // 自动发现仅出现 OpenCode 源，不误建空 native 源；扫描器指纹缓存生效
+    const discovered = discoverLocalDataSources({ homeDir });
+    expect(discovered).toHaveLength(1);
+    expect(discovered[0]).toMatchObject({ id: "pi:opencode", label: "OpenCode · Google AI Ultra", kind: "pi", dataDir: dbPath });
+    const scanner = createOpenCodeTelemetryScanner(dbPath);
+    const s1 = scanner.scan(false);
+    expect(scanner.scan(false)).toBe(s1);
+
+    // peer-push 脱敏推送同样保持 kind="pi" 严格隔离
+    const pushMod = (await import(pathToFileURL(path.resolve("scripts/peer-push.mjs")).href)) as {
+      buildPeerLedgerPayload: (cfg: Record<string, string>, opts: { homeDir: string; stateRootDir: string; nowMs: number }) => { accounts: Array<Record<string, unknown>> };
+    };
+    const payload = pushMod.buildPeerLedgerPayload(
+      { PEER_ID: "laptop", PEER_LABEL: "Laptop", PEER_ANONYMIZE: "1", PEER_TARGET_SOURCE: "native" },
+      { homeDir, stateRootDir: path.join(homeDir, ".hamiji-sta"), nowMs: NOW_MS }
+    );
+    const ocAcc = payload.accounts.find((a) => a.sourceId === "pi:opencode")!;
+    expect(ocAcc).toBeDefined();
+    expect(ocAcc.kind).toBe("pi");
+    expect(["accountKey", "targetSourceId", "liveQuota", "weeklyQuota"].some((k) => k in ocAcc)).toBe(false);
   });
 });

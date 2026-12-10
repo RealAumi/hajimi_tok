@@ -71,6 +71,8 @@ export function createMultiSourceTelemetryService(
           t3UserdataDir: options.t3UserdataDir || undefined,
           stateRootDir: options.stateRootDir,
           piSessionsDir: options.piSessionsDir,
+          ompSessionsDir: options.ompSessionsDir,
+          opencodeDbPath: options.opencodeDbPath,
         });
 
   const isolatedState = Boolean(options.isolated);

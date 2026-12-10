@@ -1,5 +1,5 @@
 /**
- * Input: Node 22 内置模块、~/.config/mitok/peer-pusher.env、./family-budget-hook.mjs、./compact-reminder-hook.mjs 与 ../server/{sources,scanner,piScanner,peerLedger,resetStore,pricing}。
+ * Input: Node 22 内置模块、~/.config/mitok/peer-pusher.env、./family-budget-hook.mjs、./compact-reminder-hook.mjs 与 ../server/{sources,scanner,piScanner,opencodeScanner,peerLedger,resetStore,pricing}。
  * Output: 导出 buildPeerLedgerPayload、buildStateIndex、buildPeerAccountDelta、buildPeerEnvEntries 与 buildPeerPlistXml 等；在副机或家庭拼车成员机只读扫描本机 AntiGravity/T3/Pi 会话并剥离提示词原文与本地路径后，单向 gzip 推送纯统计账本至共享远程看板（Pi 源附带 kind: "pi" 且不带 accountKey/targetSourceId，防 PEER_TARGET_SOURCE 把 Pi 归并进 Antigravity），并自动同步本人家庭车预算快照供本地 Hook 提醒（支持 --once / --install / --uninstall / --url / --token / --name）。
  * Pos: 多机跨端与家庭拼车成员一键入车、定时上报与预算同步 CLI（scripts/peer-push.mjs，挂载为 npm run peer:push:* 与 npm run family:join）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
@@ -16,6 +16,7 @@ import { DEFAULT_MODEL_PRICING } from "../server/pricing";
 import { hashAccountEmail, sanitizeConversationForPeer, sanitizePeerId } from "../server/peerLedger";
 import { readLiveQuotaSnapshots } from "../server/resetStore";
 import { createPiTelemetryScanner } from "../server/piScanner";
+import { createOpenCodeTelemetryScanner, OPENCODE_GOOGLE_AI_PLAN_SOURCE_ID } from "../server/opencodeScanner";
 import { resolveScanCachePath } from "../server/scanCache";
 import { createTelemetryScanner, openSqliteSafe } from "../server/scanner";
 import { discoverDisabledLocalDataDirs, discoverLocalDataSources } from "../server/sources";
@@ -105,6 +106,8 @@ export function buildPeerLedgerPayload(cfg, discoverOpts = {}) {
     t3UserdataDir: discoverOpts.t3UserdataDir,
     stateRootDir: stateRoot,
     piSessionsDir: discoverOpts.piSessionsDir,
+    ompSessionsDir: discoverOpts.ompSessionsDir,
+    opencodeDbPath: discoverOpts.opencodeDbPath,
   };
   const sources = discoverLocalDataSources(discoverArgs);
   const disabledDirs = discoverDisabledLocalDataDirs(discoverArgs);
@@ -117,7 +120,13 @@ export function buildPeerLedgerPayload(cfg, discoverOpts = {}) {
     const dirs = [...new Set([src.dataDir, ...(src.extraDataDirs ?? [])].filter(Boolean))];
     const byConvId = new Map();
     if (isPi) {
-      const scanner = createPiTelemetryScanner(src.dataDir, DEFAULT_MODEL_PRICING, resolveScanCachePath(stateRoot, src.dataDir));
+      const scanner =
+        src.id === OPENCODE_GOOGLE_AI_PLAN_SOURCE_ID
+          ? createOpenCodeTelemetryScanner(src.dataDir, DEFAULT_MODEL_PRICING)
+          : createPiTelemetryScanner(src.dataDir, DEFAULT_MODEL_PRICING, resolveScanCachePath(stateRoot, src.dataDir), {
+              id: src.id,
+              label: src.label,
+            });
       for (const c of scanner.scan(false).conversations) {
         const prev = byConvId.get(c.conversationId);
         if (!prev || c.steps.length > prev.steps.length || c.totalTokens > prev.totalTokens) {

@@ -1,7 +1,7 @@
 /**
- * Input: node:crypto、node:fs、node:os、node:path、../src/types/telemetry 的 DataSourceKind 类型与 ./piScanner 的 Pi 会话探测 API（hasPiGoogleAiUltraSessions、PI_GOOGLE_AI_ULTRA_LABEL、PI_GOOGLE_AI_ULTRA_SOURCE_ID、resolveDefaultPiSessionsDir）。
- * Output: 导出 discoverLocalDataSources() 与 discoverDisabledLocalDataDirs()，自动发现本机原生 Antigravity（含 antigravity-cli）、T3 Code 多账号数据目录与 Pi Google AI Ultra 会话账本目录（~/.pi/agent/sessions，可被 piSessionsDir 覆盖），按同 Google 账号无侵入自动归并并绑定官方 live-quota.json（Pi 源严格隔离，绝不按邮箱归并、绝不绑定 live-quota.json），同时支持扫描已停用 T3 历史目录以保留成就累计。
- * Pos: 本地多数据源发现与同账号归并层（零硬编码个人路径、零凭证读取，自动兼容原生 ~/.gemini 与 T3 Code 多实例）。
+ * Input: node:crypto、node:fs、node:os、node:path、../src/types/telemetry 的 DataSourceKind 类型，./piScanner 的 Pi/omp 会话探测 API 与 ./opencodeScanner 的 OpenCode 只读探测 API。
+ * Output: 导出 discoverLocalDataSources() 与 discoverDisabledLocalDataDirs()，自动发现本机原生 Antigravity（含 antigravity-cli）、T3 Code 多账号数据目录与第三方 Google AI Ultra 独立月度池目录（Pi ~/.pi/agent/sessions、omp ~/.omp/agent/sessions、OpenCode ~/.local/share/opencode/opencode.db），按同 Google 账号无侵入自动归并并绑定官方 live-quota.json（所有第三方 Ultra 源以 kind="pi" 严格隔离，绝不按邮箱归并、绝不绑定 live-quota.json），同时支持扫描已停用 T3 历史目录以保留成就累计。
+ * Pos: 本地多数据源发现与同账号归并层（零硬编码个人路径、零凭证读取，自动兼容原生 ~/.gemini、T3 Code 多实例与 Pi/omp/OpenCode Google AI Ultra 月度池）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import crypto from "node:crypto";
@@ -10,11 +10,20 @@ import os from "node:os";
 import path from "node:path";
 import type { DataSourceKind } from "../src/types/telemetry";
 import {
+  OMP_GOOGLE_AI_ULTRA_LABEL,
+  OMP_GOOGLE_AI_ULTRA_SOURCE_ID,
   PI_GOOGLE_AI_ULTRA_LABEL,
   PI_GOOGLE_AI_ULTRA_SOURCE_ID,
   hasPiGoogleAiUltraSessions,
+  resolveDefaultOmpSessionsDir,
   resolveDefaultPiSessionsDir,
 } from "./piScanner";
+import {
+  OPENCODE_GOOGLE_AI_PLAN_LABEL,
+  OPENCODE_GOOGLE_AI_PLAN_SOURCE_ID,
+  hasOpenCodeGoogleAiPlanSessions,
+  resolveDefaultOpenCodeDbPath,
+} from "./opencodeScanner";
 
 /** 发现到的单个本地 AntiGravity 数据源描述符 */
 export interface DiscoveredDataSource {
@@ -38,6 +47,8 @@ export interface DiscoverSourcesOptions {
   t3UserdataDir?: string; // 覆盖 ~/.t3/userdata
   stateRootDir?: string; // 覆盖 ~/.hamiji-sta
   piSessionsDir?: string; // 覆盖 ~/.pi/agent/sessions（Pi Google AI Ultra 会话账本根目录，供单测隔离宿主机路径）
+  ompSessionsDir?: string; // 覆盖 ~/.omp/agent/sessions（omp Google AI Ultra 会话账本根目录，供单测隔离宿主机路径）
+  opencodeDbPath?: string; // 覆盖 ~/.local/share/opencode/opencode.db（OpenCode SQLite 路径，供单测隔离宿主机路径）
 }
 
 const LOG_FAST_READ_BYTES = 16 * 1024; // 实测 applyAuthResult 位于前 10KB，优先读 16KB 减少一半 I/O，未命中再补读至 32KB
@@ -282,13 +293,26 @@ export function discoverLocalDataSources(
     });
   }
 
-  // 解析 Pi Google AI Ultra 会话账本目录（仅探测会话文件，绝不读取 auth.json）
+  // 解析 Pi / omp / OpenCode Google AI Ultra 独立月度池路径（仅探测非零 Ultra 用量，绝不读取凭证文件/表）
   const piSessionsDir =
     options.piSessionsDir?.trim() ||
     (options.homeDir
       ? path.join(options.homeDir, ".pi", "agent", "sessions")
       : process.env.PI_SESSIONS_DIR?.trim() || resolveDefaultPiSessionsDir(homeDir));
+  const ompSessionsDir =
+    options.ompSessionsDir?.trim() ||
+    (options.homeDir
+      ? path.join(options.homeDir, ".omp", "agent", "sessions")
+      : process.env.OMP_SESSIONS_DIR?.trim() || resolveDefaultOmpSessionsDir(homeDir));
+  const opencodeDbPath =
+    options.opencodeDbPath?.trim() ||
+    (options.homeDir
+      ? resolveDefaultOpenCodeDbPath(options.homeDir)
+      : process.env.OPENCODE_DB_PATH?.trim() || resolveDefaultOpenCodeDbPath());
   const hasPiSource = hasPiGoogleAiUltraSessions(piSessionsDir);
+  const hasOmpSource = hasPiGoogleAiUltraSessions(ompSessionsDir);
+  const hasOpenCodeSource = hasOpenCodeGoogleAiPlanSessions(opencodeDbPath);
+  const hasThirdPartyUltraSource = hasPiSource || hasOmpSource || hasOpenCodeSource;
 
   // 1. 扫描 T3 Code 多账号隔离目录（用户显式配置的各 T3 实例互不合并，保留独立身份与历史记录）
   const t3Root =
@@ -387,7 +411,7 @@ export function discoverLocalDataSources(
   const nativeEmail = detectAccountEmailFromLogs([nativeCliDir, nativeAppDir]) ?? liveQuotaEmail;
 
   const nativeDirs: string[] = [];
-  if ((results.length === 0 && !hasPiSource) || hasTelemetryArtifacts(nativeAppDir)) {
+  if ((results.length === 0 && !hasThirdPartyUltraSource) || hasTelemetryArtifacts(nativeAppDir)) {
     nativeDirs.push(nativeAppDir);
   }
   if (hasTelemetryArtifacts(nativeCliDir)) {
@@ -426,13 +450,29 @@ export function discoverLocalDataSources(
     }
   }
 
-  // 4. Pi Google AI Ultra 独立源：严格拆源隔离，绝不按邮箱归并到 t3 / native，绝不绑定 live-quota.json / stateDir / profileDir
+  // 4. 第三方 Google AI Ultra 独立月度池源（Pi / omp / OpenCode）：严格拆源隔离，绝不按邮箱归并到 t3 / native，绝不绑定 live-quota.json / stateDir / profileDir
   if (hasPiSource) {
     results.push({
       id: PI_GOOGLE_AI_ULTRA_SOURCE_ID,
       label: PI_GOOGLE_AI_ULTRA_LABEL,
       kind: "pi",
       dataDir: piSessionsDir,
+    });
+  }
+  if (hasOmpSource) {
+    results.push({
+      id: OMP_GOOGLE_AI_ULTRA_SOURCE_ID,
+      label: OMP_GOOGLE_AI_ULTRA_LABEL,
+      kind: "pi",
+      dataDir: ompSessionsDir,
+    });
+  }
+  if (hasOpenCodeSource) {
+    results.push({
+      id: OPENCODE_GOOGLE_AI_PLAN_SOURCE_ID,
+      label: OPENCODE_GOOGLE_AI_PLAN_LABEL,
+      kind: "pi",
+      dataDir: opencodeDbPath,
     });
   }
 

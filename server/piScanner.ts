@@ -1,7 +1,7 @@
 /**
  * Input: node:fs、node:os、node:path，以及 ./adapter、./multiSourceHelpers、./pricing、./scanCache、./scannerParsers、./workspaceNormalize 与 src/types/telemetry.ts。
- * Output: 导出 Pi Google AI Ultra 源常量、resolveDefaultPiSessionsDir、formatPiModelName、inferPiContextLimit、listPiSessionFiles、hasPiGoogleAiUltraSessions、parsePiSessionFile 与 createPiTelemetryScanner 只读采集 API。
- * Pos: 服务端 Pi 独立会话数据源采集模块（server/piScanner.ts），递归只读扫描 ~/.pi/agent/sessions 下 JSONL 会话账本，仅采集 provider=google-ai-ultra 的 assistant 消息并融合为共享 ConversationDetail 契约（严禁读取 auth.json 等凭证文件）。
+ * Output: 导出 Pi 与 omp（Oh My Pi）Google AI Ultra 源常量、resolveDefaultPiSessionsDir、resolveDefaultOmpSessionsDir、formatPiModelName、inferPiContextLimit、listPiSessionFiles、hasPiGoogleAiUltraSessions、parsePiSessionFile 与 createPiTelemetryScanner 只读采集 API。
+ * Pos: 服务端 Pi / omp 独立会话数据源采集模块（server/piScanner.ts），递归只读扫描 ~/.pi/agent/sessions 或 ~/.omp/agent/sessions 下 JSONL 会话账本，仅采集 provider=google-ai-ultra 的 assistant 消息并融合为共享 ConversationDetail 契约（支持 omp 标题与 inheritedThroughEntryId 继承防复算，严禁读取 auth.json/agent.db 等凭证文件）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import fs from "node:fs";
@@ -15,10 +15,12 @@ import { createPersistentScanCache, internStepRecords, type PersistedScanEntry }
 import { getFileMtimeMs, getFileSig, normalizeIsoTime } from "./scannerParsers";
 import { parseWorkspaceUris } from "./workspaceNormalize";
 
-/** Pi Google AI Ultra 源常量：provider 匹配键 / 聚合层全局源 ID / 前端展示名称 */
+/** Pi 与 omp Google AI Ultra 源常量：provider 匹配键 / 聚合层全局源 ID / 前端展示名称 */
 export const PI_GOOGLE_AI_ULTRA_PROVIDER = "google-ai-ultra";
 export const PI_GOOGLE_AI_ULTRA_SOURCE_ID = "pi:google-ai-ultra";
 export const PI_GOOGLE_AI_ULTRA_LABEL = "Pi · Google AI Ultra";
+export const OMP_GOOGLE_AI_ULTRA_SOURCE_ID = "pi:omp";
+export const OMP_GOOGLE_AI_ULTRA_LABEL = "omp · Google AI Ultra";
 
 const PROVIDER_PREFIX_RE = /^google-ai-ultra\//i; // 模型 ID 可选 provider 前缀
 const SCAN_TTL_MS = 4000; // 短时扫描结果复用窗口（4s），避免多源汇总期间重复读盘
@@ -28,11 +30,17 @@ export function resolveDefaultPiSessionsDir(homeDir: string = os.homedir()): str
   return path.join(homeDir, ".pi", "agent", "sessions");
 }
 
-/** 已知 Pi 模型 ID → 可读名称精确映射表（其余模型走通用分词规范化） */
+/** 解析默认 omp（Oh My Pi）会话账本根目录（~/.omp/agent/sessions） */
+export function resolveDefaultOmpSessionsDir(homeDir: string = os.homedir()): string {
+  return path.join(homeDir, ".omp", "agent", "sessions");
+}
+
+/** 已知 Pi / omp / OpenCode Google Ultra 模型 ID → 可读名称精确映射表（其余模型走通用分词规范化） */
 const KNOWN_PI_MODEL_NAMES: Readonly<Record<string, string>> = {
   "gemini-4-neon": "Gemini 4 Neon", "gemini-4-carbon": "Gemini 4 Carbon",
   "gemini-4-hydrogen": "Gemini 4 Hydrogen", "gemini-4-argon": "Gemini 4 Argon",
   "gemini-3.5-flash-lite": "Gemini 3.5 Flash-Lite",
+  "gemini-flash-lite-latest": "Gemini Flash-Lite",
 };
 
 /** thinkingLevel → 可读名称括号后缀（off / 空值不追加） */
@@ -191,11 +199,15 @@ const PI_STATUS_BY_STOP_REASON: Readonly<Record<string, string>> = {
 export function parsePiSessionFile(
   filePath: string,
   rates: ModelPriceRate[] = DEFAULT_MODEL_PRICING,
+  sourceMeta: { id?: string; label?: string } = {},
 ): ConversationDetail | null {
   let raw: string;
   try { raw = fs.readFileSync(filePath, "utf8"); } catch { return null; }
+  const sourceId = sourceMeta.id || PI_GOOGLE_AI_ULTRA_SOURCE_ID;
+  const sourceLabel = sourceMeta.label || PI_GOOGLE_AI_ULTRA_LABEL;
   const fallbackIso = normalizeIsoTime("", new Date(getFileMtimeMs(filePath) || Date.now()).toISOString());
   let sessionId = "", sessionTimestamp = "", sessionCwd = "", sessionName = "", firstPromptPreview = "", lastModelId = "", lastStopReason = "";
+  let skipInheritedUntilId = ""; // omp fork 标记：该 entry id 及之前的 assistant 步骤已由父会话计费，跳过防双算
   const steps: StepUsageRecord[] = [];
   for (const line of raw.split("\n")) {
     const trimmed = line.trim();
@@ -206,8 +218,15 @@ export function parsePiSessionFile(
       if (typeof obj.id === "string" && obj.id.trim()) sessionId = obj.id.trim();
       sessionTimestamp = normalizeIsoTime(obj.timestamp, "");
       if (typeof obj.cwd === "string" && obj.cwd.trim()) sessionCwd = obj.cwd.trim();
+      if (typeof obj.title === "string" && obj.title.trim()) sessionName = obj.title.trim();
+      if (typeof obj.inheritedThroughEntryId === "string" && obj.inheritedThroughEntryId.trim()) {
+        const boundary = obj.inheritedThroughEntryId.trim();
+        if (raw.includes(`"${boundary}"`)) skipInheritedUntilId = boundary;
+      }
     } else if (obj.type === "session_info") {
       if (typeof obj.name === "string" && obj.name.trim()) sessionName = obj.name.trim();
+    } else if (obj.type === "title" || obj.type === "title_change") {
+      if (typeof obj.title === "string" && obj.title.trim()) sessionName = obj.title.trim();
     } else if (obj.type === "model_change") {
       if (obj.provider === PI_GOOGLE_AI_ULTRA_PROVIDER && typeof obj.modelId === "string" && obj.modelId.trim()) {
         lastModelId = obj.modelId.trim();
@@ -215,6 +234,9 @@ export function parsePiSessionFile(
     } else if (obj.type === "message") {
       const msg = obj.message as Record<string, unknown> | undefined;
       if (!msg || typeof msg !== "object") continue;
+      const entryId = typeof obj.id === "string" ? obj.id : "";
+      const isInherited = Boolean(skipInheritedUntilId);
+      if (skipInheritedUntilId && entryId === skipInheritedUntilId) skipInheritedUntilId = "";
       const ts = normalizeIsoTime(obj.timestamp ?? msg.timestamp, fallbackIso);
       if (msg.role === "user") {
         if (!firstPromptPreview) {
@@ -223,6 +245,7 @@ export function parsePiSessionFile(
         }
         continue;
       }
+      if (isInherited) continue;
       if (msg.role !== "assistant" || msg.provider !== PI_GOOGLE_AI_ULTRA_PROVIDER) continue;
       const usage = parsePiUsage(msg.usage);
       if (!usage) continue; // 超时报错等 0 token 消息直接跳过
@@ -283,7 +306,7 @@ export function parsePiSessionFile(
     cacheHitRate: promptSum > 0 ? cacheReadTokens / promptSum : 0,
     peakContextUsed, latestContextUsed: lastStep.contextUsed, contextLimit,
     totalLatencyMs, estimatedCostUsd, cacheSavedUsd, subagentCount: 0,
-    sourceId: PI_GOOGLE_AI_ULTRA_SOURCE_ID, sourceLabel: PI_GOOGLE_AI_ULTRA_LABEL,
+    sourceId, sourceLabel,
     steps, toolUsageCounts,
   };
 }
@@ -305,7 +328,10 @@ export function createPiTelemetryScanner(
   sessionsDir?: string,
   customRates?: ModelPriceRate[],
   scanCachePath?: string | null,
+  sourceMeta: { id?: string; label?: string } = {},
 ): TelemetryAdapter & TelemetryScannerInstance {
+  const sourceId = sourceMeta.id || PI_GOOGLE_AI_ULTRA_SOURCE_ID;
+  const sourceLabel = sourceMeta.label || PI_GOOGLE_AI_ULTRA_LABEL;
   const dataDir = sessionsDir || resolveDefaultPiSessionsDir();
   const rates = customRates && customRates.length > 0 ? customRates : DEFAULT_MODEL_PRICING;
   const diskCache = scanCachePath ? createPersistentScanCache(scanCachePath, dataDir, rates) : null;
@@ -316,8 +342,8 @@ export function createPiTelemetryScanner(
   let lastSnapshot: TelemetryScanSnapshot | null = null;
 
   return {
-    id: PI_GOOGLE_AI_ULTRA_SOURCE_ID,
-    label: PI_GOOGLE_AI_ULTRA_LABEL,
+    id: sourceId,
+    label: sourceLabel,
     kind: "pi" as const,
     peek(maxAgeMs = 15_000): TelemetryScanSnapshot | null {
       return lastSnapshot && Date.now() - lastScanAt < maxAgeMs ? lastSnapshot : null;
@@ -349,7 +375,7 @@ export function createPiTelemetryScanner(
         if (cached && !forceRefresh && cached.sig === sig) {
           detail = cached.detail;
         } else {
-          detail = parsePiSessionFile(file, rates);
+          detail = parsePiSessionFile(file, rates, { id: sourceId, label: sourceLabel });
           fileCache.set(file, { sig, detail });
           parsedCount++;
         }

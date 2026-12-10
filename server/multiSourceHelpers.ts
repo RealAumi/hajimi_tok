@@ -1,5 +1,5 @@
 /**
- * Input: node:fs、node:path、../src/lib/format、../src/types/telemetry、./aggregator、./peerLedger、./piScanner、./resetStore、./scanCache、./scanner、./t3Threads 与 ./sources。
+ * Input: node:fs、node:path、../src/lib/format、../src/types/telemetry、./aggregator、./opencodeScanner、./peerLedger、./piScanner、./resetStore、./scanCache、./scanner、./t3Threads 与 ./sources。
  * Output: 导出 SourceEntry、TelemetryScannerInstance、inheritStateFileIfMissing、combineScanners、createAccountDirScanner、createSourceScanner、createTaggedScanner、createMergedScanner、getFileStatSig、resolveSourceWeeklyQuota 与 buildSourceInfo。
  * Pos: 多数据源编排辅助层，承载跨目录/跨源扫描器去重合并、按源类型分派 Antigravity / Pi 专属扫描器、状态文件兼容继承与单账号周剩余配额汇总（server/multiSourceHelpers.ts，Pi 源为 Google 30 天试点月度池，绝不计算 Antigravity 每周配额徽章）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
@@ -17,6 +17,7 @@ import type {
 } from "../src/types/telemetry";
 import type { InternalTelemetryProvider, TelemetryServiceOptions } from "./aggregator";
 import { hashAccountEmail } from "./peerLedger";
+import { createOpenCodeTelemetryScanner, OPENCODE_GOOGLE_AI_PLAN_SOURCE_ID } from "./opencodeScanner";
 import { createPiTelemetryScanner } from "./piScanner";
 import { mergeLiveQuotaSnapshots, readLiveQuotaSnapshots } from "./resetStore";
 import { resolveScanCachePath } from "./scanCache";
@@ -192,18 +193,22 @@ export function createSourceScanner(
   peerScanner?: TelemetryScannerInstance | null
 ): TelemetryScannerInstance {
   if (meta.kind === "pi") {
-    const piScanner = createPiTelemetryScanner(
-      meta.dataDir,
-      pricing,
-      scanCacheRootDir ? resolveScanCachePath(scanCacheRootDir, meta.dataDir) : undefined
-    );
+    const ultraScanner =
+      meta.id === OPENCODE_GOOGLE_AI_PLAN_SOURCE_ID
+        ? createOpenCodeTelemetryScanner(meta.dataDir, pricing)
+        : createPiTelemetryScanner(
+            meta.dataDir,
+            pricing,
+            scanCacheRootDir ? resolveScanCachePath(scanCacheRootDir, meta.dataDir) : undefined,
+            { id: meta.id, label: meta.label }
+          );
     if (peerScanner) {
       return combineScanners(
-        [{ key: meta.dataDir, scanner: piScanner }, { key: "__peers__", scanner: peerScanner }],
+        [{ key: meta.dataDir, scanner: ultraScanner }, { key: "__peers__", scanner: peerScanner }],
         meta.dataDir
       );
     }
-    return piScanner;
+    return ultraScanner;
   }
   return createAccountDirScanner(
     [meta.dataDir, ...(meta.extraDataDirs ?? [])],
