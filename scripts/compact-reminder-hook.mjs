@@ -299,18 +299,18 @@ if (isDirectRun) {
   if (argv.includes("--install") || argv.includes("--auto-install")) {
     if (thresholdArg !== null) {
       const saved = setCompactReminderThreshold(thresholdArg);
-      console.log(saved.saved ? `✓ ${saved.reason}` : `✗ ${saved.reason}`);
+      console.log(saved.reason);
       if (!saved.saved) process.exit(1);
     }
     const res = installCompactReminderHook({ auto: argv.includes("--auto-install") });
-    console.log(res.installed ? `✓ ${res.reason}` : `· ${res.reason}`);
+    console.log(res.reason);
   } else if (thresholdArg !== null) {
     const saved = setCompactReminderThreshold(thresholdArg);
-    console.log(saved.saved ? `✓ ${saved.reason}` : `✗ ${saved.reason}`);
+    console.log(saved.reason);
     if (!saved.saved) process.exit(1);
   } else if (argv.includes("--uninstall")) {
     const res = uninstallCompactReminderHook();
-    console.log(res.removed ? `✓ ${res.reason}` : `· ${res.reason}`);
+    console.log(res.reason);
   } else if (argv.includes("--status")) {
     process.stdout.write(`${JSON.stringify(inspectCompactReminderHookHealth(), null, 2)}\n`);
   } else {
