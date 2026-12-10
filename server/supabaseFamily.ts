@@ -10,6 +10,7 @@ import type http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import type { FamilyCloudState, FamilyDashboardPayload, FamilyMemberAction, FamilyMemberSummary, ModelUsageBreakdown, QuotaCycleMode, TelemetryProvider } from "../src/types/telemetry";
+import { resolveModelPool } from "../src/lib/models";
 
 export interface SupabaseFamilyLocalConfig {
   url: string;
@@ -275,18 +276,29 @@ export function createSupabaseFamilyBridge(
     const sum7d = provider.getSummary({ source: "all", cycle: "7d" as QuotaCycleMode, nodeLimit: 0 });
     const sumAll = provider.getSummary({ source: "all", cycle: "all" as QuotaCycleMode, nodeLimit: 0 });
     const nowIso = new Date().toISOString();
+    // 本周按 Claude / Gemini 各自独立的官方 7d 周期分池取数再合并：合并单窗口会把另一池周期前段的消耗（如先烧完的 Opus）挤出本周
+    const weekPools = (["pool:claude", "pool:gemini"] as const).map((model) =>
+      provider.getSummary({ source: "all", cycle: "7d" as QuotaCycleMode, model, nodeLimit: 0 }));
+    const otherRows = (sum7d.byModel || []).filter((r) => resolveModelPool(`${r.modelName} ${r.modelId}`) === "other");
+    const weekParts = [
+      ...weekPools.map((s) => ({ t: s.totals.totalTokens, c: s.totals.estimatedCostUsd, n: s.totals.callCount, h: s.totals.cacheHitRate, tps: s.totals.avgOutputTps })),
+      ...otherRows.map((r) => ({ t: r.totalTokens, c: r.estimatedCostUsd, n: r.callCount, h: r.cacheHitRate, tps: r.avgOutputTps })),
+    ].map((p) => ({ t: Number(p.t) || 0, c: Number(p.c) || 0, n: Number(p.n) || 0, h: Number(p.h) || 0, tps: Number(p.tps) || 0 }));
+    const weekRawTok = weekParts.reduce((s, p) => s + p.t, 0);
+    const weekTpsDen = weekParts.reduce((s, p) => s + (p.tps > 0 ? p.t : 0), 0);
     const todayModels = compactArenaModelStats(sumToday.byModel, 15_000_000_000, 5_000);
-    const weekModels = compactArenaModelStats(sum7d.byModel, 60_000_000_000, 25_000);
+    const weekModels = compactArenaModelStats([...weekPools.flatMap((s) => s.byModel || []), ...otherRows], 60_000_000_000, 25_000);
     const lifetimeModels = compactArenaModelStats(sumAll.byModel, 500_000_000_000, 250_000);
     // 今日指标优先取 sumAll，避免当天恰好跨 7 天重置点时漏算重置前消耗；并按库表 CHECK 上限安全钳位防异常步 TPS/单次倍率卡死上榜
-    const weekTok = clampNum(sum7d.totals.totalTokens, 60_000_000_000);
-    const weekCalls = Math.min(500_000, Math.max(clampNum(sum7d.totals.callCount, 500_000), weekTok > 0 ? Math.ceil(weekTok / 2_000_000) : 0));
+    const weekTok = clampNum(weekRawTok, 60_000_000_000);
+    const weekCalls = Math.min(500_000, Math.max(clampNum(weekParts.reduce((s, p) => s + p.n, 0), 500_000), weekTok > 0 ? Math.ceil(weekTok / 2_000_000) : 0));
     const metrics = {
       today_date: localDateKey(),
       today_tokens: clampNum(sumAll.totals.todayTotalTokens ?? sum7d.totals.todayTotalTokens, 15_000_000_000),
       today_cost_usd: clampNum(sumAll.totals.todayEstimatedCostUsd ?? sum7d.totals.todayEstimatedCostUsd, 5_000, 4),
-      week_tokens: weekTok, week_cost_usd: clampNum(sum7d.totals.estimatedCostUsd, 25_000, 4), week_call_count: weekCalls,
-      week_cache_hit_rate: clampNum(sum7d.totals.cacheHitRate, 1, 4), week_avg_tps: clampNum(sum7d.totals.avgOutputTps, 1000, 2),
+      week_tokens: weekTok, week_cost_usd: clampNum(weekParts.reduce((s, p) => s + p.c, 0), 25_000, 4), week_call_count: weekCalls,
+      week_cache_hit_rate: weekRawTok > 0 ? clampNum(weekParts.reduce((s, p) => s + p.h * p.t, 0) / weekRawTok, 1, 4) : 0,
+      week_avg_tps: weekTpsDen > 0 ? clampNum(weekParts.reduce((s, p) => s + (p.tps > 0 ? p.tps * p.t : 0), 0) / weekTpsDen, 1000, 2) : 0,
       lifetime_tokens: clampNum(sum7d.lifetimeTotalTokens ?? sumAll.totals.totalTokens, 500_000_000_000),
       lifetime_cache_hit_rate: clampNum(sumAll.totals.cacheHitRate, 1, 4), lifetime_avg_tps: clampNum(sumAll.totals.avgOutputTps, 1000, 2),
       synced_at: nowIso, updated_at: nowIso,

@@ -10,6 +10,7 @@ export interface ModelPriceRate {
   modelPattern: string; // 模型匹配关键字或精确名称（小写匹配）
   label: string; // 展示名称
   inputPerMillion: number; // 未命中缓存输入单价（$/1M）
+  cacheWritePerMillion?: number; // 可选：写入缓存单价（$/1M），设置后未命中输入按此计费（Claude 显式缓存每轮新输入都会写缓存）
   cacheReadPerMillion: number; // 缓存读取单价（$/1M）
   outputPerMillion: number; // 输出（含思考+回复）单价（$/1M）
 }

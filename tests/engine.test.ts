@@ -298,7 +298,7 @@ describe("AntiGravity Token Engine", () => {
     // 验证官方真实 API 单价匹配与成本计算
     const opus55Rate = matchModelRate("Claude Opus 5.5", "claude-opus-5-5-high");
     const opus55Cost = calculateStepCost(1_000_000, 1_000_000, 100_000, opus55Rate);
-    expect(opus55Cost.estimatedCostUsd).toBeCloseTo(4 + 0.2 + 2, 4);
+    expect(opus55Cost.estimatedCostUsd).toBeCloseTo(5 + 0.2 + 2, 4); // 未命中输入按 5 分钟写缓存价 $5
     expect(opus55Cost.cacheSavedUsd).toBeCloseTo(3.8, 4);
 
     const sonnet55Rate = matchModelRate("Claude Sonnet 5.5 (High)", "claude-sonnet-5-5-high");
@@ -773,7 +773,7 @@ describe("AntiGravity Token Engine", () => {
     const scanner = createTelemetryScanner(root, undefined, null);
     const c1 = scanner.scan(false).conversations.find((c) => c.conversationId === childId)!;
     expect(c1.primaryModel).toBe("Claude Opus 5.5 (Medium)");
-    expect(c1.estimatedCostUsd).toBeCloseTo(0.6, 6);
+    expect(c1.estimatedCostUsd).toBeCloseTo(0.7, 6);
     sumDb.prepare("UPDATE conversation_summaries SET title = '新父任务' WHERE conversation_id = ?").run(parentId);
     sumDb.close();
     writeParent("Claude Fable 5");
@@ -781,7 +781,7 @@ describe("AntiGravity Token Engine", () => {
     try {
       const c2 = scanner.scan(false).conversations.find((c) => c.conversationId === childId)!;
       expect(c2).toMatchObject({ title: "新父任务 · 子代理 (sub)", primaryModel: "Claude Fable 5" });
-      expect(c2.estimatedCostUsd).toBeCloseTo(1.5, 6);
+      expect(c2.estimatedCostUsd).toBeCloseTo(1.75, 6);
     } finally { nowSpy.mockRestore(); }
     const emptyDir = mkTmp("agy-idle-live-"), livePath = path.join(emptyDir, "live-quota.json"), nowMs = Date.parse("2026-11-28T12:00:00.000Z");
     const writeLive = (pct: number) => fs.writeFileSync(livePath, JSON.stringify({ updatedAt: "2026-11-28T11:55:00.000Z", pools: { "pool:gemini": { remainingPct: pct, resetTime: "2026-12-05T12:00:00.000Z", updatedAt: "2026-11-28T11:55:00.000Z" } } }));

@@ -341,6 +341,8 @@ describe("Local family controller + local Hook percentage reminders", () => {
         if (opts?.source === "native") {
           return { ...mockSummary, totals: { ...mockSummary.totals, estimatedCostUsd: 12, todayEstimatedCostUsd: 5, totalTokens: 90_000, callCount: 3, cacheHitRate: 0.9 }, conversations: [{ ...mockSummary.conversations[0], conversationId: "c-native", peakContextUsed: 500_000 }] };
         }
+        // 本用例全部为 Gemini 消耗，Claude 池为空
+        if (opts?.model === "pool:claude") return { ...mockSummary, totals: { ...mockSummary.totals, totalTokens: 0, callCount: 0, estimatedCostUsd: 0 }, byModel: [] };
         return mockSummary;
       },
       getConversationDetail: () => null,
@@ -423,6 +425,8 @@ describe("Generic Supabase/PostgREST family cloud sync bridge", () => {
         if (opts?.source === "native") {
           return { ...mockSummary, totals: { ...mockSummary.totals, estimatedCostUsd: 12, todayEstimatedCostUsd: 5, totalTokens: 90_000, callCount: 3, cacheHitRate: 0.9 }, conversations: [{ ...mockSummary.conversations[0], conversationId: "c-native", peakContextUsed: 500_000 }] };
         }
+        // 本用例全部为 Gemini 消耗，Claude 池为空
+        if (opts?.model === "pool:claude") return { ...mockSummary, totals: { ...mockSummary.totals, totalTokens: 0, callCount: 0, estimatedCostUsd: 0 }, byModel: [] };
         return mockSummary;
       },
       getConversationDetail: () => null,
@@ -701,7 +705,15 @@ describe("Generic Supabase/PostgREST family cloud sync bridge", () => {
       byWorkspace: [], conversations: [], availableWorkspaces: [], availableModels: [],
     });
     const mockProvider: TelemetryProvider = {
-      getSummary: (opts) => (opts?.cycle === "all" ? makeSummary(999_000, weekTokens + 1_000_000) : makeSummary(111_000, weekTokens)),
+      // 模拟 Claude 池周期早于 Gemini 池：合并 7d 窗口（无 model）里看不到 Opus，只有 pool:claude 按自身周期才能取到
+      getSummary: (opts) => {
+        if (opts?.cycle === "all") return makeSummary(999_000, weekTokens + 1_000_000);
+        if (opts?.model === "pool:claude") {
+          const s = makeSummary(0, 50_000);
+          return { ...s, totals: { ...s.totals, callCount: 2, estimatedCostUsd: 5, cacheHitRate: 0.5, avgOutputTps: 40 }, byModel: [{ ...s.byModel[0], modelName: "Claude Opus 5.5 (High)", modelId: "claude-opus-5-5-high", callCount: 2, totalTokens: 50_000, cacheHitRate: 0.5, avgOutputTps: 40, estimatedCostUsd: 5 }] };
+        }
+        return makeSummary(111_000, weekTokens);
+      },
       getConversationDetail: () => null,
       getHealth: () => makeSummary(0, 0).health,
     };
@@ -784,7 +796,9 @@ describe("Generic Supabase/PostgREST family cloud sync bridge", () => {
       expect(rpcPayloads[0].p_device_id).toBe("mac-office");
       expect(rpcPayloads[0].p_upsert_entry).toBe(false);
       // 校验去推理档位后缀归并后的分模型明细上报
-      expect(rpcPayloads[0].p_week_models).toEqual([{ m: "Gemini 4 Neon", t: 700_000, c: 10, n: 5, h: 0.88, tps: 69 }]);
+      expect(rpcPayloads[0].p_week_models).toEqual([{ m: "Gemini 4 Neon", t: 700_000, c: 10, n: 5, h: 0.88, tps: 69 }, { m: "Claude Opus 5.5", t: 50_000, c: 5, n: 2, h: 0.5, tps: 40 }]);
+      // 本周总量 = Claude 池周期 + Gemini 池周期（各自独立窗口）
+      expect([rpcPayloads[0].p_week_tokens, rpcPayloads[0].p_week_cost_usd, rpcPayloads[0].p_week_call_count]).toEqual([750_000, 15, 7]);
       expect(JSON.parse(fs.readFileSync(cfgPath, "utf8")).arenaAlias).toBe("双机侠");
       rpcExists = false;
       const fcRpc2 = createLocalFamilyController(mockProvider, { stateRootDir: stateRoot, configDir, fetchImpl: rpcFetch });

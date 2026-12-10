@@ -14,12 +14,14 @@ const TOKENS_PER_MILLION = 1_000_000; // 每百万 Token 换算基数
  * 来源核验（2026-12）：
  * - Google Gemini API / Vertex AI：Neon $3/$0.15/$15、Hydrogen $1.5/$0.075/$7.5、Argon/Carbon $4/$0.20/$20（12/1 正式价）、3.1 Pro $2/$0.20/$12、3.8 Flash $0.75/$0.075/$3.75、2.5 Pro $1.25/$0.125/$10
  * - Anthropic Claude API：Fable 5 $10/$1/$50、Opus 5.5 $4/$0.20/$20、Opus 5/4.6~4.8 $5/$0.50/$25、Sonnet 5.5 $2/$0.10/$10、Sonnet 5 $2/$0.20/$10、Sonnet 4.6 $3/$0.30/$15、Haiku 4.5 $1/$0.10/$5
+ * - Claude 5 分钟写缓存价 = 输入价 × 1.25：AGY usage 不单列写缓存 Token，而 Agent 循环里未命中输入几乎全部写入缓存，故 Claude 未命中输入按写缓存价计
  */
 export const DEFAULT_MODEL_PRICING: ModelPriceRate[] = [
   {
     modelPattern: "fable",
     label: "Claude Fable 5",
     inputPerMillion: 10.0,
+    cacheWritePerMillion: 12.5,
     cacheReadPerMillion: 1.0,
     outputPerMillion: 50.0,
   },
@@ -27,6 +29,7 @@ export const DEFAULT_MODEL_PRICING: ModelPriceRate[] = [
     modelPattern: "opus 5.5",
     label: "Claude Opus 5.5",
     inputPerMillion: 4.0,
+    cacheWritePerMillion: 5.0,
     cacheReadPerMillion: 0.2,
     outputPerMillion: 20.0,
   },
@@ -34,6 +37,7 @@ export const DEFAULT_MODEL_PRICING: ModelPriceRate[] = [
     modelPattern: "opus",
     label: "Claude Opus",
     inputPerMillion: 5.0,
+    cacheWritePerMillion: 6.25,
     cacheReadPerMillion: 0.5,
     outputPerMillion: 25.0,
   },
@@ -41,6 +45,7 @@ export const DEFAULT_MODEL_PRICING: ModelPriceRate[] = [
     modelPattern: "sonnet 5.5",
     label: "Claude Sonnet 5.5",
     inputPerMillion: 2.0,
+    cacheWritePerMillion: 2.5,
     cacheReadPerMillion: 0.1,
     outputPerMillion: 10.0,
   },
@@ -48,6 +53,7 @@ export const DEFAULT_MODEL_PRICING: ModelPriceRate[] = [
     modelPattern: "sonnet 5",
     label: "Claude Sonnet 5",
     inputPerMillion: 2.0,
+    cacheWritePerMillion: 2.5,
     cacheReadPerMillion: 0.2,
     outputPerMillion: 10.0,
   },
@@ -55,6 +61,7 @@ export const DEFAULT_MODEL_PRICING: ModelPriceRate[] = [
     modelPattern: "sonnet",
     label: "Claude Sonnet",
     inputPerMillion: 3.0,
+    cacheWritePerMillion: 3.75,
     cacheReadPerMillion: 0.3,
     outputPerMillion: 15.0,
   },
@@ -62,6 +69,7 @@ export const DEFAULT_MODEL_PRICING: ModelPriceRate[] = [
     modelPattern: "haiku",
     label: "Claude Haiku 4.5",
     inputPerMillion: 1.0,
+    cacheWritePerMillion: 1.25,
     cacheReadPerMillion: 0.1,
     outputPerMillion: 5.0,
   },
@@ -177,7 +185,7 @@ export function matchModelRate(
  * 职责：根据单步输入、缓存读取与输出 Token 数量核算等效 API 成本及缓存节省成本。
  * 思路：
  *   1) 对三类 Token 计数做非负保护；
- *   2) 等效成本 = (input * inputRate + cacheRead * cacheReadRate + output * outputRate) / 1e6；
+ *   2) 等效成本 = (input * (cacheWriteRate ?? inputRate) + cacheRead * cacheReadRate + output * outputRate) / 1e6；
  *   3) 缓存节省 = max(0, cacheRead * (inputRate - cacheReadRate) / 1e6)。
  * 参数：inputTokens — 新增未缓存输入；cacheReadTokens — 缓存命中读取；outputTokens — 总输出；rate — 模型单价。
  * 返回值：包含 estimatedCostUsd 与 cacheSavedUsd 的金额对象（单位 USD）。
@@ -193,7 +201,7 @@ export function calculateStepCost(
   const safeOutput = Math.max(0, Number.isFinite(outputTokens) ? outputTokens : 0);
 
   const estimatedCostUsd =
-    (safeInput * rate.inputPerMillion +
+    (safeInput * (rate.cacheWritePerMillion ?? rate.inputPerMillion) +
       safeCacheRead * rate.cacheReadPerMillion +
       safeOutput * rate.outputPerMillion) /
     TOKENS_PER_MILLION;
