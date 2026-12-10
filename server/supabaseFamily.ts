@@ -32,12 +32,10 @@ export interface SupabaseFamilyLocalConfig {
   familySourceId?: string;
   familySourceIds?: string[];
 }
-
 export interface SupabaseFamilyBridgeOptions {
   configDir?: string;
   fetchImpl?: typeof fetch;
 }
-
 const SYNC_THROTTLE_MS = 45_000;
 const HIGH_CONTEXT_THRESHOLD = 400_000;
 
@@ -69,7 +67,6 @@ function normalizeSourceIds(raw: unknown): string[] {
   const arr = Array.isArray(raw) ? raw : typeof raw === "string" ? raw.split(",") : [];
   return [...new Set(arr.map((x) => String(x || "").trim()).filter((x) => x && x !== "all"))];
 }
-
 function getFamilySourceIds(cfg: SupabaseFamilyLocalConfig): string[] {
   return normalizeSourceIds(cfg.familySourceIds?.length ? cfg.familySourceIds : cfg.familySourceId);
 }
@@ -318,7 +315,6 @@ export function createSupabaseFamilyBridge(
     const handleOptedOut = () => {
       cfg.arenaOptIn = false; cfg.arenaRowCreated = false; saveCfg(cfg); lastArenaSyncedAtMs = 0; lastArenaSig = "";
     };
-
     // 优先走多机原子汇总 RPC（含分模型明细合并、保留云端花名/匿名且不复活已退榜用户）；旧库未加列时自动降级为无模型参数调用
     const rpcCall = (upsertEntry: boolean, withModels = true) => pgFetch(cfg, "rpc/mitok_sync_arena_device", {
       method: "POST",
@@ -689,7 +685,6 @@ export function createSupabaseFamilyBridge(
       replyJson(200, { ok: true });
       return true;
     }
-
     const rawCfg = loadCfg();
     const cfg = rawCfg ? await ensureAccessToken(rawCfg) : null;
     if (!cfg || !cfg.userUid) { replyJson(401, { error: "请先登录云端账号" }); return true; }
@@ -715,7 +710,6 @@ export function createSupabaseFamilyBridge(
       }
       return replyDash();
     }
-
     if (pathname === "/api/family/cloud/groups" && req.method === "POST") {
       const body = await readJsonBody(req, 8192);
       const seatCount = Math.max(2, Math.min(32, Math.round(Number(body.seatCount) || 5)));
@@ -734,7 +728,6 @@ export function createSupabaseFamilyBridge(
       const joined = r.data as { id?: string }; if (joined?.id) { cfg.activeGroupId = joined.id; saveCfg(cfg); }
       return replyDash(true);
     }
-
     if (pathname === "/api/family/cloud/select" && req.method === "POST") {
       const body = await readJsonBody(req, 4096); cfg.activeGroupId = String(body.groupId || "").trim() || undefined;
       saveCfg(cfg); return replyDash(true);
