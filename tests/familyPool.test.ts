@@ -92,7 +92,6 @@ describe("Family pool pure-percentage splitting, calibrated hole detection, and 
     });
     expect(cfg.members).toHaveLength(4);
     expect(cfg.members.every((m: { token?: string }) => typeof m.token === "string" && m.token.startsWith("mtk_"))).toBe(true);
-
     // 场景 1：零手动配置 USD 上限，直接靠官方总池剩 60%（总池已用 40%）按全车实测比例自动折算每人已用总池 %
     const snapNoCal = {
       syncedAt: new Date(nowMs - 60_000).toISOString(),
@@ -145,7 +144,6 @@ describe("Family pool pure-percentage splitting, calibrated hole detection, and 
     expect(alice.highContextCalls).toBe(1);
     expect(owner.usedPoolPct).toBe(10);
     expect(owner.status).toBe("ok");
-
     // 场景 2：主看板已有校准满额（50% 剩 = $100 → 满额 $200），官方剩 40%（掉血 $120）而全员仅报 $80 → 自动检出 $40 (33.3%) 黑洞
     const snapCal = {
       ...snapNoCal,
@@ -161,7 +159,6 @@ describe("Family pool pure-percentage splitting, calibrated hole detection, and 
     expect(calDash.pool.impliedPoolUsedUsd).toBe(120);
     expect(calDash.pool.unattributedCostUsd).toBe(40);
     expect(calDash.pool.unattributedPct).toBeCloseTo(33.3, 1);
-
     // 场景 3：距重置 10h 且总池剩 45% → 触发重置前宽限期，Alice 转为 grace
     const graceResetIso = new Date(nowMs + 10 * 3600_000).toISOString();
     const graceSnap = structuredClone(snapNoCal);
@@ -206,7 +203,6 @@ describe("deploy/remote-board/server.mjs family token isolation and owner contro
     });
     expect(loginRes.status).toBe(200);
     const viewCookie = (loginRes.headers.get("set-cookie") || "").split(";")[0];
-
     // 普通访客不能修改配置
     const forbiddenPut = await fetch(`${baseUrl}/api/family/config`, {
       method: "PUT",
@@ -214,7 +210,6 @@ describe("deploy/remote-board/server.mjs family token isolation and owner contro
       body: JSON.stringify({ enabled: true, members: [{ id: "m1", label: "A", weight: 1 }] }),
     });
     expect(forbiddenPut.status).toBe(403);
-
     // 车主解锁并保存 2 人均分（每人 50%）
     const unlockRes = await fetch(`${baseUrl}/api/family/unlock`, {
       method: "POST",
@@ -223,7 +218,6 @@ describe("deploy/remote-board/server.mjs family token isolation and owner contro
     });
     expect(unlockRes.status).toBe(200);
     const adminCookie = `${viewCookie}; ${(unlockRes.headers.get("set-cookie") || "").split(";")[0]}`;
-
     const saveRes = await fetch(`${baseUrl}/api/family/config`, {
       method: "PUT",
       headers: { "Content-Type": "application/json", Cookie: adminCookie },
@@ -240,16 +234,13 @@ describe("deploy/remote-board/server.mjs family token isolation and owner contro
     const savedDash = await saveRes.json();
     const memberB = savedDash.config.members.find((m: { id: string }) => m.id === "member-b");
     expect(memberB?.token).toMatch(/^mtk_/);
-
     // 普通只读访客不暴露任何成员 Token
     const readonlyDash = await fetch(`${baseUrl}/api/family`, { headers: { Cookie: viewCookie } }).then((r) => r.json());
     expect(readonlyDash.canManage).toBe(false);
     expect(readonlyDash.config.members.every((m: { token?: string }) => m.token === undefined)).toBe(true);
-
     // 成员 B 尝试读取或删除他人数据被 403 拦截
     expect((await fetch(`${baseUrl}/api/peer-ledger`, { headers: { "X-Push-Token": memberB.token } })).status).toBe(403);
     expect((await fetch(`${baseUrl}/api/peer-ledger/owner__mac`, { method: "DELETE", headers: { "X-Push-Token": memberB.token } })).status).toBe(403);
-
     // 成员 B 上报含敏感字段与官方总池剩 40% 的账本 → 强制脱敏并按总池已用 60% / 份额 50% 判为 over
     const nowIso = new Date().toISOString();
     const rawMemberLedger = {
@@ -293,14 +284,12 @@ describe("deploy/remote-board/server.mjs family token isolation and owner contro
     expect(postJson.familyBudget.fairSharePct).toBe(50);
     expect(postJson.familyBudget.usedPctOfShare).toBe(120);
     expect(postJson.familyBudget.status).toBe("over");
-
     const storedPeers = await fetch(`${baseUrl}/api/peer-ledger`, { headers: { "X-Push-Token": "owner-push-token" } }).then((r) => r.json());
     const storedConv = storedPeers.peers["member-b__macbook"].accounts[0].conversations[0];
     expect(storedConv.firstPromptPreview).toBe("");
     expect(storedConv.workspacePath).toBe("");
     expect(storedConv.title).not.toContain("机密");
     expect(storedConv.steps[0].toolNames).toEqual([]);
-
     // 车主标记停手并验证心跳拉回
     const actRes = await fetch(`${baseUrl}/api/family/members/member-b/action`, {
       method: "POST",
@@ -310,7 +299,6 @@ describe("deploy/remote-board/server.mjs family token isolation and owner contro
     expect(actRes.status).toBe(200);
     const myBudget = await fetch(`${baseUrl}/api/family/my-budget`, { headers: { "X-Push-Token": memberB.token } }).then((r) => r.json());
     expect(myBudget.familyBudget.status).toBe("paused");
-
     // 重置令牌后旧令牌立即失效
     expect((await fetch(`${baseUrl}/api/family/members/member-b/rotate-token`, { method: "POST", headers: { Cookie: adminCookie } })).status).toBe(200);
     expect((await fetch(`${baseUrl}/api/family/my-budget`, { headers: { "X-Push-Token": memberB.token } })).status).toBe(401);
@@ -661,7 +649,6 @@ describe("Generic Supabase/PostgREST family cloud sync bridge", () => {
     ], "7d", "tokens", "u1", "2026-12-07");
     expect(skewedBoard.benchmarks.medianCacheHitRate).toBeCloseTo(0.9, 4);
     expect(skewedBoard.benchmarks.medianTps).toBe(80);
-
     const todayBoard = computeArenaBoard(entries, "today", "tokens", "u1", "2026-12-07");
     expect([todayBoard.rows[0].userUid, todayBoard.rows[1].tokens, todayBoard.benchmarks.activeParticipants]).toEqual(["u1", 0, 1]);
     expect(computeArenaBoard(entries, "all", "tokens", "u2", "2026-12-07").rows[0].userUid).toBe("u2");
