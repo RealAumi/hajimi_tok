@@ -33,12 +33,15 @@ export interface CompactHookRouteHandlers {
 }
 
 /** 创建基于仓库 scripts/compact-reminder-hook.mjs 的压缩提醒 Hook 体检（10s 缓存）、修复与阈值配置控制器。 */
-export function createCompactHookController(repoRoot: string): Required<CompactHookRouteHandlers> {
+export function createCompactHookController(
+  repoRoot: string,
+  hookOptions?: { configPath?: string; homeDir?: string },
+): Required<CompactHookRouteHandlers> {
   type HookMod = {
-    inspectCompactReminderHookHealth: () => CompactHookHealth;
-    installCompactReminderHook: (opts?: { auto?: boolean }) => { installed: boolean; reason: string };
-    disableCompactReminderHook: () => { disabled: boolean; reason: string };
-    setCompactReminderThreshold?: (raw: number | string) => { saved: boolean; lockedByEnv?: boolean; reason: string };
+    inspectCompactReminderHookHealth: (opts?: Record<string, unknown>) => CompactHookHealth;
+    installCompactReminderHook: (opts?: Record<string, unknown>) => { installed: boolean; reason: string };
+    disableCompactReminderHook: (opts?: Record<string, unknown>) => { disabled: boolean; reason: string };
+    setCompactReminderThreshold?: (raw: number | string, opts?: Record<string, unknown>) => { saved: boolean; lockedByEnv?: boolean; reason: string };
   };
   const hookScript = path.join(repoRoot, "scripts", "compact-reminder-hook.mjs");
   const unavailable = (): CompactHookHealth => ({
@@ -57,7 +60,7 @@ export function createCompactHookController(repoRoot: string): Required<CompactH
     if (!fs.existsSync(hookScript)) return { ...unavailable(), repaired: false, message: "仓库脚本缺失" };
     const mod = await load();
     const res = mutate(mod);
-    const value = mod.inspectCompactReminderHookHealth();
+    const value = mod.inspectCompactReminderHookHealth(hookOptions);
     cached = { at: Date.now(), value };
     return { ...value, repaired: res.ok, message: res.reason };
   };
@@ -65,27 +68,27 @@ export function createCompactHookController(repoRoot: string): Required<CompactH
     getCompactHookHealth: async (force = false) => {
       if (!fs.existsSync(hookScript)) return unavailable();
       if (!force && cached && Date.now() - cached.at < 10_000) return cached.value;
-      const value = (await load()).inspectCompactReminderHookHealth();
+      const value = (await load()).inspectCompactReminderHookHealth(hookOptions);
       cached = { at: Date.now(), value };
       return value;
     },
     repairCompactHook: () => runMutation((mod) => {
-      const r = mod.installCompactReminderHook({ auto: false });
+      const r = mod.installCompactReminderHook({ ...hookOptions, auto: false });
       return { ok: r.installed, reason: r.reason };
     }),
     disableCompactHook: () => runMutation((mod) => {
-      const r = mod.disableCompactReminderHook();
+      const r = mod.disableCompactReminderHook(hookOptions);
       return { ok: r.disabled, reason: r.reason };
     }),
     setCompactHookThreshold: async (threshold: number | string) => {
       if (!fs.existsSync(hookScript)) return { ...unavailable(), saved: false, message: "仓库脚本缺失" };
       const mod = await load();
       if (typeof mod.setCompactReminderThreshold !== "function") {
-        const value = mod.inspectCompactReminderHookHealth();
+        const value = mod.inspectCompactReminderHookHealth(hookOptions);
         return { ...value, saved: false, message: "当前版本 Hook 脚本不支持阈值配置" };
       }
-      const res = mod.setCompactReminderThreshold(threshold);
-      const value = mod.inspectCompactReminderHookHealth();
+      const res = mod.setCompactReminderThreshold(threshold, hookOptions);
+      const value = mod.inspectCompactReminderHookHealth(hookOptions);
       cached = { at: Date.now(), value };
       return { ...value, saved: res.saved, ...(res.lockedByEnv ? { lockedByEnv: true } : {}), message: res.reason };
     },

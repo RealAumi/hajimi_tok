@@ -533,7 +533,12 @@ function inspectSingleHooksTarget(target, allTargets, { expectedCmd, explicitLas
   if (logInfo.exists && logInfo.active && logInfo.errorCount > 0) {
     const targetLastOkPath = resolveTargetLastOkPath(target, { explicitLastOkPath, homeDir });
     let lastOkAtMs = null;
-    if (targetLastOkPath) { try { lastOkAtMs = fs.statSync(targetLastOkPath).mtimeMs; } catch { /* ignore */ } }
+    if (targetLastOkPath) {
+      try {
+        const st = fs.lstatSync(targetLastOkPath);
+        if (st.isFile()) lastOkAtMs = st.mtimeMs;
+      } catch { /* ignore */ }
+    }
     const recoveredAfterError = logInfo.lastErrorAtMs !== null && lastOkAtMs !== null && lastOkAtMs > logInfo.lastErrorAtMs + 1000;
     const staleTransientTimeout = logInfo.allErrorsTransientTimeout && logInfo.lastErrorAtMs !== null && nowMs - logInfo.lastErrorAtMs > TRANSIENT_TIMEOUT_WINDOW_MS;
     if (!recoveredAfterError && !staleTransientTimeout) {

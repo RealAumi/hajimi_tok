@@ -1,6 +1,6 @@
 /**
  * Input: 本地 ~/.hamiji-sta/compact-hook-config.json、环境变量 MITOK_COMPACT_THRESHOLD_K 与 Hook 运行时/体检目标路径。
- * Output: 导出上下文压缩提醒阈值解析/保存（支持 150K~480K 可配置与动态周期回落重置线计算）及按原生/T3 实例隔离的 last-ok 心跳路径解析。
+ * Output: 导出上下文压缩提醒阈值解析/保存（支持 150K~480K 可配置、读写共用环境变量有效性校验与动态周期回落重置线）及按原生/T3 实例隔离的防符号链接覆盖 last-ok 心跳工具。
  * Pos: 上下文压缩提醒 Hook 的阈值配置与分端心跳辅助模块（scripts/compact-hook-config.mjs）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -79,6 +79,13 @@ function resolveConfigFilePath(options = {}) {
   return DEFAULT_CONFIG_PATH;
 }
 
+/** 统一解析环境变量 MITOK_COMPACT_THRESHOLD_K 中的合法阈值覆盖（读写共用，无效或越界文本返回 null） */
+function parseEnvThresholdOverride(envObj) {
+  const envRaw = envObj?.MITOK_COMPACT_THRESHOLD_K;
+  if (typeof envRaw !== "string" || !envRaw.trim()) return null;
+  return parseCompactThresholdInput(envRaw, { strict: true });
+}
+
 /**
  * 职责：按优先级解析当前生效的上下文提醒阈值（显式入参 > 环境变量 MITOK_COMPACT_THRESHOLD_K > 本地配置文件 > 默认 400K）。
  * 参数：options - 可选 thresholdTokens、thresholdK、configPath、homeDir、env。
@@ -99,17 +106,14 @@ export function resolveCompactThreshold(options = {}) {
   }
 
   const envObj = options.env || process.env;
-  const envRaw = envObj?.MITOK_COMPACT_THRESHOLD_K;
-  if (typeof envRaw === "string" && envRaw.trim()) {
-    const parsed = parseCompactThresholdInput(envRaw, { strict: false });
-    if (parsed) {
-      return {
-        ...parsed,
-        cycleResetTokens: computeCycleResetTokens(parsed.thresholdTokens),
-        source: "env",
-        lockedByEnv: true,
-      };
-    }
+  const envParsed = parseEnvThresholdOverride(envObj);
+  if (envParsed) {
+    return {
+      ...envParsed,
+      cycleResetTokens: computeCycleResetTokens(envParsed.thresholdTokens),
+      source: "env",
+      lockedByEnv: true,
+    };
   }
 
   const configPath = resolveConfigFilePath(options);
@@ -147,14 +151,14 @@ export function resolveCompactThreshold(options = {}) {
  */
 export function saveCompactThreshold(rawValue, options = {}) {
   const envObj = options.env || process.env;
-  if (typeof envObj?.MITOK_COMPACT_THRESHOLD_K === "string" && envObj.MITOK_COMPACT_THRESHOLD_K.trim()) {
-    const cur = resolveCompactThreshold(options);
+  const envParsed = parseEnvThresholdOverride(envObj);
+  if (envParsed) {
     return {
       saved: false,
       lockedByEnv: true,
-      thresholdK: cur.thresholdK,
-      thresholdTokens: cur.thresholdTokens,
-      reason: `当前由环境变量 MITOK_COMPACT_THRESHOLD_K=${envObj.MITOK_COMPACT_THRESHOLD_K.trim()} 锁定，请先移除该环境变量`,
+      thresholdK: envParsed.thresholdK,
+      thresholdTokens: envParsed.thresholdTokens,
+      reason: "当前由环境变量 MITOK_COMPACT_THRESHOLD_K 锁定，请先移除该环境变量",
     };
   }
 
@@ -167,21 +171,55 @@ export function saveCompactThreshold(rawValue, options = {}) {
   }
 
   const configPath = resolveConfigFilePath(options) || DEFAULT_CONFIG_PATH;
-  fs.mkdirSync(path.dirname(configPath), { recursive: true });
+  const configDir = path.dirname(configPath);
+  fs.mkdirSync(configDir, { recursive: true });
   const payload = {
     thresholdK: parsed.thresholdK,
     thresholdTokens: parsed.thresholdTokens,
     updatedAt: new Date().toISOString(),
   };
-  const tmp = `${configPath}.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString("hex")}.tmp`;
-  fs.writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
-  fs.renameSync(tmp, configPath);
+  const tmp = path.join(configDir, `.${path.basename(configPath)}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString("hex")}.tmp`);
+  try {
+    fs.writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, { encoding: "utf8", flag: "wx", mode: 0o600 });
+    fs.renameSync(tmp, configPath);
+  } catch (err) {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+    throw err;
+  }
   return {
     saved: true,
     thresholdK: parsed.thresholdK,
     thresholdTokens: parsed.thresholdTokens,
     reason: `已将上下文提醒阈值设为 ${parsed.thresholdK}K（免重启客户端实时生效）`,
   };
+}
+
+/**
+ * 职责：在状态目录内独占创建临时文件并原子替换心跳目录项，绝不跟随符号链接覆盖外部目标文件。
+ * 参数：lastOkPath - 分端心跳文件路径；options - 可选 nowMs、throttleMs（默认 30s）。
+ * 返回值：实际执行原子写入返回 true，节流跳过或目录冲突返回 false。
+ */
+export function touchScopedLastOkFile(lastOkPath, { nowMs = Date.now(), throttleMs = 30_000 } = {}) {
+  if (!lastOkPath) return false;
+  let existing = null;
+  try {
+    existing = fs.lstatSync(lastOkPath);
+  } catch { /* 文件尚未创建 */ }
+  if (existing) {
+    if (existing.isDirectory()) return false;
+    if (existing.isFile() && nowMs - existing.mtimeMs < throttleMs) return false;
+  }
+  const stateDir = path.dirname(lastOkPath);
+  fs.mkdirSync(stateDir, { recursive: true });
+  const tmp = path.join(stateDir, `.${path.basename(lastOkPath)}.${process.pid}.${nowMs}.${crypto.randomBytes(4).toString("hex")}.tmp`);
+  try {
+    fs.writeFileSync(tmp, `${new Date(nowMs).toISOString()}\n`, { encoding: "utf8", flag: "wx", mode: 0o600 });
+    fs.renameSync(tmp, lastOkPath);
+    return true;
+  } catch {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+    return false;
+  }
 }
 
 /** 为体检目标解析独立的 last-ok 心跳路径（原生与各 T3 实例互不串扰，防原生成功掩盖 T3 报错） */

@@ -19,6 +19,7 @@ import {
   computeCycleResetTokens,
   resolveCompactThreshold,
   resolveTranscriptLastOkPath,
+  touchScopedLastOkFile,
 } from "./compact-hook-config.mjs";
 import {
   DEFAULT_OPT_OUT_PATH,
@@ -47,6 +48,7 @@ export {
   resolveCompactThreshold,
   resolveTranscriptLastOkPath,
   setCompactReminderThreshold,
+  touchScopedLastOkFile,
   uninstallCompactReminderHook,
 };
 
@@ -322,14 +324,9 @@ if (isDirectRun) {
       try {
         const payload = raw.trim() ? JSON.parse(raw) : {};
         process.stdout.write(`${JSON.stringify(handleHookPayload(payload, { configPath: DEFAULT_CONFIG_PATH }))}\n`);
-        // 按原生 / T3 实例分别节流记录最近一次成功执行时间戳（30s），避免跨端互掩报错
+        // 按原生 / T3 实例分别节流记录最近一次成功执行时间戳（30s），独占临时文件原子替换绝不跟随符号链接
         try {
-          const lastOkPath = resolveTranscriptLastOkPath(payload?.transcriptPath);
-          const prevMtime = fs.existsSync(lastOkPath) ? fs.statSync(lastOkPath).mtimeMs : 0;
-          if (Date.now() - prevMtime >= 30_000) {
-            fs.mkdirSync(path.dirname(lastOkPath), { recursive: true });
-            fs.writeFileSync(lastOkPath, `${new Date().toISOString()}\n`, "utf8");
-          }
+          touchScopedLastOkFile(resolveTranscriptLastOkPath(payload?.transcriptPath));
         } catch { /* ignore */ }
       } catch {
         // 异常静默降级，绝不阻塞主会话

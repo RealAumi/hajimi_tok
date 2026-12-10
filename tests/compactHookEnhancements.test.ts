@@ -1,6 +1,6 @@
 /**
- * Input: vitest 断言工具、node:crypto/fs/net/os/path/child_process，server/app HTTP 服务工厂以及 scripts/compact-reminder-hook.mjs 导出函数。
- * Output: 覆盖 T3 多会话并发日志聚合、无引号 panic 日志捕获、原生/T3 分端 last-ok 心跳隔离、可配置阈值（150K~480K 与动态回落重置线）、跨阈值去重、CLI --set-threshold 与 POST /api/hook/compact/config 路由测试。
+ * Input: vitest 断言工具、node:crypto/fs/net/os/path/child_process，server/app HTTP 服务工厂与 createCompactHookController 以及 scripts/compact-reminder-hook.mjs 导出函数。
+ * Output: 覆盖 T3 多会话并发日志聚合、无引号 panic 日志捕获、原生/T3 分端 last-ok 心跳隔离与防符号链接覆盖回归、可配置阈值（150K~480K 与动态回落重置线）、环境变量合法锁定/无效回退与防原值回显、CLI --set-threshold 与 POST /api/hook/compact/config 路由测试。
  * Pos: 上下文压缩提醒 Hook 体检边界与可配置阈值专项单元测试套件（tests/compactHookEnhancements.test.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -14,7 +14,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import type { CompactHookHealth, TelemetryProvider } from "../src/types/telemetry";
-import { createTelemetryHttpServer } from "../server/app";
+import { createCompactHookController, createTelemetryHttpServer } from "../server/app";
 
 const SCRIPT_ABS = path.resolve(process.cwd(), "scripts/compact-reminder-hook.mjs");
 
@@ -36,6 +36,7 @@ interface EnhancedHookModule {
     reason: string;
   };
   resolveTranscriptLastOkPath: (transcriptPath: string, opts?: { homeDir?: string }) => string;
+  touchScopedLastOkFile: (lastOkPath: string, opts?: { nowMs?: number; throttleMs?: number }) => boolean;
   handlePreInvocation: (payload: Record<string, unknown>, extraOpts?: Record<string, unknown>) => Record<string, unknown>;
   handleStop: (payload: Record<string, unknown>, extraOpts?: Record<string, unknown>) => Record<string, unknown>;
   installCompactReminderHook: (opts?: Record<string, unknown>) => { installed: boolean; reason: string };
@@ -180,6 +181,40 @@ describe("Compact Hook T3 Multi-Log, Scoped Heartbeat & Configurable Threshold",
     expect(fs.existsSync(nativeLastOk)).toBe(false);
   });
 
+  it("atomically replaces symlinked heartbeat entries without modifying the link target while updating normal heartbeats", async () => {
+    const mod = (await import(pathToFileURL(SCRIPT_ABS).href)) as EnhancedHookModule;
+    const homeDir = mkTmp("hamiji-heartbeat-symlink-");
+    const targetFile = path.join(homeDir, "precious-target.txt");
+    const originalContent = "KEEP_THIS_CONTENT_INTACT\nLINE_2\n";
+    fs.writeFileSync(targetFile, originalContent, "utf8");
+
+    const hash = crypto.createHash("sha256").update("antigravity").digest("hex");
+    const t3Transcript = path.join(homeDir, ".t3", "userdata", "providers", "antigravity", hash, "antigravity-acp", "brain", "c1", "transcript.jsonl");
+    const t3LastOk = mod.resolveTranscriptLastOkPath(t3Transcript, { homeDir });
+    fs.mkdirSync(path.dirname(t3LastOk), { recursive: true });
+    fs.symlinkSync(targetFile, t3LastOk);
+
+    // 1. CLI stdin 刷新符号链接位置的心跳：目标文件内容必须完整无损，且心跳目录项被原子替换为普通文件
+    execFileSync(process.execPath, [SCRIPT_ABS], {
+      input: JSON.stringify({ transcriptPath: t3Transcript }),
+      env: { ...process.env, HOME: homeDir },
+      encoding: "utf8",
+    });
+    expect(fs.readFileSync(targetFile, "utf8")).toBe(originalContent);
+    expect(fs.lstatSync(t3LastOk).isSymbolicLink()).toBe(false);
+    expect(fs.lstatSync(t3LastOk).isFile()).toBe(true);
+
+    // 2. 普通心跳文件：30s 节流窗内跳过，超过 30s 后正常原子更新内容与 mtime
+    const t1 = Date.now() + 60_000;
+    const oldTime = new Date(t1 - 5_000);
+    fs.utimesSync(t3LastOk, oldTime, oldTime);
+    expect(mod.touchScopedLastOkFile(t3LastOk, { nowMs: t1, throttleMs: 30_000 })).toBe(false);
+    const t2 = t1 + 60_000;
+    expect(mod.touchScopedLastOkFile(t3LastOk, { nowMs: t2, throttleMs: 30_000 })).toBe(true);
+    expect(fs.readFileSync(t3LastOk, "utf8").trim()).toBe(new Date(t2).toISOString());
+    expect(fs.readFileSync(targetFile, "utf8")).toBe(originalContent);
+  });
+
   it("supports configurable 150K~480K threshold with dynamic cycle reset, env override, CLI flag, and HTTP config API", async () => {
     const mod = (await import(pathToFileURL(SCRIPT_ABS).href)) as EnhancedHookModule;
     const homeDir = mkTmp("hamiji-threshold-");
@@ -247,14 +282,50 @@ describe("Compact Hook T3 Multi-Log, Scoped Heartbeat & Configurable Threshold",
     expect(stopRes.decision).toBe("continue");
     expect(stopRes.reason).toContain("[CONTEXT_COMPACT_300K_STOP]");
 
-    // 3. 环境变量 MITOK_COMPACT_THRESHOLD_K 优先于配置文件并锁定写入
-    const envRes = mod.resolveCompactThreshold({ configPath, env: { MITOK_COMPACT_THRESHOLD_K: "350" } });
+    // 3. 环境变量 MITOK_COMPACT_THRESHOLD_K 合法值优先并锁定保存（且绝不回显原始值）；无效/越界文本读写一致回退且不泄露原值
+    const envRes = mod.resolveCompactThreshold({ configPath, env: { MITOK_COMPACT_THRESHOLD_K: "350K" } });
     expect(envRes.thresholdK).toBe(350);
     expect(envRes.source).toBe("env");
     expect(envRes.lockedByEnv).toBe(true);
-    const lockedSave = mod.setCompactReminderThreshold(280, { configPath, env: { MITOK_COMPACT_THRESHOLD_K: "350" } });
+    const lockedSave = mod.setCompactReminderThreshold(280, { configPath, env: { MITOK_COMPACT_THRESHOLD_K: "350K" } });
     expect(lockedSave.saved).toBe(false);
     expect(lockedSave.lockedByEnv).toBe(true);
+    expect(lockedSave.reason).toContain("MITOK_COMPACT_THRESHOLD_K");
+    expect(lockedSave.reason).not.toContain("350K");
+
+    for (const invalidVal of ["secret-invalid-text", "999", "50"]) {
+      const fallback = mod.resolveCompactThreshold({ configPath, env: { MITOK_COMPACT_THRESHOLD_K: invalidVal } });
+      expect(fallback.source).toBe("file");
+      expect(fallback.thresholdK).toBe(300);
+      expect(fallback.lockedByEnv).toBe(false);
+      const allowedSave = mod.setCompactReminderThreshold(280, { configPath, env: { MITOK_COMPACT_THRESHOLD_K: invalidVal } });
+      expect(allowedSave.saved).toBe(true);
+      expect(allowedSave.thresholdK).toBe(280);
+      expect(allowedSave.reason).not.toContain(invalidVal);
+      // 恢复为 300 便于后续用例断言
+      expect(mod.setCompactReminderThreshold(300, { configPath }).saved).toBe(true);
+    }
+
+    // 3.5 CLI 在无效环境变量下仍允许 --set-threshold 且绝不回显环境变量文本；合法环境变量下锁定退出非零且仅提变量名
+    const invalidCliOut = execFileSync(process.execPath, [SCRIPT_ABS, "--set-threshold", "270"], {
+      env: { ...process.env, HOME: homeDir, MITOK_COMPACT_THRESHOLD_K: "bad-secret-value" },
+      encoding: "utf8",
+    });
+    expect(invalidCliOut).toContain("270K");
+    expect(invalidCliOut).not.toContain("bad-secret-value");
+
+    let lockedCliErr = "";
+    try {
+      execFileSync(process.execPath, [SCRIPT_ABS, "--set-threshold", "260"], {
+        env: { ...process.env, HOME: homeDir, MITOK_COMPACT_THRESHOLD_K: "360K" },
+        encoding: "utf8",
+      });
+    } catch (err) {
+      const e = err as { stdout?: string; stderr?: string };
+      lockedCliErr = `${e.stdout || ""}${e.stderr || ""}`;
+    }
+    expect(lockedCliErr).toContain("MITOK_COMPACT_THRESHOLD_K");
+    expect(lockedCliErr).not.toContain("360K");
 
     // 4. CLI --set-threshold 与 --status 端到端联动
     fs.mkdirSync(path.join(homeDir, ".gemini", "config"), { recursive: true });
@@ -333,6 +404,45 @@ describe("Compact Hook T3 Multi-Log, Scoped Heartbeat & Configurable Threshold",
       expect(lockRes.status).toBe(409);
     } finally {
       await new Promise<void>((r) => srv.close(() => r()));
+    }
+
+    // 5.5 真实 createCompactHookController 端到端验证合法/无效环境变量经本地 HTTP 响应绝不回显原始值
+    const prevEnvThreshold = process.env.MITOK_COMPACT_THRESHOLD_K;
+    const ctrlConfigPath = path.join(mkTmp("hamiji-ctrl-cfg-"), "compact-hook-config.json");
+    const realCtrl = createCompactHookController(process.cwd(), { homeDir, configPath: ctrlConfigPath });
+    const realSrv = createTelemetryHttpServer(provider, realCtrl);
+    await new Promise<void>((r) => realSrv.listen(0, "127.0.0.1", r));
+    const realPort = (realSrv.address() as AddressInfo).port;
+    try {
+      process.env.MITOK_COMPACT_THRESHOLD_K = " 355k ";
+      const envLockedRes = await fetch(`http://127.0.0.1:${realPort}/api/hook/compact/config`, {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ thresholdK: 280 }),
+      });
+      expect(envLockedRes.status).toBe(409);
+      const envLockedText = await envLockedRes.text();
+      expect(envLockedText).not.toContain("355k");
+      const envLockedJson = JSON.parse(envLockedText) as CompactHookHealth & { saved: boolean; lockedByEnv?: boolean; message: string };
+      expect(envLockedJson.saved).toBe(false);
+      expect(envLockedJson.lockedByEnv).toBe(true);
+      expect(envLockedJson.thresholdK).toBe(355);
+      expect(envLockedJson.message).toContain("MITOK_COMPACT_THRESHOLD_K");
+      expect(envLockedJson.message).not.toContain("355");
+
+      process.env.MITOK_COMPACT_THRESHOLD_K = "invalid-raw-secret-token";
+      const invalidEnvPost = await fetch(`http://127.0.0.1:${realPort}/api/hook/compact/config`, {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ thresholdK: 290 }),
+      });
+      expect(invalidEnvPost.status).toBe(200);
+      const invalidEnvPostText = await invalidEnvPost.text();
+      expect(invalidEnvPostText).not.toContain("invalid-raw-secret-token");
+      const invalidEnvPostJson = JSON.parse(invalidEnvPostText) as CompactHookHealth & { saved: boolean };
+      expect(invalidEnvPostJson.saved).toBe(true);
+      expect(invalidEnvPostJson.thresholdK).toBe(290);
+      expect(invalidEnvPostJson.thresholdLockedByEnv).toBeUndefined();
+    } finally {
+      if (prevEnvThreshold === undefined) delete process.env.MITOK_COMPACT_THRESHOLD_K;
+      else process.env.MITOK_COMPACT_THRESHOLD_K = prevEnvThreshold;
+      await new Promise<void>((r) => realSrv.close(() => r()));
     }
 
     const bare = createTelemetryHttpServer(provider);

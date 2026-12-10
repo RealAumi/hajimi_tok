@@ -7,7 +7,7 @@
 - `update.mjs`｜手动与常驻后台共用自更新脚本（进程锁、干净工作区校验、`git fetch` + `pull --ff-only`、`.git/mitok-last-build-head` 陈旧构建兜底补编、按需 `npm ci` + `build` 失败自动回滚 `reset --hard` 与依赖、XML 反转义 plist 识别、重启常驻与可选仓库外 `~/.config/mitok/post-update.sh` 远程同步钩子）
 - `statusline-bridge.mjs`｜可选 `agy` CLI 官方 `statusLine` 配额桥接（支持 `--install` 无侵入升级旧 Node 路径并拒绝覆盖自定义包装命令，及 `--login` 多账号隔离周剩同步与退出码校验）
 - `compact-reminder-hook.mjs`｜Antigravity 与 T3 Code 全局上下文 `/compact`（默认 400K，支持 150K~480K 可配置与动态周期回落重置）与家庭拼车预算联合轻量软提醒 Hook 运行时入口（`PreInvocation` + `Stop` 单次兜底、分端 `last-ok` 心跳写入、`--set-threshold <K>`，并重导出多端生命周期与健康体检接口）
-- `compact-hook-config.mjs`｜上下文压缩提醒阈值解析/原子保存（环境变量 `MITOK_COMPACT_THRESHOLD_K` > `~/.hamiji-sta/compact-hook-config.json` > 默认 400K、动态周期重置线）与原生/T3 分端 `last-ok` 心跳路径解析模块
+- `compact-hook-config.mjs`｜上下文压缩提醒阈值解析/原子保存（环境变量 `MITOK_COMPACT_THRESHOLD_K` 读写统一校验防原值回显 > `~/.hamiji-sta/compact-hook-config.json` > 默认 400K、动态周期重置线）与原生/T3 分端防符号链接覆盖 `last-ok` 心跳工具模块
 - `compact-hook-logs.mjs`｜Antigravity 与 T3 Code 多活跃 ACP 运行日志采集与聚合模块（单实例最多并发扫描最新 8 份日志、兼容有/无引号 `failed`/`panicked` 日志格式并按报错进程最晚启动时刻判定 `needsRestart`）
 - `compact-hook-lifecycle.mjs`｜上下文压缩提醒 Hook 多端生命周期管理与健康体检（自动发现原生 `~/.gemini` 与全部活跃 T3 Code 隔离 `providers/antigravity/*/config/hooks.json`、软链保护与真实路径去重、遗留旧脚本自迁移、拒绝覆盖自定义与含 shell 串接符命令、分端心跳隔离与多日志联合体检 `--status`）
 - `family-budget-hook.mjs`｜本地家庭拼车 / 个人预算分级软提醒护栏模块（读取 `~/.config/mitok/family-budget.json`，支持 80% 周期单次预警、100% 红线冷却提醒、车主暂停提醒与重置前宽限静默）
