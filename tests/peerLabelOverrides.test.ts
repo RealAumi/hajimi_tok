@@ -377,5 +377,24 @@ describe("Server-side PEER_LABEL_OVERRIDES & Remote Pi Isolation", () => {
     expect(mergedAgy.conversations[0].title).toBe("air 会话 (agy-p1)");
     expect(mergedAgy.conversations[0].workspaceName).toBe("air");
     expect(mergedAgy.liveQuota?.["pool:gemini"]?.remainingPct).toBe(88);
+
+    // 按当前源与模型池过滤副机徽标：无数据的副机（如 peer-2 在 Antigravity/Pi 下、全部副机在 Claude 池下）一律隐藏
+    const sourcesWithPi = [...baseSources, { id: "pi:google-ai-ultra", label: "Pi · Google AI Ultra", kind: "pi" }];
+    const piGeminiPeers = buildRemotePeerSyncStatuses(peerState, nowMs, {
+      sourceParam: "pi:google-ai-ultra",
+      baseSources: sourcesWithPi,
+      modelQuery: "pool:gemini",
+      quotaWindow: { mode: "7d", windowStart: "2026-12-03T03:00:00.000Z", windowEnd: "2026-12-10T04:00:00.000Z" },
+    });
+    expect(piGeminiPeers.map((p: { peerId: string; conversationCount: number }) => [p.peerId, p.conversationCount])).toEqual([
+      ["helena-macbook-air", 1],
+    ]);
+    const piClaudePeers = buildRemotePeerSyncStatuses(peerState, nowMs, {
+      sourceParam: "pi:google-ai-ultra",
+      baseSources: sourcesWithPi,
+      modelQuery: "pool:claude",
+      quotaWindow: { mode: "7d", windowStart: "2026-12-03T03:00:00.000Z", windowEnd: "2026-12-10T04:00:00.000Z" },
+    });
+    expect(piClaudePeers).toEqual([]);
   });
 });

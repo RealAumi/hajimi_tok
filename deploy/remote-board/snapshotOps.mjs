@@ -1,11 +1,12 @@
 /**
- * Input: Node 22 内置 crypto/fs/path/zlib、主快照视图对象、增量补丁 payload、副机账本状态、筛选参数与目标会话 ID。
+ * Input: Node 22 内置 crypto/fs/path/zlib、./modelPools.mjs、主快照视图对象、增量补丁 payload、副机账本状态、筛选参数与目标会话 ID。
  * Output: 导出 formatBeijingTime、applyViewPatch、applyDeltaSnapshot、applySyncLabel、stampFullViewRevs、parseSealedWindowBounds、resolveSummaryViewKey、getPeerConvIndex、buildPeerScopedViewShell、finalizePeerScopedView、filterSummaryInMemory、slimSummaryForWire、optimizeAppHtml、extractEntryAssetUrls、sendCompressedHtml、overlayLiveCalibrations、buildRemotePeerSyncStatuses 与 buildSyntheticConversationDetail。
  * Pos: 远程只读镜像的纯函数快照增量合并、单视图指纹、副机步时间戳预索引、单副机视图壳构造、内存筛选、轻量 HTML 压缩直出、实时周校准叠加、副机健康状态汇总与合成详情模块（deploy/remote-board/snapshotOps.mjs）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import crypto from "node:crypto";
 import zlib from "node:zlib";
+import { matchesModelQuery } from "./modelPools.mjs";
 
 const SEALED_WINDOW_RE = /^window:(\d+):(\d+)$/;
 const SEALED_GRACE_MS = 5 * 60_000;
@@ -399,42 +400,110 @@ export function buildSyntheticConversationDetail(snap, convId, source) {
 const PEER_ONLINE_MAX_AGE_MS = 30 * 60_000;
 const PEER_STALE_MAX_AGE_MS = 6 * 3_600_000;
 
-/** 从云端 peerStore 状态提取各台副机的同步健康摘要（与本机 peerLedger.ts 保持一致阈值） */
-export function buildRemotePeerSyncStatuses(peerState, nowMs = Date.now()) {
+function resolvePeerAccTargetId(acc, peerId, keyToSource, sourceById) {
+  if (acc?.kind === "pi" || String(acc?.sourceId || "").startsWith("pi:")) {
+    return acc.sourceId && sourceById.has(acc.sourceId) ? acc.sourceId : `peer:${peerId}:${acc.sourceId || "pi:google-ai-ultra"}`;
+  }
+  const ak = typeof acc?.accountKey === "string" ? acc.accountKey.trim() : "";
+  if (ak) return keyToSource.has(ak) ? keyToSource.get(ak).id : `peer:${peerId}:${acc.sourceId || "default"}`;
+  if (acc?.targetSourceId && sourceById.has(acc.targetSourceId)) return acc.targetSourceId;
+  if (acc?.sourceId && sourceById.has(acc.sourceId)) return acc.sourceId;
+  return `peer:${peerId}:${acc?.sourceId || "default"}`;
+}
+
+/** 从云端 peerStore 状态提取各台副机的同步健康摘要（与本机 peerLedger.ts 保持一致阈值；传入 scope 时按当前源/周期/模型过滤，仅保留有数据的副机） */
+export function buildRemotePeerSyncStatuses(peerState, nowMs = Date.now(), scope = null) {
   const peers = peerState?.peers && typeof peerState.peers === "object" ? Object.values(peerState.peers) : [];
   if (peers.length === 0) return [];
-  return peers
-    .filter((p) => p && typeof p === "object" && Array.isArray(p.accounts))
-    .map((p) => {
-      const peerId = String(p.peerId || "").trim() || "peer";
-      const syncedAt = typeof p.syncedAt === "string" ? p.syncedAt : "";
-      const syncedMs = Date.parse(syncedAt);
-      const ageMs = Number.isFinite(syncedMs) ? Math.max(0, nowMs - syncedMs) : -1;
-      const status =
-        ageMs >= 0 && ageMs <= PEER_ONLINE_MAX_AGE_MS
-          ? "online"
-          : ageMs >= 0 && ageMs <= PEER_STALE_MAX_AGE_MS
-            ? "stale"
-            : "offline";
-      let conversationCount = 0;
-      let hasLifetimeBaseline = false;
+  const sourceParam = scope ? String(scope.sourceParam || "all").trim() || "all" : "";
+  const modelQuery = scope ? String(scope.modelQuery || "").trim() : "";
+  const keyToSource = new Map();
+  const sourceById = new Map();
+  if (scope) {
+    const cmp = (a, b) => (a.id === b.id ? 0 : a.id === "native" ? -1 : b.id === "native" ? 1 : a.id.localeCompare(b.id));
+    for (const s of Array.isArray(scope.baseSources) ? scope.baseSources : []) {
+      if (!s?.id) continue;
+      sourceById.set(s.id, s);
+      const ak = typeof s.accountKey === "string" ? s.accountKey.trim() : "";
+      if (!ak) continue;
+      const prev = keyToSource.get(ak);
+      if (!prev || cmp(s, prev) < 0) keyToSource.set(ak, s);
+    }
+  }
+  const qw = scope?.quotaWindow;
+  const qwMode = String(qw?.mode || "all").trim();
+  const baseStartMs = qw?.windowStart ? Date.parse(qw.windowStart) : NaN;
+  const baseEndMs = qw?.windowEnd ? Date.parse(qw.windowEnd) : NaN;
+  const isUnboundedIdle = Boolean(scope && qw && qwMode !== "all" && !Number.isFinite(baseStartMs) && !Number.isFinite(baseEndMs));
+  const mergedIdsByPeer = new Map();
+  if (Array.isArray(scope?.mergedConversations)) {
+    for (const c of scope.mergedConversations) {
+      if (!c?.peerId || !c.conversationId) continue;
+      if ((Number(c.totalTokens) || 0) <= 0 && (Number(c.callCount) || 0) <= 0) continue;
+      let set = mergedIdsByPeer.get(c.peerId);
+      if (!set) { set = new Set(); mergedIdsByPeer.set(c.peerId, set); }
+      set.add(c.conversationId);
+    }
+  }
+  const out = [];
+  for (const p of peers) {
+    if (!p || typeof p !== "object" || !Array.isArray(p.accounts)) continue;
+    const peerId = String(p.peerId || "").trim() || "peer";
+    const syncedAt = typeof p.syncedAt === "string" ? p.syncedAt : "";
+    const syncedMs = Date.parse(syncedAt);
+    const ageMs = Number.isFinite(syncedMs) ? Math.max(0, nowMs - syncedMs) : -1;
+    const status =
+      ageMs >= 0 && ageMs <= PEER_ONLINE_MAX_AGE_MS
+        ? "online"
+        : ageMs >= 0 && ageMs <= PEER_STALE_MAX_AGE_MS
+          ? "stale"
+          : "offline";
+    let conversationCount = 0;
+    let hasLifetimeBaseline = false;
+    if (!scope) {
       for (const acc of p.accounts) {
         if (Array.isArray(acc?.conversations)) conversationCount += acc.conversations.length;
-        if (Number.isFinite(Number(acc?.lifetimeTotalTokens)) && Number(acc?.lifetimeTotalTokens) > 0) {
-          hasLifetimeBaseline = true;
+        if (Number.isFinite(Number(acc?.lifetimeTotalTokens)) && Number(acc?.lifetimeTotalTokens) > 0) hasLifetimeBaseline = true;
+      }
+    } else {
+      const matchedIds = new Set(mergedIdsByPeer.get(peerId) || []);
+      for (const acc of p.accounts) {
+        if (Number.isFinite(Number(acc?.lifetimeTotalTokens)) && Number(acc?.lifetimeTotalTokens) > 0) hasLifetimeBaseline = true;
+        if (!Array.isArray(acc?.conversations) || acc.conversations.length === 0) continue;
+        const targetId = resolvePeerAccTargetId(acc, peerId, keyToSource, sourceById);
+        if (sourceParam !== "all" && targetId !== sourceParam) continue;
+        const sw = scope.sourceWindows?.[targetId];
+        const sMs = sw && Number.isFinite(sw.startMs) ? sw.startMs : baseStartMs;
+        const eMs = sw && Number.isFinite(sw.endMs) ? sw.endMs : baseEndMs;
+        if (isUnboundedIdle && !Number.isFinite(sMs) && !Number.isFinite(eMs)) continue;
+        for (const conv of acc.conversations) {
+          if (!conv?.conversationId || matchedIds.has(conv.conversationId)) continue;
+          const idx = getPeerConvIndex(conv);
+          if (idx.steps.length === 0) continue;
+          if (Number.isFinite(sMs) && idx.maxTs < sMs) continue;
+          if (Number.isFinite(eMs) && idx.minTs >= eMs) continue;
+          const hit = idx.steps.some((st) => {
+            if (Number.isFinite(sMs) && st._ts < sMs) return false;
+            if (Number.isFinite(eMs) && st._ts >= eMs) return false;
+            return matchesModelQuery(st.modelName || conv.primaryModel || "", st.modelId || "", modelQuery);
+          });
+          if (hit) matchedIds.add(conv.conversationId);
         }
       }
-      return {
-        peerId,
-        label: (typeof p.label === "string" && p.label.trim()) || peerId,
-        syncedAt,
-        ageMs,
-        status,
-        conversationCount,
-        hasLifetimeBaseline,
-      };
-    })
-    .sort((a, b) => a.peerId.localeCompare(b.peerId));
+      conversationCount = matchedIds.size;
+      if (conversationCount === 0) continue;
+    }
+    out.push({
+      peerId,
+      label: (typeof p.label === "string" && p.label.trim()) || peerId,
+      syncedAt,
+      ageMs,
+      status,
+      conversationCount,
+      hasLifetimeBaseline,
+    });
+  }
+  return out.sort((a, b) => a.peerId.localeCompare(b.peerId));
 }
 
 /** 剥离同源 /assets/* 上的 crossorigin（避免 Safari 为匿名连接重做跨洋第二次 TLS 握手；保持外链 CSS 独立缓存，确保 GET / 维持 ~2KB 单包直出） */

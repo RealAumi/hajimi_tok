@@ -49,6 +49,17 @@ export interface MultiSourceServiceOptions
   sources?: DiscoveredDataSource[]; // 可选显式数据源列表（供单测注入）
 }
 
+/** 统计当前视图下有实际消耗的各副机会话数（用于隐藏无数据的空副机徽标） */
+function collectActivePeerCounts(conversations: Array<{ peerId?: string; totalTokens?: number; callCount?: number }>): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const c of conversations) {
+    if (!c.peerId) continue;
+    if ((c.totalTokens ?? 0) <= 0 && (c.callCount ?? 0) <= 0) continue;
+    counts.set(c.peerId, (counts.get(c.peerId) ?? 0) + 1);
+  }
+  return counts;
+}
+
 /**
  * 职责：构建自动兼容原生 Antigravity 与 T3 Code 多账号的统一遥测服务。
  * 思路：1) 仅发现 1 个逻辑账号时直接委托标准 createTelemetryService（支持单账号多目录透明合并），保持零开销与向后兼容；
@@ -208,8 +219,11 @@ export function createMultiSourceTelemetryService(
       getSummary: (filterOpts = {}) => {
         const s = base.getSummary(filterOpts);
         const wq = getSingleWeeklyQuota(filterOpts.nowMs);
-        const peerStatuses = readPeerSyncStatuses(peersDir, filterOpts.nowMs);
-        const peerKey = peerStatuses.map((p) => `${p.peerId}:${p.syncedAt}:${p.status}`).join(",");
+        const peerRefConvs = filterOpts.peer
+          ? base.getSummary({ ...filterOpts, peer: undefined, nodeLimit: 0 }).conversations
+          : s.conversations;
+        const peerStatuses = readPeerSyncStatuses(peersDir, filterOpts.nowMs, collectActivePeerCounts(peerRefConvs));
+        const peerKey = peerStatuses.map((p) => `${p.peerId}:${p.syncedAt}:${p.status}:${p.conversationCount}`).join(",");
         const cacheKey = `${singleWeeklyKey}|${peerKey}`;
         const hit = singleAssembledCache.get(s);
         if (hit && hit.key === cacheKey) return hit.payload;
@@ -385,6 +399,7 @@ export function createMultiSourceTelemetryService(
       const nowMs = filterOpts.nowMs ?? Date.now();
       const multiKey = JSON.stringify([
         activeSource,
+        baseOpts.peer ?? "",
         baseOpts.cycle ?? "all",
         baseOpts.days ?? 0,
         baseOpts.workspace ?? "",
@@ -407,6 +422,7 @@ export function createMultiSourceTelemetryService(
       const cycle = baseOpts.cycle;
       let payload: DashboardSummaryPayload;
       let sources: DataSourceInfo[];
+      let activePerSourceWindowOverride: Record<string, { startMs: number; endMs: number } | null> | undefined;
       if (activeSource === "all" && (cycle === "7d" || cycle === "prev-7d")) {
         // 全部账号的 7d/prev-7d 按各账号各自独立重置周期汇总，既确保「全部账号 = 各账号加总」又杜绝切换全部/单账号时顶栏金额跳变
         const perEntry = entries.map((entry) => ({
@@ -427,6 +443,7 @@ export function createMultiSourceTelemetryService(
               ? { startMs: sMs, endMs: eMs }
               : null;
         }
+        activePerSourceWindowOverride = perSourceWindowOverride;
         const mergedRaw = mergedProvider.getSummary({ ...baseOpts, perSourceWindowOverride });
         payload = mergedRaw.quotaWindow
           ? { ...mergedRaw, quotaWindow: { ...mergedRaw.quotaWindow, active7dTokens: sumActive7d, active5hTokens: sumActive5h } }
@@ -460,7 +477,13 @@ export function createMultiSourceTelemetryService(
         sources = buildSourcesList(perSourceFilter);
       }
       const lt = readLifetimePatch(mergedScanner.scan(false).conversations, { matchAll: true });
-      const peerStatuses = readPeerSyncStatuses(peersDir, nowMs);
+      const peerRefConvs = baseOpts.peer
+        ? (activePerSourceWindowOverride
+            ? mergedProvider.getSummary({ ...baseOpts, peer: undefined, perSourceWindowOverride: activePerSourceWindowOverride, nodeLimit: 0 })
+            : (targetEntry ? targetEntry.provider : mergedProvider).getSummary({ ...baseOpts, peer: undefined, nodeLimit: 0 })
+          ).conversations
+        : payload.conversations;
+      const peerStatuses = readPeerSyncStatuses(peersDir, nowMs, collectActivePeerCounts(peerRefConvs));
       const assembled: DashboardSummaryPayload = {
         ...payload,
         ...lt,

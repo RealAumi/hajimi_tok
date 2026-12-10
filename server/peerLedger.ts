@@ -354,8 +354,12 @@ export function readPeerLifetimeExtraTokens(peersDir: string | null, match: Peer
 const PEER_ONLINE_MAX_AGE_MS = 30 * 60_000; // <=30 分钟视为在线
 const PEER_STALE_MAX_AGE_MS = 6 * 3_600_000; // <=6 小时视为同步滞后，超过视为离线
 
-/** 读取 peersDir 中全部副机的同步状态摘要（复用共享文件解析缓存，零额外 IO） */
-export function readPeerSyncStatuses(peersDir: string | null, nowMs = Date.now()): PeerSyncStatus[] {
+/** 读取 peersDir 中全部副机的同步状态摘要（复用共享文件解析缓存，零额外 IO；传入 activePeerCounts 时仅保留当前筛选视图下有数据的副机） */
+export function readPeerSyncStatuses(
+  peersDir: string | null,
+  nowMs = Date.now(),
+  activePeerCounts?: ReadonlyMap<string, number>
+): PeerSyncStatus[] {
   if (!peersDir) return [];
   const { files } = listPeerFilesSignature(peersDir);
   if (files.length === 0) return [];
@@ -364,6 +368,7 @@ export function readPeerSyncStatuses(peersDir: string | null, nowMs = Date.now()
     const parsed = readPeerFileCached(file.path, file.sig);
     if (!parsed) continue;
     const peerId = sanitizePeerId(parsed.peerId || peerFileStem(path.basename(file.path)));
+    if (activePeerCounts && (activePeerCounts.get(peerId) ?? 0) <= 0) continue;
     const syncedAt = typeof parsed.syncedAt === "string" ? parsed.syncedAt : "";
     const syncedMs = Date.parse(syncedAt);
     const ageMs = Number.isFinite(syncedMs) ? Math.max(0, nowMs - syncedMs) : Number.MAX_SAFE_INTEGER;
@@ -377,6 +382,7 @@ export function readPeerSyncStatuses(peersDir: string | null, nowMs = Date.now()
         hasLifetimeBaseline = true;
       }
     }
+    if (activePeerCounts) conversationCount = activePeerCounts.get(peerId) ?? 0;
     out.push({
       peerId,
       label: (typeof parsed.label === "string" && parsed.label.trim()) || peerId,

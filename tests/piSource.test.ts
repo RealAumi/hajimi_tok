@@ -459,6 +459,57 @@ describe("Anonymized peer-push payload & delta patches (scripts/peer-push.mjs)",
     expect(piPatch).toBeDefined();
     expect([piPatch.kind, piPatch.accountKey, piPatch.targetSourceId]).toEqual(["pi", undefined, undefined]);
   });
+
+  it("hides peer status chips that have zero conversations in the active source or model pool", () => {
+    const homeDir = mkTempDir("pi-peer-filter-home-");
+    const t3Root = path.join(homeDir, ".t3", "userdata");
+    const stateRoot = path.join(homeDir, ".hamiji-sta");
+    const sessionsDir = path.join(homeDir, ".pi", "agent", "sessions");
+    const peersDir = path.join(stateRoot, "peers");
+    const email = "owner@example.com";
+    const t3Hash = crypto.createHash("sha256").update("antigravity").digest("hex");
+    const t3Dir = path.join(t3Root, "providers", "antigravity", t3Hash, "antigravity-acp");
+    fs.mkdirSync(t3Dir, { recursive: true });
+    fs.writeFileSync(path.join(t3Root, "settings.json"), JSON.stringify({ providerInstances: { antigravity: { driver: "antigravity", displayName: "AGY Main", enabled: true } } }));
+    fs.writeFileSync(path.join(t3Dir, "cli.log"), `applyAuthResult: email=${email}\nUsing file-based token storage\n`);
+    seedAntigravityDataDir(t3Dir, {
+      conversationId: "agy-local-1", title: "AGY Local", workspace: "app",
+      modelId: "gemini-4-neon", modelName: "Gemini 4 Neon (High)", input: 8000, cache: 0, output: 2000, timestampMs: NOW_MS - HOUR,
+    });
+    writeJsonl(path.join(sessionsDir, "proj", "pi-local.jsonl"), piSingleSessionLines("pi-local-1", NOW_MS - HOUR));
+
+    const tsMs = NOW_MS - 30 * 60_000;
+    const tsIso = new Date(tsMs).toISOString();
+    const claudeConv = {
+      ...makePeerConv("air-agy", tsMs, 1200),
+      models: ["Claude Opus 5.5 (High)"],
+      primaryModel: "Claude Opus 5.5 (High)",
+      steps: makePeerConv("air-agy", tsMs, 1200).steps.map((s) => ({ ...s, modelId: "claude-opus-5-5", modelName: "Claude Opus 5.5 (High)" })),
+    };
+    writePeerLedgersToDir(peersDir, {
+      "office-mac": {
+        schemaVersion: 1, peerId: "office-mac", label: "公司", revision: "r-off", syncedAt: tsIso,
+        accounts: [
+          { sourceId: "t3:antigravity", label: "AGY", accountKey: hashAccountEmail(email), conversations: [makePeerConv("off-agy", tsMs, 1200)] },
+          { sourceId: "pi:google-ai-ultra", label: "Pi", kind: "pi", conversations: [makePeerConv("off-pi", tsMs, 1200)] },
+        ],
+      },
+      "helena-macbook-air": {
+        schemaVersion: 1, peerId: "helena-macbook-air", label: "air", revision: "r-air", syncedAt: tsIso,
+        accounts: [
+          { sourceId: "t3:antigravity", label: "AGY", accountKey: hashAccountEmail(email), conversations: [claudeConv] },
+        ],
+      },
+    });
+
+    const svc = createMultiSourceTelemetryService(undefined, undefined, { homeDir, t3UserdataDir: t3Root, stateRootDir: stateRoot, piSessionsDir: sessionsDir });
+    const piSum = svc.getSummary({ source: "pi:google-ai-ultra", cycle: "7d", model: "pool:gemini", nowMs: NOW_MS });
+    expect(piSum.peerStatuses?.map((p) => [p.peerId, p.conversationCount])).toEqual([["office-mac", 1]]);
+    const piClaudeSum = svc.getSummary({ source: "pi:google-ai-ultra", cycle: "7d", model: "pool:claude", nowMs: NOW_MS });
+    expect(piClaudeSum.peerStatuses).toBeUndefined();
+    const agySum = svc.getSummary({ source: "t3:antigravity", cycle: "7d", nowMs: NOW_MS });
+    expect(agySum.peerStatuses?.map((p) => p.peerId)).toEqual(["helena-macbook-air", "office-mac"]);
+  });
 });
 
 describe("omp (Oh My Pi) & OpenCode Google AI Ultra sources (zero-guess upstream schemas)", () => {

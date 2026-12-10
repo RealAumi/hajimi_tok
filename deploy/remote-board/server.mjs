@@ -283,7 +283,14 @@ function computeSummaryPayload(snap, peerState, params) {
       : { ...templateBase, sources: filterSources, health: { ...(snap.health?.[effSource] || templateBase.health || {}), dataDir: syncLabel } };
     merged = mergePeerLedgersIntoSummary(hydrated, peerState, { sourceParam: effSource, model, sourceWindows });
   }
-  const peerStatuses = buildRemotePeerSyncStatuses(peerState);
+  const peerStatuses = buildRemotePeerSyncStatuses(peerState, Date.now(), {
+    sourceParam: effSource,
+    baseSources: filterSources,
+    modelQuery: model,
+    quotaWindow: peerParam ? templateBase.quotaWindow : merged.quotaWindow,
+    sourceWindows,
+    mergedConversations: peerParam ? null : merged.conversations,
+  });
   const withPeers = peerStatuses.length > 0 ? { ...merged, peerStatuses } : merged;
   return slimSummaryForWire(filterSummaryInMemory(withPeers, workspace, search, includeArchived, nodeLimit));
 }
