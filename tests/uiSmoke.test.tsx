@@ -29,7 +29,7 @@ import { DailyUsageCard } from "@/components/DailyUsageCard";
 import { KpiCards } from "@/components/KpiCards";
 import { ModelCallChart } from "@/components/ModelCallChart";
 import { FamilyCloudPanel } from "@/components/FamilyCloudPanel";
-import { SourceSwitcherBar } from "@/components/SourceSwitcherBar";
+import { maskAccountEmail, SourceSwitcherBar } from "@/components/SourceSwitcherBar";
 import { ThemeSwitcher } from "@/components/ThemeSwitcher";
 import { computeArenaBoard, type ArenaRawEntry } from "@/arena/arenaApi";
 import { ArenaLeaderboardTab } from "@/arena/ArenaLeaderboardTab";
@@ -736,7 +736,7 @@ describe("core UI components SSR smoke render", () => {
     expect(resolveCallNodeCacheMeta([realShortMiss], [realShortMiss])[0]).toEqual({ kind: "miss", gapMs: 17_000, ttlStatus: "short-miss" });
   });
 
-  it("renders full accountEmail in SourceSwitcherBar and FamilyCloudPanel source selector without duplicating email", () => {
+  it("masks accountEmail by default in SourceSwitcherBar and FamilyCloudPanel with multi-source chips & eye toggle", () => {
     const baseSrc = {
       dataDir: "", exists: true, conversationCount: 1, callCount: 2, totalTokens: 1000,
       todayTotalTokens: 0, todayEstimatedCostUsd: 0, estimatedCostUsd: 1, cacheHitRate: 0.9, lastActiveAt: "",
@@ -746,24 +746,30 @@ describe("core UI components SSR smoke render", () => {
         <SourceSwitcherBar
           sources={[
             { ...baseSrc, id: "t3:41afae33", label: "T3 (41afae33)", kind: "t3", accountEmail: "alice@example.com" },
-            { ...baseSrc, id: "native", label: "原生 Antigravity", kind: "native", accountEmail: "bob@example.com" },
+            { ...baseSrc, id: "native", label: "Agy · bob@example.com", kind: "native", accountEmail: "bob@example.com" },
           ]}
           activeSource="all"
           onSelectSource={() => {}}
         />
       </TooltipProvider>
     );
-    expect(switcherHtml).toContain("alice@example.com");
-    expect(switcherHtml).toContain("bob@example.com");
+    expect(switcherHtml).not.toContain("alice@example.com");
+    expect(switcherHtml).not.toContain("bob@example.com");
+    expect(switcherHtml).toContain("bo***@example.com");
+    expect(switcherHtml).toContain("显示完整邮箱");
+    expect(switcherHtml).toContain("自定义名称");
+    expect(maskAccountEmail("alice123456@example.com")).toBe("al***@example.com");
+    expect(maskAccountEmail("ab@x.io")).toBe("a***@x.io");
 
     const familyHtml = renderToStaticMarkup(
       <FamilyCloudPanel
         cloud={{
           configured: true, loggedIn: true, url: "https://example.supabase.co", authProvider: "google",
           providerLabel: "Google", userUid: "u1", userLabel: "Alice", activeGroupId: "g1", isGroupOwner: true,
-          familySourceId: "t3:41afae33",
+          familySourceIds: ["t3:41afae33", "native"],
           availableSources: [
             { id: "t3:41afae33", label: "T3 (41afae33)", accountEmail: "alice@example.com" },
+            { id: "native", label: "原生 Antigravity" },
             { id: "t3:dup", label: "bob@example.com", accountEmail: "bob@example.com" },
           ],
           groups: [{ id: "g1", name: "拼车群", seatCount: 2, inviteCode: "ABCD1234", isOwner: true }],
@@ -784,8 +790,10 @@ describe("core UI components SSR smoke render", () => {
         onClose={() => {}}
       />
     );
-    expect(familyHtml).toContain("T3 (41afae33) · alice@example.com");
-    expect(familyHtml).toContain(">bob@example.com</option>");
-    expect(familyHtml).not.toContain("bob@example.com · bob@example.com");
+    expect(familyHtml).toContain("已选 2/3");
+    expect(familyHtml).toContain("al***@example.com");
+    expect(familyHtml).toContain("bo***@example.com");
+    expect(familyHtml).not.toContain("alice@example.com");
+    expect(familyHtml).not.toContain("bob@example.com");
   });
 });

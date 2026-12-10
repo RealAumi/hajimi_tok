@@ -337,7 +337,12 @@ describe("Local family controller + local Hook percentage reminders", () => {
       availableModels: [],
     };
     const mockProvider: TelemetryProvider = {
-      getSummary: () => mockSummary,
+      getSummary: (opts) => {
+        if (opts?.source === "native") {
+          return { ...mockSummary, totals: { ...mockSummary.totals, estimatedCostUsd: 12, todayEstimatedCostUsd: 5, totalTokens: 90_000, callCount: 3, cacheHitRate: 0.9 }, conversations: [{ ...mockSummary.conversations[0], conversationId: "c-native", peakContextUsed: 500_000 }] };
+        }
+        return mockSummary;
+      },
       getConversationDetail: () => null,
       getHealth: () => mockSummary.health,
     };
@@ -414,7 +419,12 @@ describe("Generic Supabase/PostgREST family cloud sync bridge", () => {
       availableModels: [],
     };
     const mockProvider: TelemetryProvider = {
-      getSummary: () => mockSummary,
+      getSummary: (opts) => {
+        if (opts?.source === "native") {
+          return { ...mockSummary, totals: { ...mockSummary.totals, estimatedCostUsd: 12, todayEstimatedCostUsd: 5, totalTokens: 90_000, callCount: 3, cacheHitRate: 0.9 }, conversations: [{ ...mockSummary.conversations[0], conversationId: "c-native", peakContextUsed: 500_000 }] };
+        }
+        return mockSummary;
+      },
       getConversationDetail: () => null,
       getHealth: () => mockSummary.health,
     };
@@ -556,26 +566,25 @@ describe("Generic Supabase/PostgREST family cloud sync bridge", () => {
       const rotDash = await fetch(`${base}/api/family/cloud/rotate-invite`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }).then((r) => r.json());
       expect(rotDash.cloud.inviteCode).toBe("ZZZZ9999");
 
-      const pauseDash = await fetch(`${base}/api/family/cloud/members/uid-bob/action`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "pause" }),
-      }).then((r) => r.json());
+      const pauseDash = await fetch(`${base}/api/family/cloud/members/uid-bob/action`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "pause" }) }).then((r) => r.json());
       expect(pauseDash.members.find((m: { id: string }) => m.id === "uid-bob").status).toBe("paused");
 
-      // 4.5. 校验家庭车绑定单账号（/source）与手动上报余量推演满额（/calibrate）：家庭车按单源上报、榜单保持 all，且 manual-cal 零成本累加
+      // 4.5. 校验家庭车单选/多选绑定账号（/source）与手动上报余量推演满额（/calibrate）：多选汇总上报、榜单保持 all
       const srcRes = await fetch(`${base}/api/family/cloud/source`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sourceId: "t3:family" }) }).then((r) => r.json());
       expect(srcRes.cloud.familySourceId).toBe("t3:family");
+      expect(srcRes.cloud.familySourceIds).toEqual(["t3:family"]);
+      const multiRes = await fetch(`${base}/api/family/cloud/source`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sourceIds: ["t3:family", "native"] }) }).then((r) => r.json());
+      expect(multiRes.cloud.familySourceIds).toEqual(["t3:family", "native"]);
+      const multiUpsert = upsertedBodies.at(-1);
+      expect(multiUpsert?.cost_usd).toBe(42);
+      expect(multiUpsert?.total_tokens).toBe(300_000);
+      expect(multiUpsert?.high_context_calls).toBe(2);
       const calRes = await fetch(`${base}/api/family/cloud/calibrate`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ remainingPct: 40 }) }).then((r) => r.json());
       expect(calRes.pool.officialRemainingPct).toBe(40);
       expect(calRes.pool.estimatedPoolCapUsd).toBeGreaterThan(0);
 
       // 5. 自愿开启榜单竞技台（默认花名模式，无需显式传 anonymous），校验仅传聚合总值含缓存率与 TPS；关闭即删库下榜
-      const arenaOn = await fetch(`${base}/api/family/cloud/arena`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ optIn: true, alias: "幽灵码农" }),
-      });
+      const arenaOn = await fetch(`${base}/api/family/cloud/arena`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ optIn: true, alias: "幽灵码农" }) });
       expect(arenaOn.status).toBe(200);
       const lastArena = arenaBodies.at(-1);
       expect(lastArena?.display_name).toBe("幽灵码农");
@@ -590,11 +599,7 @@ describe("Generic Supabase/PostgREST family cloud sync bridge", () => {
       await fetch(`${base}/api/family`);
       expect(arenaBodies.length).toBe(arenaCountBefore);
 
-      await fetch(`${base}/api/family/cloud/arena`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ optIn: false }),
-      });
+      await fetch(`${base}/api/family/cloud/arena`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ optIn: false }) });
       expect(arenaDeleted).toBe(true);
 
       // 6. 本地 Hook 快照已写入，退出登录后自动清理云端预算快照

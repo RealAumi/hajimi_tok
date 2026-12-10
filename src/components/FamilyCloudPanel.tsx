@@ -1,13 +1,21 @@
 /**
- * Input: FamilyCloudState、FamilyDashboardPayload 类型与 Radix Button/Input/Switch 原语。
- * Output: 导出 FamilyCloudSetupForm 与 FamilyCloudPanel，承载通用 Supabase/BaaS 服务连接、OAuth/SSO/邮箱登录、8 位邀请码建组/入组、组内席位管理与自愿上榜「Token 榜单竞技台」开关。
+ * Input: FamilyCloudState、FamilyDashboardPayload 类型、SourceSwitcherBar 共享的账号别名/邮箱打码工具与 Radix Button/Input/Switch 原语。
+ * Output: 导出 FamilyCloudSetupForm 与 FamilyCloudPanel，承载通用 Supabase/BaaS 服务连接、OAuth/SSO/邮箱登录、8 位邀请码建组/入组、家庭车多选账号合并上报（同步本地自定义短名与邮箱打码）及自愿上榜开关。
  * Pos: 家庭拼车弹窗云端同步面板子组件（src/components/FamilyCloudPanel.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
-import { useState } from "react";
-import { Check, Cloud, Copy, ExternalLink, LogIn, LogOut, RefreshCw, SlidersHorizontal, Trophy } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Check, Cloud, Copy, ExternalLink, Eye, EyeOff, LogIn, LogOut, RefreshCw, SlidersHorizontal, Trophy } from "lucide-react";
 import type { FamilyCloudState, FamilyDashboardPayload } from "@/types/telemetry";
 import { buildArenaTabUrl } from "@/arena/arenaApi";
+import {
+  maskAccountEmail,
+  maskEmailInLabel,
+  readStoredShowEmail,
+  readStoredSourceAliases,
+  SOURCE_PREFS_EVENT,
+  writeStoredShowEmail,
+} from "@/components/SourceSwitcherBar";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
@@ -89,6 +97,22 @@ export function FamilyCloudPanel({ cloud, data, busy, onCall, onClose }: FamilyC
   const [arenaAlias, setArenaAlias] = useState(cloud.arenaAlias || "");
   const [calOpen, setCalOpen] = useState(false);
   const [calInput, setCalInput] = useState("");
+  const [sourceAliases, setSourceAliases] = useState<Record<string, string>>(() => readStoredSourceAliases());
+  const [showSourceEmail, setShowSourceEmail] = useState<boolean>(() => readStoredShowEmail());
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const syncPrefs = () => {
+      setSourceAliases(readStoredSourceAliases());
+      setShowSourceEmail(readStoredShowEmail());
+    };
+    window.addEventListener(SOURCE_PREFS_EVENT, syncPrefs);
+    window.addEventListener("storage", syncPrefs);
+    return () => {
+      window.removeEventListener(SOURCE_PREFS_EVENT, syncPrefs);
+      window.removeEventListener("storage", syncPrefs);
+    };
+  }, []);
 
   const renderArenaOptInCard = () => {
     const optIn = Boolean(cloud.arenaOptIn);
@@ -314,37 +338,105 @@ export function FamilyCloudPanel({ cloud, data, busy, onCall, onClose }: FamilyC
         </div>
       )}
 
-      {(cloud.availableSources?.length || 0) > 1 && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-surface-elevated)]/35 px-3 py-2 text-xs">
-          <div>
-            <div className="font-medium text-[var(--theme-text)]">家庭车统计账号</div>
-            <div className="text-[11px] text-[var(--theme-text-muted)]">仅选家庭号同步进车队；榜单竞技台仍汇总全部账号</div>
+      {(cloud.availableSources?.length || 0) > 1 && (() => {
+        const sources = cloud.availableSources || [];
+        const selectedIds = Array.isArray(cloud.familySourceIds)
+          ? cloud.familySourceIds.filter((id) => id && id !== "all")
+          : cloud.familySourceId && cloud.familySourceId !== "all"
+            ? cloud.familySourceId.split(",").map((s) => s.trim()).filter(Boolean)
+            : [];
+        const selectedSet = new Set(selectedIds);
+        const isAll = selectedIds.length === 0;
+        const hasAnyEmail = sources.some((s) => Boolean(s.accountEmail));
+        const toggleSource = (id: string) => {
+          const next = selectedSet.has(id)
+            ? selectedIds.filter((x) => x !== id)
+            : [...selectedIds, id];
+          void onCall(
+            "/api/family/cloud/source",
+            { sourceIds: next },
+            next.length ? `已绑定 ${next.length} 个家庭车统计账号并重新同步。` : "已切换为汇总全部账号并重新同步。"
+          );
+        };
+        return (
+          <div className="space-y-2 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-surface-elevated)]/35 px-3 py-2 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <div className="flex items-center gap-1.5 font-medium text-[var(--theme-text)]">
+                  <span>家庭车统计账号</span>
+                  <span className="font-mono text-[10.5px] font-normal text-[var(--theme-text-muted)]">
+                    {isAll ? "全部汇总" : `已选 ${selectedIds.length}/${sources.length}`}
+                  </span>
+                </div>
+                <div className="text-[11px] text-[var(--theme-text-muted)]">可多选同一家庭车的账号合并上报；榜单竞技台仍汇总全部账号</div>
+              </div>
+              {hasAnyEmail && (
+                <button
+                  type="button"
+                  aria-pressed={showSourceEmail}
+                  aria-label={showSourceEmail ? "隐藏并打码邮箱" : "显示完整邮箱"}
+                  title={showSourceEmail ? "点击隐藏并打码邮箱" : "点击显示完整邮箱"}
+                  onClick={() => {
+                    const next = !showSourceEmail;
+                    setShowSourceEmail(next);
+                    writeStoredShowEmail(next);
+                  }}
+                  className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md border border-[var(--theme-border)] bg-[var(--theme-surface)] text-[var(--theme-text-muted)] hover:text-[var(--theme-text)]"
+                >
+                  {showSourceEmail ? <Eye className="size-3.5" /> : <EyeOff className="size-3.5" />}
+                </button>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="选择家庭车统计账号">
+              <button
+                type="button"
+                disabled={busy}
+                aria-pressed={isAll}
+                onClick={() => void onCall("/api/family/cloud/source", { sourceIds: [] }, "已切换为汇总全部账号并重新同步。")}
+                className={`inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border px-2 text-xs transition-colors ${
+                  isAll
+                    ? "border-[var(--theme-accent-border)] bg-[var(--theme-accent-soft)] font-semibold text-[var(--theme-text)]"
+                    : "border-[var(--theme-border)] bg-[var(--theme-surface)] text-[var(--theme-text-secondary)] hover:text-[var(--theme-text)]"
+                }`}
+              >
+                {isAll && <Check className="size-3 text-[var(--theme-accent)]" />}
+                <span>全部账号</span>
+              </button>
+              {sources.map((s) => {
+                const checked = selectedSet.has(s.id);
+                const customAlias = sourceAliases[s.id];
+                const rawName = customAlias || s.label;
+                const displayName = showSourceEmail ? rawName : maskEmailInLabel(rawName, s.accountEmail);
+                const emailDistinct = Boolean(s.accountEmail && !rawName.toLowerCase().includes(s.accountEmail.toLowerCase()));
+                const emailText = s.accountEmail ? (showSourceEmail ? s.accountEmail : maskAccountEmail(s.accountEmail)) : "";
+                return (
+                  <button
+                    key={s.id}
+                    type="button"
+                    disabled={busy}
+                    aria-pressed={checked}
+                    title={emailText && emailDistinct ? `${displayName} · ${emailText}` : displayName}
+                    onClick={() => toggleSource(s.id)}
+                    className={`inline-flex h-7 max-w-full cursor-pointer items-center gap-1 rounded-md border px-2 text-xs transition-colors ${
+                      checked
+                        ? "border-[var(--theme-accent-border)] bg-[var(--theme-accent-soft)] font-semibold text-[var(--theme-text)]"
+                        : "border-[var(--theme-border)] bg-[var(--theme-surface)] text-[var(--theme-text-secondary)] hover:text-[var(--theme-text)]"
+                    }`}
+                  >
+                    {checked && <Check className="size-3 shrink-0 text-[var(--theme-accent)]" />}
+                    <span className="max-w-[140px] truncate">{displayName}</span>
+                    {emailDistinct && emailText && (!customAlias || showSourceEmail) && (
+                      <span className="max-w-[140px] truncate font-mono text-[10.5px] font-normal text-[var(--theme-text-muted)]">
+                        {emailText}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
           </div>
-          <select
-            disabled={busy}
-            value={cloud.familySourceId || "all"}
-            title={(() => {
-              const hit = (cloud.availableSources || []).find((s) => s.id === (cloud.familySourceId || "all"));
-              if (!hit) return "全部账号（汇总）";
-              return hit.accountEmail && !hit.label.toLowerCase().includes(hit.accountEmail.toLowerCase())
-                ? `${hit.label} · ${hit.accountEmail}`
-                : hit.label;
-            })()}
-            onChange={(e) => void onCall("/api/family/cloud/source", { sourceId: e.target.value }, "已切换家庭车上报账号并重新同步。")}
-            className="h-7 max-w-full rounded-md border border-[var(--theme-border)] bg-[var(--theme-surface)] px-2 text-xs text-[var(--theme-text)] sm:max-w-[260px]"
-            aria-label="选择家庭车统计账号"
-          >
-            <option value="all">全部账号（汇总）</option>
-            {(cloud.availableSources || []).map((s) => (
-              <option key={s.id} value={s.id}>
-                {s.accountEmail && !s.label.toLowerCase().includes(s.accountEmail.toLowerCase())
-                  ? `${s.label} · ${s.accountEmail}`
-                  : s.label}
-              </option>
-            ))}
-          </select>
-        </div>
-      )}
+        );
+      })()}
 
       <div className="space-y-2 rounded-xl border border-[var(--theme-border)] px-3 py-2 text-xs">
         <div className="flex flex-wrap items-center justify-between gap-2">

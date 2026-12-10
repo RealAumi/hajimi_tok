@@ -1,11 +1,11 @@
 /**
  * Input: DataSourceInfo、SourcePoolQuotaBadge 与 PeerSyncStatus 类型、@/lib/format 与 @/lib/quotaForecast 格式化工具、@/components/ui/tooltip 与 lucide-react 图标。
- * Output: 导出 SourceSwitcherBar 紧凑单行分段式多账号/多数据源（含 Pi 独立试点池标识与提示）切换与远端副机同步健康指示条组件。
- * Pos: 看板顶部紧凑账号与副机状态条层（src/components/SourceSwitcherBar.tsx），支持多账号切换、Pi 源 Terminal 图标与独立池说明及单账号下的远端副机健康度轻提示。
+ * Output: 导出 SourceSwitcherBar 强制单行紧凑分段式多账号切换条（支持邮箱打码/开闭眼切换、就地自定义账号别名持久化与 Pi 独立试点池标识）及可复用的别名/邮箱脱敏读写工具。
+ * Pos: 看板顶部紧凑账号与副机状态条层（src/components/SourceSwitcherBar.tsx），全屏与小屏统一单行横滑收纳，并与家庭车账号选择器共享自定义短名与邮箱隐私开关。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
-import { memo } from "react";
-import { CloudDownload, Layers, Monitor, Terminal, Users, X } from "lucide-react";
+import { memo, useEffect, useState } from "react";
+import { Check, CloudDownload, Eye, EyeOff, Layers, Monitor, Pencil, Terminal, Users, X } from "lucide-react";
 import type { DataSourceInfo, PeerSyncStatus, SourcePoolQuotaBadge } from "@/types/telemetry";
 import { formatDateTime, formatPercent, formatTokens, formatUsd } from "@/lib/format";
 import { formatPeerAgeShort } from "@/lib/quotaForecast";
@@ -19,6 +19,60 @@ export interface SourceSwitcherBarProps {
   peerStatuses?: PeerSyncStatus[]; // 可选：远端副机实时同步健康状态清单
   activePeer?: string; // 可选：当前单独聚焦查看的远端副机 peerId（空串表示全部设备汇总）
   onSelectPeer?: (peerId: string) => void; // 可选：点击副机徽标切换单机视角或再次点击返回全部汇总
+}
+
+const SOURCE_ALIAS_STORAGE_KEY = "mitok_source_aliases_v1";
+const SOURCE_EMAIL_VISIBLE_KEY = "mitok_source_show_email_v1";
+export const SOURCE_PREFS_EVENT = "mitok-source-prefs-changed";
+
+/** 对邮箱执行隐私打码（如 alice123456@example.com -> al***@example.com） */
+export function maskAccountEmail(email: string): string {
+  const trimmed = String(email || "").trim();
+  const at = trimmed.indexOf("@");
+  if (at <= 0) return trimmed;
+  const local = trimmed.slice(0, at);
+  const domain = trimmed.slice(at);
+  const keep = local.length <= 2 ? 1 : 2;
+  return `${local.slice(0, keep)}***${domain}`;
+}
+
+/** 替换标签内嵌的明文邮箱为打码格式 */
+export function maskEmailInLabel(label: string, email?: string): string {
+  const rawEmail = String(email || "").trim();
+  if (!rawEmail) return label;
+  const idx = label.toLowerCase().indexOf(rawEmail.toLowerCase());
+  if (idx < 0) return label;
+  return `${label.slice(0, idx)}${maskAccountEmail(rawEmail)}${label.slice(idx + rawEmail.length)}`;
+}
+
+export function readStoredSourceAliases(): Record<string, string> {
+  if (typeof window === "undefined") return {};
+  try {
+    const parsed: unknown = JSON.parse(window.localStorage.getItem(SOURCE_ALIAS_STORAGE_KEY) || "{}");
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === "string" && v.trim()) out[k] = v.trim().slice(0, 24);
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function readStoredShowEmail(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    return window.localStorage.getItem(SOURCE_EMAIL_VISIBLE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function writeStoredShowEmail(next: boolean): void {
+  if (typeof window === "undefined") return;
+  try { window.localStorage.setItem(SOURCE_EMAIL_VISIBLE_KEY, next ? "1" : "0"); } catch { /* ignore */ }
+  window.dispatchEvent(new Event(SOURCE_PREFS_EVENT));
 }
 
 /** 将周剩余百分比格式化为紧凑文本（整数去 .0，小数保留 1 位） */
@@ -192,9 +246,55 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
   activePeer = "",
   onSelectPeer,
 }: SourceSwitcherBarProps) {
+  const [aliases, setAliases] = useState<Record<string, string>>(() => readStoredSourceAliases());
+  const [showEmail, setShowEmail] = useState<boolean>(() => readStoredShowEmail());
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [draftName, setDraftName] = useState("");
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const syncPrefs = () => {
+      setAliases(readStoredSourceAliases());
+      setShowEmail(readStoredShowEmail());
+    };
+    window.addEventListener(SOURCE_PREFS_EVENT, syncPrefs);
+    window.addEventListener("storage", syncPrefs);
+    return () => {
+      window.removeEventListener(SOURCE_PREFS_EVENT, syncPrefs);
+      window.removeEventListener("storage", syncPrefs);
+    };
+  }, []);
+
   const hasMultiSources = Boolean(sources && sources.length > 1);
   const hasPeers = peerStatuses.length > 0;
   if (!hasMultiSources && !hasPeers) return null;
+
+  const toggleShowEmail = () => {
+    setShowEmail((prev) => {
+      const next = !prev;
+      writeStoredShowEmail(next);
+      return next;
+    });
+  };
+
+  const commitAlias = (sourceId: string) => {
+    const cleaned = draftName.trim().slice(0, 24);
+    setAliases((prev) => {
+      const next = { ...prev };
+      if (cleaned) next[sourceId] = cleaned;
+      else delete next[sourceId];
+      try { window.localStorage.setItem(SOURCE_ALIAS_STORAGE_KEY, JSON.stringify(next)); } catch { /* ignore */ }
+      if (typeof window !== "undefined") window.dispatchEvent(new Event(SOURCE_PREFS_EVENT));
+      return next;
+    });
+    setEditingId(null);
+  };
+
+  const startEdit = (src: DataSourceInfo) => {
+    setEditingId(src.id);
+    setDraftName(aliases[src.id] || src.label);
+  };
+
   const renderPeerChips = () =>
     peerStatuses.map((p) => {
       const isActive = Boolean(activePeer && activePeer === p.peerId);
@@ -225,13 +325,14 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
   const allCalls = sources.reduce((sum, s) => sum + s.callCount, 0);
   const isAllActive = !activeSource || activeSource === "all";
   const hasMergedAccount = sources.some((s) => s.mergedKinds && s.mergedKinds.length > 1);
+  const hasAnyEmail = sources.some((s) => Boolean(s.accountEmail));
 
   return (
     <section
       aria-label="多账号数据源切换"
-      className="theme-account-rail flex flex-col gap-1 rounded-xl border p-1.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-2 sm:px-2"
+      className="theme-account-rail flex flex-nowrap items-center justify-between gap-1.5 rounded-xl border px-1.5 py-1"
     >
-      <div className="flex min-w-0 flex-col gap-1 sm:flex-row sm:flex-wrap sm:items-center">
+      <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
         {/* 全部账号汇总切换项 */}
         <Tooltip>
           <TooltipTrigger asChild>
@@ -239,32 +340,18 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
               type="button"
               aria-pressed={isAllActive}
               onClick={() => onSelectSource("all")}
-              className={`inline-flex h-8 w-full cursor-pointer items-center justify-between gap-2 rounded-lg border px-2.5 text-xs transition-all tabular-nums sm:w-auto sm:justify-start ${
+              className={`inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border px-2 text-xs whitespace-nowrap transition-all tabular-nums ${
                 isAllActive
                   ? "border-[var(--theme-accent-border)] bg-[var(--theme-accent-soft)] font-semibold text-[var(--theme-text)] shadow-[0_1px_2px_rgba(0,0,0,0.04)]"
                   : "border-transparent text-[var(--theme-text-secondary)] hover:bg-[var(--theme-surface-elevated)] hover:text-[var(--theme-text)]"
               }`}
             >
-              <span className="inline-flex min-w-0 items-center gap-2">
-                <span
-                  className={`size-1.5 shrink-0 rounded-full ${
-                    isAllActive ? "bg-[var(--theme-accent)]" : "bg-[var(--theme-border-strong)]"
-                  }`}
-                />
-                <Users className="size-3.5 shrink-0 text-[var(--theme-text-muted)]" />
-                <span>全部账号</span>
-                <span className="font-mono text-[10.5px] text-[var(--theme-text-muted)]">
-                  {sources.length}源
-                </span>
-              </span>
-              <span className="inline-flex shrink-0 items-center gap-1.5 font-mono text-[11px] font-medium text-[var(--theme-text-secondary)] sm:hidden">
-                <span className="text-[var(--theme-text)]">{formatUsd(allCostUsd)}</span>
-                <span className="text-[10px] text-[var(--theme-text-muted)]">
-                  今日 {formatUsd(allTodayCostUsd)}
-                </span>
-              </span>
+              <span className={`size-1.5 shrink-0 rounded-full ${isAllActive ? "bg-[var(--theme-accent)]" : "bg-[var(--theme-border-strong)]"}`} />
+              <Users className="size-3.5 shrink-0 text-[var(--theme-text-muted)]" />
+              <span>全部</span>
+              <span className="font-mono text-[10.5px] text-[var(--theme-text-muted)]">{sources.length}源</span>
               {!isAllActive && (
-                <span className="hidden font-mono text-[11px] font-medium text-[var(--theme-text-secondary)] sm:inline">
+                <span className="font-mono text-[11px] font-medium text-[var(--theme-text-secondary)]">
                   {formatUsd(allCostUsd)}
                 </span>
               )}
@@ -282,11 +369,15 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
           </TooltipContent>
         </Tooltip>
 
-        <span className="mx-0.5 hidden h-4 w-px bg-[var(--theme-border)] sm:inline-block" />
+        <span className="mx-0.5 h-3.5 w-px shrink-0 bg-[var(--theme-border)]" />
 
-        {/* 各独立账号切换项（桌面单行紧凑，手机端同样直览费用与 Google / Claude 周剩余配额） */}
+        {/* 各独立账号切换项（全尺寸强制单行横排，支持自定义别名与开闭眼邮箱隐私切换） */}
         {sources.map((src) => {
           const active = activeSource === src.id;
+          const isEditing = editingId === src.id;
+          const customAlias = aliases[src.id];
+          const rawDisplayLabel = customAlias || src.label;
+          const displayLabel = showEmail ? rawDisplayLabel : maskEmailInLabel(rawDisplayLabel, src.accountEmail);
           const isMergedT3Native = Boolean(
             src.mergedKinds?.includes("t3") && src.mergedKinds?.includes("native")
           );
@@ -297,30 +388,69 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
               : src.kind === "native"
                 ? "原生"
                 : src.kind === "pi"
-                  ? "Pi"
+                  ? src.id.includes("opencode")
+                    ? "OpenCode"
+                    : src.id.includes(":omp")
+                      ? "omp"
+                      : "Pi"
                   : "目录";
           const gQuota = src.weeklyQuota?.gemini;
           const cQuota = src.weeklyQuota?.claude;
+          const emailDistinct = Boolean(src.accountEmail && !displayLabel.toLowerCase().includes(src.accountEmail.toLowerCase()));
+          const tooltipEmail = src.accountEmail ? (showEmail ? src.accountEmail : maskAccountEmail(src.accountEmail)) : "";
+
+          if (isEditing) {
+            return (
+              <div
+                key={src.id}
+                className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-[var(--theme-accent-border)] bg-[var(--theme-surface)] px-1.5 text-xs"
+              >
+                <input
+                  type="text"
+                  autoFocus
+                  maxLength={24}
+                  value={draftName}
+                  placeholder={src.label}
+                  aria-label={`自定义 ${src.label} 名称`}
+                  onFocus={(e) => e.currentTarget.select()}
+                  onChange={(e) => setDraftName(e.target.value)}
+                  onBlur={() => commitAlias(src.id)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") commitAlias(src.id);
+                    else if (e.key === "Escape") setEditingId(null);
+                  }}
+                  className="h-5 w-24 bg-transparent text-xs text-[var(--theme-text)] outline-none placeholder:text-[var(--theme-text-muted)]"
+                />
+                <button
+                  type="button"
+                  aria-label="保存自定义名称"
+                  onMouseDown={(e) => { e.preventDefault(); commitAlias(src.id); }}
+                  className="inline-flex size-4 cursor-pointer items-center justify-center rounded text-[var(--theme-accent)] hover:bg-[var(--theme-accent-soft)]"
+                >
+                  <Check className="size-3" />
+                </button>
+              </div>
+            );
+          }
 
           return (
             <Tooltip key={src.id}>
               <TooltipTrigger asChild>
-                <button
-                  type="button"
-                  aria-pressed={active}
-                  onClick={() => onSelectSource(src.id)}
-                  className={`inline-flex h-8 w-full max-w-full cursor-pointer items-center justify-between gap-2 rounded-lg border px-2.5 text-xs transition-all tabular-nums sm:w-auto sm:justify-start ${
+                <div
+                  className={`group inline-flex h-7 shrink-0 items-center rounded-lg border text-xs whitespace-nowrap transition-all tabular-nums ${
                     active
                       ? "border-[var(--theme-accent-border)] bg-[var(--theme-accent-soft)] font-semibold text-[var(--theme-text)] shadow-[0_1px_2px_rgba(0,0,0,0.04)]"
                       : "border-transparent text-[var(--theme-text-secondary)] hover:bg-[var(--theme-surface-elevated)] hover:text-[var(--theme-text)]"
                   }`}
                 >
-                  <span className="inline-flex min-w-0 items-center gap-1.5 sm:gap-2">
-                    <span
-                      className={`size-1.5 shrink-0 rounded-full ${
-                        active ? "bg-[var(--theme-accent)]" : "bg-[var(--theme-border-strong)]"
-                      }`}
-                    />
+                  <button
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => onSelectSource(src.id)}
+                    onDoubleClick={() => startEdit(src)}
+                    className="inline-flex h-full cursor-pointer items-center gap-1.5 pl-2 pr-1.5"
+                  >
+                    <span className={`size-1.5 shrink-0 rounded-full ${active ? "bg-[var(--theme-accent)]" : "bg-[var(--theme-border-strong)]"}`} />
                     {src.kind === "t3" ? (
                       <Layers className="size-3.5 shrink-0 text-[var(--theme-text-muted)]" />
                     ) : src.kind === "pi" ? (
@@ -328,40 +458,45 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
                     ) : (
                       <Monitor className="size-3.5 shrink-0 text-[var(--theme-text-muted)]" />
                     )}
-                    <span className="max-w-[132px] truncate sm:max-w-none">{src.label}</span>
-                    {src.accountEmail && !src.label.toLowerCase().includes(src.accountEmail.toLowerCase()) && (
-                      <span className="max-w-[168px] truncate font-mono text-[10.5px] font-normal text-[var(--theme-text-muted)] sm:max-w-none">
+                    <span className="max-w-[136px] truncate">{displayLabel}</span>
+                    {showEmail && emailDistinct && src.accountEmail && (
+                      <span className="max-w-[160px] truncate font-mono text-[10.5px] font-normal text-[var(--theme-text-muted)]">
                         {src.accountEmail}
                       </span>
                     )}
-                    <span className="hidden rounded bg-[var(--theme-surface-elevated)] px-1 py-0.5 font-mono text-[9.5px] leading-none text-[var(--theme-text-muted)] sm:inline">
-                      {kindLabel}
-                    </span>
                     <span className="font-mono text-[11px] font-medium text-[var(--theme-text)]">
                       {formatUsd(src.estimatedCostUsd)}
                     </span>
-                  </span>
-                  {(gQuota || cQuota) && (
-                    <span
-                      className={`shrink-0 items-center border-l border-[var(--theme-border)] pl-2 sm:inline-flex sm:min-w-0 sm:gap-2 ${
-                        gQuota && cQuota
-                          ? "grid min-w-[124px] grid-cols-2 gap-1.5"
-                          : "inline-flex gap-2"
-                      }`}
-                    >
-                      {gQuota && <InlineQuotaBadge provider="google" badge={gQuota} />}
-                      {cQuota && <InlineQuotaBadge provider="claude" badge={cQuota} />}
-                    </span>
-                  )}
-                </button>
+                    {(gQuota || cQuota) && (
+                      <span className="inline-flex shrink-0 items-center gap-1.5 border-l border-[var(--theme-border)] pl-1.5">
+                        {gQuota && <InlineQuotaBadge provider="google" badge={gQuota} />}
+                        {cQuota && <InlineQuotaBadge provider="claude" badge={cQuota} />}
+                      </span>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`修改 ${displayLabel} 名称`}
+                    title="自定义名称（清空恢复默认）"
+                    onClick={() => startEdit(src)}
+                    className={`mr-1 inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded text-[var(--theme-text-muted)] transition-opacity hover:bg-[var(--theme-surface)] hover:text-[var(--theme-text)] ${
+                      active ? "opacity-65 hover:opacity-100" : "opacity-0 group-hover:opacity-75 hover:!opacity-100"
+                    }`}
+                  >
+                    <Pencil className="size-2.5" />
+                  </button>
+                </div>
               </TooltipTrigger>
               <TooltipContent className="space-y-1 p-2.5 text-[11px] tabular-nums">
                 <div className="flex items-center justify-between gap-4 font-semibold">
-                  <span>{src.label}</span>
+                  <span>{displayLabel}</span>
                   <span className="font-mono text-[10px] opacity-75">{kindLabel}</span>
                 </div>
-                {src.accountEmail && !src.label.toLowerCase().includes(src.accountEmail.toLowerCase()) && (
-                  <div className="font-mono text-[10.5px] opacity-85">{src.accountEmail}</div>
+                {customAlias && customAlias !== src.label && (
+                  <div className="text-[10px] opacity-70">默认名：{src.label}</div>
+                )}
+                {tooltipEmail && (
+                  <div className="font-mono text-[10.5px] opacity-85">{tooltipEmail}</div>
                 )}
                 <div className="font-mono">
                   {formatUsd(src.estimatedCostUsd)} · {formatTokens(src.totalTokens)} · 今日{" "}
@@ -379,14 +514,34 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
                 {src.kind === "pi" && (
                   <div className="border-t border-white/15 pt-1 text-[10px] opacity-85">独立月度试点池（不计入 Antigravity 周配额）</div>
                 )}
+                <div className="border-t border-white/15 pt-1 text-[10px] opacity-70">点铅笔或双击可自定义名称</div>
               </TooltipContent>
             </Tooltip>
           );
         })}
       </div>
-      {hasPeers && (
-        <div className="flex flex-wrap items-center gap-1.5 sm:justify-end">
-          {renderPeerChips()}
+
+      {(hasPeers || hasAnyEmail) && (
+        <div className="flex shrink-0 items-center gap-1">
+          {hasPeers && renderPeerChips()}
+          {hasAnyEmail && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <button
+                  type="button"
+                  aria-pressed={showEmail}
+                  aria-label={showEmail ? "隐藏并打码邮箱" : "显示完整邮箱"}
+                  onClick={toggleShowEmail}
+                  className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-transparent text-[var(--theme-text-muted)] transition-colors hover:border-[var(--theme-border)] hover:bg-[var(--theme-surface-elevated)] hover:text-[var(--theme-text)]"
+                >
+                  {showEmail ? <Eye className="size-3.5" /> : <EyeOff className="size-3.5" />}
+                </button>
+              </TooltipTrigger>
+              <TooltipContent className="text-[11px]">
+                {showEmail ? "点击隐藏并打码邮箱" : "点击显示完整邮箱"}
+              </TooltipContent>
+            </Tooltip>
+          )}
         </div>
       )}
     </section>

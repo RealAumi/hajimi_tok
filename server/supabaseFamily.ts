@@ -29,6 +29,7 @@ export interface SupabaseFamilyLocalConfig {
   arenaAnonymous?: boolean;
   arenaUrl?: string;
   familySourceId?: string;
+  familySourceIds?: string[];
 }
 
 export interface SupabaseFamilyBridgeOptions {
@@ -51,22 +52,25 @@ export function isValidSupabaseUrl(raw: string): boolean {
   if (!text) return false;
   try {
     const u = new URL(text);
-    if (u.protocol === "https:") return true;
-    return u.protocol === "http:" && (u.hostname === "127.0.0.1" || u.hostname === "localhost");
-  } catch {
-    return false;
-  }
+    return u.protocol === "https:" || (u.protocol === "http:" && (u.hostname === "127.0.0.1" || u.hostname === "localhost"));
+  } catch { return false; }
 }
 
 function decodeJwtPayload(token: string): Record<string, unknown> | null {
   try {
     const parts = String(token || "").split(".");
     if (parts.length < 2) return null;
-    const b64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
-    return JSON.parse(Buffer.from(b64, "base64").toString("utf8")) as Record<string, unknown>;
-  } catch {
-    return null;
-  }
+    return JSON.parse(Buffer.from(parts[1].replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8")) as Record<string, unknown>;
+  } catch { return null; }
+}
+
+function normalizeSourceIds(raw: unknown): string[] {
+  const arr = Array.isArray(raw) ? raw : typeof raw === "string" ? raw.split(",") : [];
+  return [...new Set(arr.map((x) => String(x || "").trim()).filter((x) => x && x !== "all"))];
+}
+
+function getFamilySourceIds(cfg: SupabaseFamilyLocalConfig): string[] {
+  return normalizeSourceIds(cfg.familySourceIds?.length ? cfg.familySourceIds : cfg.familySourceId);
 }
 
 function extractUserFromAuthObj(user: Record<string, unknown> | null | undefined, token: string): { uid: string; label: string } {
@@ -88,9 +92,7 @@ function formatErr(status: number, bodyText: string): string {
   try {
     const j = JSON.parse(bodyText) as { message?: string; msg?: string; error_description?: string; error?: string };
     return j.message || j.msg || j.error_description || j.error || `HTTP ${status}`;
-  } catch {
-    return bodyText.slice(0, 140) || `HTTP ${status}`;
-  }
+  } catch { return bodyText.slice(0, 140) || `HTTP ${status}`; }
 }
 
 /** 创建零依赖通用 Supabase/PostgREST 家庭车桥接器 */
@@ -102,12 +104,8 @@ export function createSupabaseFamilyBridge(
   const configPath = path.join(configDir, "supabase-family.json");
   const budgetPath = path.join(configDir, "family-budget.json");
   const fetchFn = options.fetchImpl || fetch;
-  let lastSyncedAtMs = 0;
-  let lastUsageSig = "";
+  let lastSyncedAtMs = 0, lastUsageSig = "", lastBudgetSig = "", lastBudgetWriteAt = 0, lastEmptyGroupsAt = 0;
   let lastArenaSyncedAtMs = 0, lastArenaSig = "", lastArenaError = "";
-  let lastBudgetSig = "";
-  let lastBudgetWriteAt = 0;
-  let lastEmptyGroupsAt = 0;
   let cachedDash: { at: number; key: string; res: { active: boolean; payload?: FamilyDashboardPayload; cloud: FamilyCloudState } } | null = null;
   let inFlightRefresh: Promise<SupabaseFamilyLocalConfig | null> | null = null;
   const clearDashCache = () => { cachedDash = null; };
@@ -118,15 +116,10 @@ export function createSupabaseFamilyBridge(
       const parsed = JSON.parse(fs.readFileSync(configPath, "utf8")) as SupabaseFamilyLocalConfig;
       if (!parsed || typeof parsed !== "object" || !isValidSupabaseUrl(parsed.url) || !parsed.anonKey) return null;
       return {
-        ...parsed,
-        url: parsed.url.replace(/\/+$/, ""),
-        authProvider: String(parsed.authProvider || "").trim(),
-        providerLabel: String(parsed.providerLabel || "云端账号").trim(),
-        deviceId: parsed.deviceId || sanitizeDeviceId(),
+        ...parsed, url: parsed.url.replace(/\/+$/, ""), authProvider: String(parsed.authProvider || "").trim(),
+        providerLabel: String(parsed.providerLabel || "云端账号").trim(), deviceId: parsed.deviceId || sanitizeDeviceId(),
       };
-    } catch {
-      return null;
-    }
+    } catch { return null; }
   }
 
   function saveCfg(next: SupabaseFamilyLocalConfig): void {
@@ -135,8 +128,7 @@ export function createSupabaseFamilyBridge(
 
   async function ensureAccessToken(cfg: SupabaseFamilyLocalConfig, forceRefresh = false): Promise<SupabaseFamilyLocalConfig | null> {
     if (!cfg.accessToken) return null;
-    const now = Date.now();
-    const jwt = decodeJwtPayload(cfg.accessToken);
+    const now = Date.now(), jwt = decodeJwtPayload(cfg.accessToken);
     const expMs = cfg.expiresAtMs || (typeof jwt?.exp === "number" ? jwt.exp * 1000 : 0);
     if (!forceRefresh && (!expMs || expMs - now > 120_000)) return cfg;
     if (!cfg.refreshToken) return null;
@@ -144,30 +136,20 @@ export function createSupabaseFamilyBridge(
     inFlightRefresh = (async () => {
       try {
         const res = await fetchFn(`${cfg.url}/auth/v1/token?grant_type=refresh_token`, {
-          method: "POST",
-          headers: { apikey: cfg.anonKey, "Content-Type": "application/json" },
-          body: JSON.stringify({ refresh_token: cfg.refreshToken }),
-          signal: AbortSignal.timeout(10_000),
+          method: "POST", headers: { apikey: cfg.anonKey, "Content-Type": "application/json" },
+          body: JSON.stringify({ refresh_token: cfg.refreshToken }), signal: AbortSignal.timeout(10_000),
         });
         if (!res.ok) return null;
         const data = (await res.json()) as { access_token?: string; refresh_token?: string; expires_in?: number; user?: Record<string, unknown> };
         if (!data.access_token) return null;
         const u = extractUserFromAuthObj(data.user, data.access_token);
         const updated: SupabaseFamilyLocalConfig = {
-          ...cfg,
-          accessToken: data.access_token,
-          refreshToken: data.refresh_token || cfg.refreshToken,
-          expiresAtMs: Date.now() + (Number(data.expires_in) || 3600) * 1000,
-          userUid: u.uid || cfg.userUid,
-          userLabel: u.label || cfg.userLabel,
+          ...cfg, accessToken: data.access_token, refreshToken: data.refresh_token || cfg.refreshToken,
+          expiresAtMs: Date.now() + (Number(data.expires_in) || 3600) * 1000, userUid: u.uid || cfg.userUid, userLabel: u.label || cfg.userLabel,
         };
         saveCfg(updated);
         return updated;
-      } catch {
-        return null;
-      } finally {
-        inFlightRefresh = null;
-      }
+      } catch { return null; } finally { inFlightRefresh = null; }
     })();
     return inFlightRefresh;
   }
@@ -210,27 +192,36 @@ export function createSupabaseFamilyBridge(
 
   async function syncSelfUsage(cfg: SupabaseFamilyLocalConfig, groupId: string, force = false): Promise<void> {
     if (!cfg.userUid || (!force && Date.now() - lastSyncedAtMs < SYNC_THROTTLE_MS)) return;
-    const targetSource = cfg.familySourceId && cfg.familySourceId !== "all" ? cfg.familySourceId : "all";
-    const summary = provider.getSummary({ source: targetSource, cycle: "7d" as QuotaCycleMode, nodeLimit: 0 });
-    const lqEntries = Object.values(summary.liveQuota || {}).filter((x) => x && Number.isFinite(x.remainingPct));
+    const selectedIds = getFamilySourceIds(cfg);
+    const targetKey = selectedIds.length ? selectedIds.join(",") : "all";
+    const queryIds = selectedIds.length ? selectedIds : ["all"];
+    let costSum = 0, todaySum = 0, tokSum = 0, callSum = 0, hitWeighted = 0;
+    const highCtxIds = new Set<string>();
+    const lqEntries: Array<{ remainingPct: number; resetTime?: string }> = [];
+    for (let i = 0; i < queryIds.length; i++) {
+      const s = provider.getSummary({ source: queryIds[i], cycle: "7d" as QuotaCycleMode, nodeLimit: 0 });
+      const tok = Number(s.totals.totalTokens) || 0;
+      costSum += Number(s.totals.estimatedCostUsd) || 0; todaySum += Number(s.totals.todayEstimatedCostUsd) || 0;
+      tokSum += tok; callSum += Number(s.totals.callCount) || 0;
+      hitWeighted += Math.max(0, Math.min(1, Number(s.totals.cacheHitRate) || 0)) * tok;
+      for (const c of s.conversations || []) if ((Number(c.peakContextUsed) || 0) >= HIGH_CONTEXT_THRESHOLD) highCtxIds.add(c.conversationId || `${i}:${highCtxIds.size}`);
+      for (const q of Object.values(s.liveQuota || {})) if (q && Number.isFinite(q.remainingPct)) lqEntries.push(q);
+    }
     lqEntries.sort((a, b) => a.remainingPct - b.remainingPct);
     const live = lqEntries[0];
-    // 无 agy 实时快照时，兜底读取该源近 7 天内手工校准的剩余百分比，让全车自动推演总池额度
-    const calMap = !live ? provider.getCalibrations?.(targetSource === "all" ? undefined : targetSource) || {} : {};
-    const calEntries = Object.values(calMap).filter((c) => c && Number.isFinite(c.remainingPct) && Date.now() - Date.parse(c.calibratedAt || "") < 7 * 86_400_000);
-    calEntries.sort((a, b) => Date.parse(b.calibratedAt || "") - Date.parse(a.calibratedAt || ""));
+    // 无 agy 实时快照时，兜底读取所选源近 7 天内手工校准的剩余百分比，让全车自动推演总池额度
+    const calEntries = !live ? queryIds.flatMap((src) => Object.values(provider.getCalibrations?.(src === "all" ? undefined : src) || {}))
+      .filter((c) => c && Number.isFinite(c.remainingPct) && Date.now() - Date.parse(c.calibratedAt || "") < 7 * 86_400_000)
+      .sort((a, b) => Date.parse(b.calibratedAt || "") - Date.parse(a.calibratedAt || "")) : [];
     const livePct = live ? Math.round(live.remainingPct * 10) / 10 : calEntries[0] ? Math.round(calEntries[0].remainingPct * 10) / 10 : null;
-    const highCtx = (summary.conversations || []).filter((c) => (Number(c.peakContextUsed) || 0) >= HIGH_CONTEXT_THRESHOLD).length;
     const row = {
-      group_id: groupId, user_uid: cfg.userUid, device_id: cfg.deviceId || sanitizeDeviceId(),
-      cycle_key: "7d", pool_key: "all",
-      cost_usd: Math.round((Number(summary.totals.estimatedCostUsd) || 0) * 10000) / 10000,
-      today_cost_usd: Math.round((Number(summary.totals.todayEstimatedCostUsd) || 0) * 10000) / 10000,
-      total_tokens: Math.round(Number(summary.totals.totalTokens) || 0), call_count: Math.round(Number(summary.totals.callCount) || 0),
-      cache_hit_rate: Math.round((Number(summary.totals.cacheHitRate) || 0) * 10000) / 10000, high_context_calls: highCtx,
+      group_id: groupId, user_uid: cfg.userUid, device_id: cfg.deviceId || sanitizeDeviceId(), cycle_key: "7d", pool_key: "all",
+      cost_usd: Math.round(costSum * 10000) / 10000, today_cost_usd: Math.round(todaySum * 10000) / 10000,
+      total_tokens: Math.round(tokSum), call_count: Math.round(callSum),
+      cache_hit_rate: Math.round((tokSum > 0 ? hitWeighted / tokSum : 0) * 10000) / 10000, high_context_calls: highCtxIds.size,
       official_remaining_pct: livePct, official_reset_time: live?.resetTime || null, synced_at: new Date().toISOString(),
     };
-    const sig = `${groupId}|${targetSource}|${row.cost_usd}|${row.today_cost_usd}|${row.total_tokens}|${row.call_count}|${row.cache_hit_rate}|${row.high_context_calls}|${row.official_remaining_pct}|${row.official_reset_time}`;
+    const sig = `${groupId}|${targetKey}|${row.cost_usd}|${row.today_cost_usd}|${row.total_tokens}|${row.call_count}|${row.cache_hit_rate}|${row.high_context_calls}|${row.official_remaining_pct}|${row.official_reset_time}`;
     if (!force && sig === lastUsageSig) { lastSyncedAtMs = Date.now(); return; }
     const r = await pgFetch(cfg, "mitok_family_usage?on_conflict=group_id,user_uid,device_id,cycle_key,pool_key", {
       method: "POST", prefer: "resolution=merge-duplicates,return=minimal", body: row,
@@ -381,18 +372,19 @@ export function createSupabaseFamilyBridge(
       return { configured: false, loggedIn: false, url: "", authProvider: "", providerLabel: "云端账号", groups: [] };
     }
     const availableSources = (provider.getSourceMetas?.() || []).map((s) => ({ id: s.id, label: s.label, ...(s.accountEmail ? { accountEmail: s.accountEmail } : {}) }));
+    const familySourceIds = getFamilySourceIds(cfg);
     return {
       configured: true, loggedIn: Boolean(cfg.accessToken && cfg.userUid), url: cfg.url, authProvider: cfg.authProvider,
       providerLabel: cfg.providerLabel, userUid: cfg.userUid, userLabel: cfg.userLabel, activeGroupId: cfg.activeGroupId,
       arenaOptIn: Boolean(cfg.arenaOptIn), arenaAlias: cfg.arenaAlias || "", arenaAnonymous: cfg.arenaAnonymous !== false,
-      arenaUrl: cfg.arenaUrl || "", familySourceId: cfg.familySourceId || "all", availableSources, groups: [], ...extras,
+      arenaUrl: cfg.arenaUrl || "", familySourceId: familySourceIds.length ? familySourceIds.join(",") : "all", familySourceIds, availableSources, groups: [], ...extras,
     };
   }
 
   async function getDashboard(opts: { forceSync?: boolean; cycle?: string; model?: string } = {}): Promise<{ active: boolean; payload?: FamilyDashboardPayload; cloud: FamilyCloudState }> {
     const rawCfg = loadCfg();
     if (!rawCfg) return { active: false, cloud: buildCloudMeta(null) };
-    const dashKey = `${rawCfg.url}|${rawCfg.userUid || ""}|${rawCfg.activeGroupId || ""}|${rawCfg.familySourceId || "all"}|${rawCfg.arenaOptIn ? 1 : 0}|${rawCfg.arenaAlias || ""}|${rawCfg.arenaAnonymous !== false ? 1 : 0}`;
+    const dashKey = `${rawCfg.url}|${rawCfg.userUid || ""}|${rawCfg.activeGroupId || ""}|${getFamilySourceIds(rawCfg).join(",") || "all"}|${rawCfg.arenaOptIn ? 1 : 0}|${rawCfg.arenaAlias || ""}|${rawCfg.arenaAnonymous !== false ? 1 : 0}`;
     if (!opts.forceSync && cachedDash && cachedDash.key === dashKey && Date.now() - cachedDash.at < 30_000) {
       return cachedDash.res;
     }
@@ -577,7 +569,7 @@ export function createSupabaseFamilyBridge(
       members,
     };
     const out = { active: true, payload, cloud };
-    cachedDash = { at: Date.now(), key: `${cfg.url}|${cfg.userUid || ""}|${cfg.activeGroupId || ""}|${cfg.familySourceId || "all"}|${cfg.arenaOptIn ? 1 : 0}|${cfg.arenaAlias || ""}|${cfg.arenaAnonymous !== false ? 1 : 0}`, res: out };
+    cachedDash = { at: Date.now(), key: `${cfg.url}|${cfg.userUid || ""}|${cfg.activeGroupId || ""}|${getFamilySourceIds(cfg).join(",") || "all"}|${cfg.arenaOptIn ? 1 : 0}|${cfg.arenaAlias || ""}|${cfg.arenaAnonymous !== false ? 1 : 0}`, res: out };
     return out;
   }
 
@@ -736,8 +728,10 @@ export function createSupabaseFamilyBridge(
       saveCfg(cfg); return replyDash(true);
     }
     if (pathname === "/api/family/cloud/source" && req.method === "POST") {
-      const nextSrc = String((await readJsonBody(req, 4096)).sourceId || "").trim();
-      cfg.familySourceId = nextSrc && nextSrc !== "all" ? nextSrc : undefined;
+      const body = await readJsonBody(req, 4096);
+      const nextIds = normalizeSourceIds(Array.isArray(body.sourceIds) ? body.sourceIds : body.sourceId);
+      cfg.familySourceIds = nextIds.length ? nextIds : undefined;
+      cfg.familySourceId = nextIds.length ? nextIds.join(",") : undefined;
       saveCfg(cfg); lastUsageSig = ""; lastSyncedAtMs = 0; return replyDash(true);
     }
     if (pathname === "/api/family/cloud/calibrate" && req.method === "POST") {
