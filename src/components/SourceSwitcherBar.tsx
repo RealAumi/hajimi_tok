@@ -1,11 +1,11 @@
 /**
  * Input: DataSourceInfo、SourcePoolQuotaBadge 与 PeerSyncStatus 类型、@/lib/format 与 @/lib/quotaForecast 格式化工具、@/components/ui/tooltip 与 lucide-react 图标。
- * Output: 导出 SourceSwitcherBar 强制单行紧凑分段式多账号切换条（支持邮箱打码/开闭眼切换、就地自定义账号别名持久化与 Pi 独立试点池标识）及可复用的别名/邮箱脱敏读写工具。
- * Pos: 看板顶部紧凑账号与副机状态条层（src/components/SourceSwitcherBar.tsx），全屏与小屏统一单行横滑收纳，并与家庭车账号选择器共享自定义短名与邮箱隐私开关。
+ * Output: 导出 SourceSwitcherBar 上下分层多账号切换条与多机设备切换条（账号条支持邮箱打码/开闭眼切换、就地自定义账号别名持久化与 Pi 独立试点池标识；多机条独立展示全部设备与活跃远端副机徽标，互不挤压）及可复用的别名/邮箱脱敏读写工具。
+ * Pos: 看板顶部紧凑账号与多机双层状态条层（src/components/SourceSwitcherBar.tsx），将多账号与多机拆分为上下两条独立横滑轨道，并与家庭车账号选择器共享自定义短名与邮箱隐私开关。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { memo, useEffect, useState } from "react";
-import { Check, CloudDownload, Eye, EyeOff, Layers, Monitor, Pencil, Terminal, Users, X } from "lucide-react";
+import { Check, CloudDownload, Eye, EyeOff, Laptop, Layers, Monitor, Pencil, Terminal, Users, X } from "lucide-react";
 import type { DataSourceInfo, PeerSyncStatus, SourcePoolQuotaBadge } from "@/types/telemetry";
 import { formatDateTime, formatPercent, formatTokens, formatUsd } from "@/lib/format";
 import { formatPeerAgeShort } from "@/lib/quotaForecast";
@@ -19,6 +19,7 @@ export interface SourceSwitcherBarProps {
   peerStatuses?: PeerSyncStatus[]; // 可选：远端副机实时同步健康状态清单
   activePeer?: string; // 可选：当前单独聚焦查看的远端副机 peerId（空串表示全部设备汇总）
   onSelectPeer?: (peerId: string) => void; // 可选：点击副机徽标切换单机视角或再次点击返回全部汇总
+  localTotalTokens?: number; // 可选：当前视图主看板本机消耗 Token（用于多机条悬浮提示本机已计入）
 }
 
 const SOURCE_ALIAS_STORAGE_KEY = "mitok_source_aliases_v1";
@@ -234,9 +235,9 @@ function PeerStatusChip({
 }
 
 /**
- * 职责：渲染单行高密度的多账号分段切换指令条与副机健康指示器，释放首屏垂直空间。
- * 参数：props — sources 数据源清单、activeSource 当前选中项、onSelectSource 切换回调、可选 peerStatuses 副机状态与 activePeer/onSelectPeer 单机切换回调。
- * 返回值：紧凑单行账号/副机状态条节点（单源且无副机时返回 null）。
+ * 职责：渲染上下分离的多账号切换条与多机设备切换条（账号与设备解耦，各自独享整行横滑宽度，绝不互相挤压）。
+ * 参数：props — sources 数据源清单、activeSource 当前选中项、onSelectSource 切换回调、可选 peerStatuses 副机状态、activePeer/onSelectPeer 单机切换回调与 localTotalTokens。
+ * 返回值：紧凑双层账号/多机状态条节点（单源且无副机时返回 null）。
  */
 export const SourceSwitcherBar = memo(function SourceSwitcherBar({
   sources,
@@ -245,6 +246,7 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
   peerStatuses = [],
   activePeer = "",
   onSelectPeer,
+  localTotalTokens,
 }: SourceSwitcherBarProps) {
   const [aliases, setAliases] = useState<Record<string, string>>(() => readStoredSourceAliases());
   const [showEmail, setShowEmail] = useState<boolean>(() => readStoredShowEmail());
@@ -295,28 +297,63 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
     setDraftName(aliases[src.id] || src.label);
   };
 
-  const renderPeerChips = () =>
-    peerStatuses.map((p) => {
-      const isActive = Boolean(activePeer && activePeer === p.peerId);
-      return (
-        <PeerStatusChip
-          key={p.peerId}
-          peer={p}
-          active={isActive}
-          onToggle={onSelectPeer ? () => onSelectPeer(isActive ? "" : p.peerId) : undefined}
-        />
-      );
-    });
-
-  if (!hasMultiSources) {
+  const renderPeerRow = () => {
+    const isAllDevices = !activePeer;
     return (
       <section
-        aria-label="远端副机同步状态"
-        className="flex flex-wrap items-center justify-end gap-1.5"
+        aria-label="多机设备切换"
+        className="theme-account-rail flex flex-nowrap items-center gap-1 overflow-x-auto rounded-xl border px-1.5 py-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
       >
-        {renderPeerChips()}
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <button
+              type="button"
+              aria-pressed={isAllDevices}
+              onClick={onSelectPeer ? () => onSelectPeer("") : undefined}
+              className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg border px-2 text-xs whitespace-nowrap transition-all tabular-nums ${
+                onSelectPeer ? "cursor-pointer" : "cursor-default"
+              } ${
+                isAllDevices
+                  ? "border-[var(--theme-accent-border)] bg-[var(--theme-accent-soft)] font-semibold text-[var(--theme-text)] shadow-[0_1px_2px_rgba(0,0,0,0.04)]"
+                  : "border-transparent text-[var(--theme-text-secondary)] hover:bg-[var(--theme-surface-elevated)] hover:text-[var(--theme-text)]"
+              }`}
+            >
+              <span className={`size-1.5 shrink-0 rounded-full ${isAllDevices ? "bg-[var(--theme-accent)]" : "bg-[var(--theme-border-strong)]"}`} />
+              <Laptop className="size-3.5 shrink-0 text-[var(--theme-text-muted)]" />
+              <span>全部设备</span>
+              <span className="font-mono text-[10.5px] text-[var(--theme-text-muted)]">
+                本机+{peerStatuses.length}
+              </span>
+            </button>
+          </TooltipTrigger>
+          <TooltipContent className="space-y-1 p-2.5 text-[11px] tabular-nums">
+            <div className="font-semibold">全部设备汇总（主看板本机 + {peerStatuses.length} 台有数据副机）</div>
+            {typeof localTotalTokens === "number" && localTotalTokens > 0 && (
+              <div className="font-mono text-[10.5px]">主看板本机已计入：{formatTokens(localTotalTokens)}</div>
+            )}
+            <div className="text-[10.5px] opacity-80">点击右侧副机小卡可单独查看该副机数据</div>
+          </TooltipContent>
+        </Tooltip>
+
+        <span className="mx-0.5 h-3.5 w-px shrink-0 bg-[var(--theme-border)]" />
+
+        {peerStatuses.map((p) => {
+          const isActive = Boolean(activePeer && activePeer === p.peerId);
+          return (
+            <PeerStatusChip
+              key={p.peerId}
+              peer={p}
+              active={isActive}
+              onToggle={onSelectPeer ? () => onSelectPeer(isActive ? "" : p.peerId) : undefined}
+            />
+          );
+        })}
       </section>
     );
+  };
+
+  if (!hasMultiSources) {
+    return renderPeerRow();
   }
 
   const allCostUsd = sources.reduce((sum, s) => sum + s.estimatedCostUsd, 0);
@@ -328,10 +365,11 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
   const hasAnyEmail = sources.some((s) => Boolean(s.accountEmail));
 
   return (
-    <section
-      aria-label="多账号数据源切换"
-      className="theme-account-rail flex flex-nowrap items-center justify-between gap-1.5 rounded-xl border px-1.5 py-1"
-    >
+    <div className="space-y-1.5">
+      <section
+        aria-label="多账号数据源切换"
+        className="theme-account-rail flex flex-nowrap items-center justify-between gap-1.5 rounded-xl border px-1.5 py-1"
+      >
       <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
         {/* 全部账号汇总切换项 */}
         <Tooltip>
@@ -521,29 +559,28 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
         })}
       </div>
 
-      {(hasPeers || hasAnyEmail) && (
-        <div className="flex shrink-0 items-center gap-1">
-          {hasPeers && renderPeerChips()}
-          {hasAnyEmail && (
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <button
-                  type="button"
-                  aria-pressed={showEmail}
-                  aria-label={showEmail ? "隐藏并打码邮箱" : "显示完整邮箱"}
-                  onClick={toggleShowEmail}
-                  className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-transparent text-[var(--theme-text-muted)] transition-colors hover:border-[var(--theme-border)] hover:bg-[var(--theme-surface-elevated)] hover:text-[var(--theme-text)]"
-                >
-                  {showEmail ? <Eye className="size-3.5" /> : <EyeOff className="size-3.5" />}
-                </button>
-              </TooltipTrigger>
-              <TooltipContent className="text-[11px]">
-                {showEmail ? "点击隐藏并打码邮箱" : "点击显示完整邮箱"}
-              </TooltipContent>
-            </Tooltip>
-          )}
+      {hasAnyEmail && (
+        <div className="flex shrink-0 items-center">
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                type="button"
+                aria-pressed={showEmail}
+                aria-label={showEmail ? "隐藏并打码邮箱" : "显示完整邮箱"}
+                onClick={toggleShowEmail}
+                className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-transparent text-[var(--theme-text-muted)] transition-colors hover:border-[var(--theme-border)] hover:bg-[var(--theme-surface-elevated)] hover:text-[var(--theme-text)]"
+              >
+                {showEmail ? <Eye className="size-3.5" /> : <EyeOff className="size-3.5" />}
+              </button>
+            </TooltipTrigger>
+            <TooltipContent className="text-[11px]">
+              {showEmail ? "点击隐藏并打码邮箱" : "点击显示完整邮箱"}
+            </TooltipContent>
+          </Tooltip>
         </div>
       )}
-    </section>
+      </section>
+      {hasPeers && renderPeerRow()}
+    </div>
   );
 });

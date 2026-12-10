@@ -696,6 +696,7 @@ export function App() {
                   peerStatuses={summary.peerStatuses}
                   activePeer={selectedPeer}
                   onSelectPeer={handleSelectPeer}
+                  localTotalTokens={summary.totals.localTotalTokens}
                 />
               )}
               <FamilyPoolSection family={family} />

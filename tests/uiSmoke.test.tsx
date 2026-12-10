@@ -519,20 +519,8 @@ describe("core UI components SSR smoke render", () => {
 
     const html = renderToStaticMarkup(
       <TooltipProvider>
-        <SourceSwitcherBar
-          sources={sources}
-          activeSource="all"
-          onSelectSource={() => {}}
-          peerStatuses={peerStatuses}
-        />
-        <SourceSwitcherBar
-          sources={[sources[0]]}
-          activeSource="native"
-          onSelectSource={() => {}}
-          peerStatuses={peerStatuses}
-          activePeer="office-mac"
-          onSelectPeer={() => {}}
-        />
+        <SourceSwitcherBar sources={sources} activeSource="all" onSelectSource={() => {}} peerStatuses={peerStatuses} localTotalTokens={98_660_000} />
+        <SourceSwitcherBar sources={[sources[0]]} activeSource="native" onSelectSource={() => {}} peerStatuses={peerStatuses} activePeer="office-mac" onSelectPeer={() => {}} />
         <KpiCards
           totals={sampleTotals()}
           prevCycleComparison={{
