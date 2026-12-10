@@ -1,6 +1,6 @@
 /**
  * Input: DataSourceInfo、SourcePoolQuotaBadge 与 PeerSyncStatus 类型、@/lib/format 与 @/lib/quotaForecast 格式化工具、@/components/ui/tooltip 与 lucide-react 图标。
- * Output: 导出 SourceSwitcherBar 上下分层多账号切换条与多机设备切换条（账号条支持邮箱打码/开闭眼切换、就地自定义账号别名持久化与 Pi 独立试点池标识；多机条独立展示全部设备与活跃远端副机徽标，互不挤压）及可复用的别名/邮箱脱敏读写工具。
+ * Output: 导出 SourceSwitcherBar 上下分层极简多账号切换条与多机设备切换条（账号条支持邮箱打码/开闭眼切换、就地自定义账号别名持久化与 Pi Ultra 紧凑简称；多机条独立展示全部与活跃远端副机紧凑徽标，互不挤压）及可复用的别名/邮箱脱敏读写工具。
  * Pos: 看板顶部紧凑账号与多机双层状态条层（src/components/SourceSwitcherBar.tsx），将多账号与多机拆分为上下两条独立横滑轨道，并与家庭车账号选择器共享自定义短名与邮箱隐私开关。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -188,7 +188,7 @@ function PeerStatusChip({
         {peer.label}
       </span>
       <span className="shrink-0 text-[10px] text-[var(--theme-text-muted)]">
-        {formatPeerAgeShort(peer.ageMs)}
+        {formatPeerAgeShort(peer.ageMs).replace(/前$/, "")}
       </span>
       {active && <X className="size-2.5 shrink-0 text-[var(--theme-accent-ink)] opacity-75" strokeWidth={2.2} />}
     </>
@@ -320,18 +320,15 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
             >
               <span className={`size-1.5 shrink-0 rounded-full ${isAllDevices ? "bg-[var(--theme-accent)]" : "bg-[var(--theme-border-strong)]"}`} />
               <Laptop className="size-3.5 shrink-0 text-[var(--theme-text-muted)]" />
-              <span>全部设备</span>
-              <span className="font-mono text-[10.5px] text-[var(--theme-text-muted)]">
-                本机+{peerStatuses.length}
-              </span>
+              <span>全部</span>
             </button>
           </TooltipTrigger>
           <TooltipContent className="space-y-1 p-2.5 text-[11px] tabular-nums">
-            <div className="font-semibold">全部设备汇总（主看板本机 + {peerStatuses.length} 台有数据副机）</div>
+            <div className="font-semibold">全部设备（本机 + {peerStatuses.length} 台副机）</div>
             {typeof localTotalTokens === "number" && localTotalTokens > 0 && (
-              <div className="font-mono text-[10.5px]">主看板本机已计入：{formatTokens(localTotalTokens)}</div>
+              <div className="font-mono text-[10.5px]">本机已计入：{formatTokens(localTotalTokens)}</div>
             )}
-            <div className="text-[10.5px] opacity-80">点击右侧副机小卡可单独查看该副机数据</div>
+            <div className="text-[10.5px] opacity-80">点副机单看该设备</div>
           </TooltipContent>
         </Tooltip>
 
@@ -387,7 +384,6 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
               <span className={`size-1.5 shrink-0 rounded-full ${isAllActive ? "bg-[var(--theme-accent)]" : "bg-[var(--theme-border-strong)]"}`} />
               <Users className="size-3.5 shrink-0 text-[var(--theme-text-muted)]" />
               <span>全部</span>
-              <span className="font-mono text-[10.5px] text-[var(--theme-text-muted)]">{sources.length}源</span>
               {!isAllActive && (
                 <span className="font-mono text-[11px] font-medium text-[var(--theme-text-secondary)]">
                   {formatUsd(allCostUsd)}
@@ -414,7 +410,8 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
           const active = activeSource === src.id;
           const isEditing = editingId === src.id;
           const customAlias = aliases[src.id];
-          const rawDisplayLabel = customAlias || src.label;
+          const compactDefaultLabel = src.kind === "pi" ? src.label.replace(/\s*·\s*Google AI Ultra\b/i, " Ultra") : src.label;
+          const rawDisplayLabel = customAlias || compactDefaultLabel;
           const displayLabel = showEmail ? rawDisplayLabel : maskEmailInLabel(rawDisplayLabel, src.accountEmail);
           const isMergedT3Native = Boolean(
             src.mergedKinds?.includes("t3") && src.mergedKinds?.includes("native")
