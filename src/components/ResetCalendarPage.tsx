@@ -1,7 +1,7 @@
 /**
  * Input: React 状态与副作用钩子、QuotaResetEvent 类型、@/lib/format 日历事件构造与时间格式化工具、@/lib/theme 主题控制器、@/components/ui 基础组件与 lucide-react 图标。
- * Output: 导出 ResetCalendarPage 独立重置日历与登记管理页面（挂载于 /calendar 路由）。
- * Pos: 可视化展示每一次实际登记重置与 +7 天自然重置日期对照，并支持在线登记/删除重置时间（src/components/ResetCalendarPage.tsx）。
+ * Output: 导出 ResetCalendarPage 独立重置日历与登记管理页面（挂载于 /calendar 路由，账号下拉仅列参与 Antigravity 周配额重置的非 Pi 源）。
+ * Pos: 可视化展示每一次实际登记重置与 +7 天自然重置日期对照，过滤 Pi 独立试点池源并支持在线登记/删除重置时间（src/components/ResetCalendarPage.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -68,6 +68,13 @@ const NATURAL_DETAIL_DOT_CLS: Record<Exclude<ResetCalendarItemState, "actual">, 
   superseded: "bg-[var(--theme-border)]",
 };
 
+/** 判断数据源是否为 Pi 独立试点池源（id 以 pi: 开头或含 :pi:） */
+const isPiSourceId = (id: string) => id.startsWith("pi:") || id.includes(":pi:");
+
+/** 选取首个参与 Antigravity 周配额重置的源（全部为 Pi 时回退原首个源） */
+const firstQuotaSourceId = (list: DataSourceInfo[]) =>
+  (list.find((s) => s.kind !== "pi" && !isPiSourceId(s.id)) ?? list[0])?.id ?? "";
+
 /** 将 Date 对象格式化为 datetime-local 输入框所需的 YYYY-MM-DDTHH:mm 本地文本 */
 function toDatetimeLocalValue(d: Date): string {
   const pad = (n: number) => String(n).padStart(2, "0");
@@ -91,11 +98,16 @@ export function ResetCalendarPage({
   // 0. 主题、重置记录列表、当前查看月份、选中日期与登记表单状态
   const avatar = useAvatarMilestoneState(0, theme.resolvedMode, true);
   const [sources, setSources] = useState<DataSourceInfo[]>(() => initialSources ?? []);
+  // 账号下拉仅展示参与 Antigravity 周配额重置的源：过滤 Pi 独立试点池源，全被过滤时保留原列表
+  const quotaSources = useMemo(() => {
+    const filtered = sources.filter((s) => s.kind !== "pi" && !isPiSourceId(s.id));
+    return filtered.length > 0 ? filtered : sources;
+  }, [sources]);
   const [selectedDayKey, setSelectedDayKey] = useState<string | null>(null);
   const [activeSource, setActiveSource] = useState<string>(() => {
     try {
       const raw = new URLSearchParams(window.location.search).get("source")?.trim() || "";
-      return raw && raw !== "all" ? raw : "";
+      return raw && raw !== "all" && !isPiSourceId(raw) ? raw : "";
     } catch {
       return "";
     }
@@ -137,7 +149,7 @@ export function ResetCalendarPage({
     // 路由内跳转已有主面板传入的 sources 时零请求直用；直开 /calendar 则走 lite=1 极速元数据路径免触发全历史聚合
     if (initialSources && initialSources.length > 0) {
       setSources(initialSources);
-      if (!activeSource && initialSources.length > 1) setActiveSource(initialSources[0].id);
+      if (!activeSource && initialSources.length > 1) setActiveSource(firstQuotaSourceId(initialSources));
       return;
     }
     let cancelled = false;
@@ -147,7 +159,7 @@ export function ResetCalendarPage({
         if (cancelled || !data?.sources) return;
         setSources(data.sources);
         if (!activeSource && data.sources.length > 1) {
-          setActiveSource(data.sources[0].id);
+          setActiveSource(firstQuotaSourceId(data.sources));
         }
       })
       .catch(() => undefined);
@@ -307,9 +319,9 @@ export function ResetCalendarPage({
               <h1 className="shrink-0 text-[13px] font-semibold tracking-tight text-[var(--theme-text)]">
                 重置日历
               </h1>
-              {sources.length > 1 && (
+              {quotaSources.length > 1 && (
                 <Select
-                  value={activeSource || sources[0].id}
+                  value={activeSource || quotaSources[0].id}
                   onValueChange={(next) => {
                     setActiveSource(next);
                     setLoading(true);
@@ -326,7 +338,7 @@ export function ResetCalendarPage({
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    {sources.map((src) => (
+                    {quotaSources.map((src) => (
                       <SelectItem key={src.id} value={src.id}>
                         {src.accountEmail && !src.label.toLowerCase().includes(src.accountEmail.toLowerCase())
                           ? `${src.label} · ${src.accountEmail}`

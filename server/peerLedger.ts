@@ -1,6 +1,6 @@
 /**
- * Input: node:crypto、node:fs、node:os、node:path、node:zlib 与 ../src/types/telemetry 领域类型契约。
- * Output: 导出 hashAccountEmail、sanitizePeerId、sanitizeConversationForPeer、resolvePeersDir、writePeerLedgersToDir、getPeerFilesSignature、readPeerLiveQuotaSnapshots、readPeerLifetimeExtraTokens、readPeerSyncStatuses、buildLifetimeSummaryPatch 与 createPeerLedgerScanner，支撑多机脱敏账本 gzip 读写、单次解析共享缓存、同步健康状态与本机/同步/停用历史拆解。
+ * Input: node:crypto、node:fs、node:os、node:path、node:zlib 与 ../src/types/telemetry 领域类型契约（含 DataSourceKind）。
+ * Output: 导出 hashAccountEmail、sanitizePeerId、sanitizeConversationForPeer、resolvePeersDir、writePeerLedgersToDir、getPeerFilesSignature、readPeerLiveQuotaSnapshots、readPeerLifetimeExtraTokens、readPeerSyncStatuses、buildLifetimeSummaryPatch 与 createPeerLedgerScanner，支撑多机脱敏账本 gzip 读写、单次解析共享缓存、同步健康状态与本机/同步/停用历史拆解（Pi 副机账号仅按 sourceId 严格隔离匹配，绝不按 accountKey/targetSourceId 归并进 Antigravity 源）。
  * Pos: 服务端跨机同步脱敏账本层（server/peerLedger.ts），按匿名邮箱单向哈希归并副机（如公司 Mac）的纯统计会话明细，零正文、零本地路径、零明文邮箱泄露。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -13,6 +13,7 @@ import type {
   ConversationDetail,
   DataSourceHealth,
   DataSourceInfo,
+  DataSourceKind,
   LifetimeTokenBreakdown,
   LivePoolQuotaSnapshot,
   PeerSyncStatus,
@@ -20,8 +21,9 @@ import type {
 
 /** 单台副机下单个逻辑账号的脱敏账本载荷 */
 export interface PeerLedgerAccount {
-  sourceId: string; // 副机侧源 ID（如 native / t3:antigravity）
+  sourceId: string; // 副机侧源 ID（如 native / t3:antigravity / pi:google-ai-ultra）
   label: string; // 副机侧账号名称
+  kind?: DataSourceKind; // 副机侧数据源分类（pi 等无邮箱源严格拆源隔离用，可选兼容旧账本）
   accountKey?: string; // 小写邮箱单向 SHA-256 前 16 位（跨机自动匹配同 Google 账号）
   targetSourceId?: string; // 可选显式绑定的主机源 ID（未检测到邮箱时兜底）
   lifetimeTotalTokens?: number; // 副机侧该账号全历史累计 Token（不受 14 天明细窗截断，供全机成就解锁）
@@ -226,18 +228,29 @@ function listPeerFilesSignature(peersDir: string): { sig: string; files: Array<{
   }
 }
 
-/** 副机账号匹配条件（优先 accountKey，其次 targetSourceId/sourceId，matchAll=true 匹配全部） */
+/** 副机账号匹配条件（优先 accountKey，其次 targetSourceId/sourceId，matchAll=true 匹配全部；excludePi=true 时排除 Pi 副机账号） */
 export interface PeerAccountMatch {
   accountKey?: string;
   sourceId?: string;
   matchAll?: boolean;
+  excludePi?: boolean; // 排除 Pi 副机账号（防止 Pi 源被按 accountKey/targetSourceId 误归并进 Antigravity 源）
+}
+
+/** 判定副机账号是否属于 Pi Google AI Ultra 源（kind 显式为 pi，或 sourceId 为 pi: 前缀的旧账本兼容） */
+export function isPiPeerAccount(acc: { kind?: DataSourceKind; sourceId?: string }): boolean {
+  return acc.kind === "pi" || (typeof acc.sourceId === "string" && acc.sourceId.startsWith("pi:"));
 }
 
 function matchesPeerAccount(
-  acc: Pick<PeerLedgerAccount, "accountKey" | "sourceId" | "targetSourceId">,
+  acc: Pick<PeerLedgerAccount, "kind" | "accountKey" | "sourceId" | "targetSourceId">,
   match: PeerAccountMatch
 ): boolean {
+  if (match.excludePi && isPiPeerAccount(acc)) return false;
   if (match.matchAll) return true;
+  // Pi 副机账号只允许按 sourceId 精确匹配，绝不按 accountKey 或 targetSourceId 合并到 Antigravity 源
+  if (isPiPeerAccount(acc)) {
+    return Boolean(match.sourceId && acc.sourceId === match.sourceId);
+  }
   const accKey = typeof acc.accountKey === "string" ? acc.accountKey.trim() : "";
   const matchKey = typeof match.accountKey === "string" ? match.accountKey.trim() : "";
   if (accKey) return Boolean(matchKey) && accKey === matchKey;
@@ -252,7 +265,7 @@ export function getPeerFilesSignature(peersDir: string): string {
   return listPeerFilesSignature(peersDir).sig;
 }
 
-type CachedPeerAccMeta = Pick<PeerLedgerAccount, "accountKey" | "sourceId" | "targetSourceId" | "liveQuota"> & {
+type CachedPeerAccMeta = Pick<PeerLedgerAccount, "kind" | "accountKey" | "sourceId" | "targetSourceId" | "liveQuota"> & {
   extraLifetimeTokens: number;
 };
 const peerMetaCache = new Map<string, { sig: string; accounts: CachedPeerAccMeta[] }>();
@@ -278,6 +291,7 @@ function loadCachedPeerAccounts(peersDir: string): CachedPeerAccMeta[] {
       const extraLifetimeTokens = Number.isFinite(lt) && lt > winSum ? Math.round(lt - winSum) : 0;
       if (!acc.liveQuota && extraLifetimeTokens <= 0) continue;
       accounts.push({
+        kind: acc.kind,
         accountKey: acc.accountKey,
         sourceId: acc.sourceId,
         targetSourceId: acc.targetSourceId,
@@ -304,7 +318,9 @@ export function readPeerLiveQuotaSnapshots(
   const out: Record<string, LivePoolQuotaSnapshot> = {};
   const cutoffMs = nowMs - 7 * 86_400_000;
   for (const acc of accounts) {
-    if (!acc.liveQuota || !matchesPeerAccount(acc, match)) continue;
+    // 防御性跳过 Pi 副机记录：避免任何 Pi 账本污染 Antigravity 实时配额
+    if (!acc.liveQuota || isPiPeerAccount(acc)) continue;
+    if (!matchesPeerAccount(acc, match)) continue;
     for (const [poolKey, item] of Object.entries(acc.liveQuota)) {
       if (!item || typeof item !== "object") continue;
       const pct = Number(item.remainingPct);

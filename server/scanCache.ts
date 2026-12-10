@@ -42,6 +42,7 @@ const SAVE_DEBOUNCE_MS = 8000; // 常驻增量更新防抖延迟（8s），避�
 const PARSER_FILES = [
   "scanner.ts",
   "scannerParsers.ts",
+  "piScanner.ts",
   "protobuf.ts",
   "workspaceNormalize.ts",
   "t3Threads.ts",

@@ -1,6 +1,6 @@
 /**
- * Input: node:crypto、node:fs、node:os、node:path 与 ../src/types/telemetry 的 DataSourceKind 类型。
- * Output: 导出 discoverLocalDataSources() 与 discoverDisabledLocalDataDirs()，自动发现本机原生 Antigravity（含 antigravity-cli）与 T3 Code 多账号数据目录，按同 Google 账号无侵入自动归并并绑定官方 live-quota.json，同时支持扫描已停用 T3 历史目录以保留成就累计。
+ * Input: node:crypto、node:fs、node:os、node:path、../src/types/telemetry 的 DataSourceKind 类型与 ./piScanner 的 Pi 会话探测 API（hasPiGoogleAiUltraSessions、PI_GOOGLE_AI_ULTRA_LABEL、PI_GOOGLE_AI_ULTRA_SOURCE_ID、resolveDefaultPiSessionsDir）。
+ * Output: 导出 discoverLocalDataSources() 与 discoverDisabledLocalDataDirs()，自动发现本机原生 Antigravity（含 antigravity-cli）、T3 Code 多账号数据目录与 Pi Google AI Ultra 会话账本目录（~/.pi/agent/sessions，可被 piSessionsDir 覆盖），按同 Google 账号无侵入自动归并并绑定官方 live-quota.json（Pi 源严格隔离，绝不按邮箱归并、绝不绑定 live-quota.json），同时支持扫描已停用 T3 历史目录以保留成就累计。
  * Pos: 本地多数据源发现与同账号归并层（零硬编码个人路径、零凭证读取，自动兼容原生 ~/.gemini 与 T3 Code 多实例）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -9,6 +9,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { DataSourceKind } from "../src/types/telemetry";
+import {
+  PI_GOOGLE_AI_ULTRA_LABEL,
+  PI_GOOGLE_AI_ULTRA_SOURCE_ID,
+  hasPiGoogleAiUltraSessions,
+  resolveDefaultPiSessionsDir,
+} from "./piScanner";
 
 /** 发现到的单个本地 AntiGravity 数据源描述符 */
 export interface DiscoveredDataSource {
@@ -31,6 +37,7 @@ export interface DiscoverSourcesOptions {
   homeDir?: string; // 覆盖 os.homedir()
   t3UserdataDir?: string; // 覆盖 ~/.t3/userdata
   stateRootDir?: string; // 覆盖 ~/.hamiji-sta
+  piSessionsDir?: string; // 覆盖 ~/.pi/agent/sessions（Pi Google AI Ultra 会话账本根目录，供单测隔离宿主机路径）
 }
 
 const LOG_FAST_READ_BYTES = 16 * 1024; // 实测 applyAuthResult 位于前 10KB，优先读 16KB 减少一半 I/O，未命中再补读至 32KB
@@ -275,6 +282,14 @@ export function discoverLocalDataSources(
     });
   }
 
+  // 解析 Pi Google AI Ultra 会话账本目录（仅探测会话文件，绝不读取 auth.json）
+  const piSessionsDir =
+    options.piSessionsDir?.trim() ||
+    (options.homeDir
+      ? path.join(options.homeDir, ".pi", "agent", "sessions")
+      : process.env.PI_SESSIONS_DIR?.trim() || resolveDefaultPiSessionsDir(homeDir));
+  const hasPiSource = hasPiGoogleAiUltraSessions(piSessionsDir);
+
   // 1. 扫描 T3 Code 多账号隔离目录（用户显式配置的各 T3 实例互不合并，保留独立身份与历史记录）
   const t3Root =
     options.t3UserdataDir ||
@@ -372,7 +387,7 @@ export function discoverLocalDataSources(
   const nativeEmail = detectAccountEmailFromLogs([nativeCliDir, nativeAppDir]) ?? liveQuotaEmail;
 
   const nativeDirs: string[] = [];
-  if (results.length === 0 || hasTelemetryArtifacts(nativeAppDir)) {
+  if ((results.length === 0 && !hasPiSource) || hasTelemetryArtifacts(nativeAppDir)) {
     nativeDirs.push(nativeAppDir);
   }
   if (hasTelemetryArtifacts(nativeCliDir)) {
@@ -400,7 +415,7 @@ export function discoverLocalDataSources(
 
   // 3. 精准绑定官方 agy live-quota.json：仅在唯一匹配到归属账号时绑定，多实例歧义或异号绝不串号
   if (liveQuotaEmail) {
-    const owners = results.filter((r) => r.accountEmail === liveQuotaEmail);
+    const owners = results.filter((r) => r.kind !== "pi" && r.accountEmail === liveQuotaEmail);
     if (owners.length === 1) {
       owners[0].liveQuotaPath = rootLiveQuotaPath;
     }
@@ -409,6 +424,16 @@ export function discoverLocalDataSources(
     if (nativeOnly && !nativeOnly.liveQuotaPath) {
       nativeOnly.liveQuotaPath = rootLiveQuotaPath;
     }
+  }
+
+  // 4. Pi Google AI Ultra 独立源：严格拆源隔离，绝不按邮箱归并到 t3 / native，绝不绑定 live-quota.json / stateDir / profileDir
+  if (hasPiSource) {
+    results.push({
+      id: PI_GOOGLE_AI_ULTRA_SOURCE_ID,
+      label: PI_GOOGLE_AI_ULTRA_LABEL,
+      kind: "pi",
+      dataDir: piSessionsDir,
+    });
   }
 
   return results;

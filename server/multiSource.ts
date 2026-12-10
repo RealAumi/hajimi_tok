@@ -1,6 +1,6 @@
 /**
  * Input: node:os/path、./sources、./scanner、./pricing、./aggregator、./resetStore、./peerLedger、./multiSourceHelpers 与 ../src/types/telemetry 类型契约。
- * Output: 导出 createMultiSourceTelemetryService()，统一管理本机原生与 T3 Code 多账号遥测聚合、同账号多目录合并、周剩余摘要及状态隔离。
+ * Output: 导出 createMultiSourceTelemetryService()，统一管理本机原生、T3 Code 多账号与 Pi Google AI Ultra（kind === "pi"，严格拆源隔离：不绑定 live-quota.json、不计算周配额徽章、无参重置/校准绝不落到 Pi 源）遥测聚合、同账号多目录合并、周剩余摘要及状态隔离。
  * Pos: 服务端多数据源编排层，对上透明实现 TelemetryProvider 接口，零重复扫盘并隔离各账号校准与重置记录。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -25,6 +25,7 @@ import {
   buildSourceInfo,
   createAccountDirScanner,
   createMergedScanner,
+  createSourceScanner,
   createTaggedScanner,
   getFileStatSig,
   inheritStateFileIfMissing,
@@ -69,6 +70,7 @@ export function createMultiSourceTelemetryService(
           homeDir: options.homeDir,
           t3UserdataDir: options.t3UserdataDir || undefined,
           stateRootDir: options.stateRootDir,
+          piSessionsDir: options.piSessionsDir,
         });
 
   const isolatedState = Boolean(options.isolated);
@@ -105,11 +107,16 @@ export function createMultiSourceTelemetryService(
   // 0. 单账号退化路径：与历史单源行为完全一致；单 T3 账号绑定 stateDir（不覆盖显式配置/环境变量，并无损继承旧状态）
   if (discovered.length <= 1) {
     const only = discovered[0];
+    const isPiOnly = only?.kind === "pi";
     const targetDirs = only ? [only.dataDir, ...(only.extraDataDirs ?? [])] : [];
     const singlePeerMatch: PeerAccountMatch | null =
-      peersDir && only ? { accountKey: hashAccountEmail(only.accountEmail), sourceId: only.id, matchAll: !only.accountEmail } : null;
+      peersDir && only
+        ? isPiOnly
+          ? { sourceId: only.id }
+          : { accountKey: hashAccountEmail(only.accountEmail), sourceId: only.id, matchAll: !only.accountEmail, excludePi: true }
+        : null;
     const singlePeerScanner = peersDir && singlePeerMatch ? createPeerLedgerScanner(peersDir, singlePeerMatch) : null;
-    const singlePeerLiveQuota = makePeerLiveQuota(singlePeerMatch);
+    const singlePeerLiveQuota = isPiOnly ? undefined : makePeerLiveQuota(singlePeerMatch);
     const envResets = !isolatedState ? process.env.AGY_RESETS_FILE?.trim() : "";
     const envCalibrations = !isolatedState ? process.env.AGY_CALIBRATIONS_FILE?.trim() : "";
     const envLiveQuota = !isolatedState ? process.env.AGY_LIVE_QUOTA_FILE?.trim() : "";
@@ -120,26 +127,29 @@ export function createMultiSourceTelemetryService(
         : undefined;
     const singleLegacyDirs = [only?.legacyStateDir, resolvedStateRoot, homeLegacyDir];
     let singleResetsPath: string | null | undefined;
-    if (options.resetsPath === undefined && !envResets && bindT3State && only?.stateDir) {
+    if (!isPiOnly && options.resetsPath === undefined && !envResets && bindT3State && only?.stateDir) {
       singleResetsPath = path.join(only.stateDir, "resets.json");
       inheritStateFileIfMissing(singleResetsPath, singleLegacyDirs, "resets.json");
     }
     let singleCalibrationsPath: string | undefined;
-    if (options.calibrationsPath === undefined && !envCalibrations && bindT3State && only?.stateDir) {
+    if (!isPiOnly && options.calibrationsPath === undefined && !envCalibrations && bindT3State && only?.stateDir) {
       singleCalibrationsPath = path.join(only.stateDir, "calibrations.json");
       inheritStateFileIfMissing(singleCalibrationsPath, singleLegacyDirs, "calibrations.json");
     }
-    let singleLiveQuotaPath =
-      options.liveQuotaPath ??
-      (envLiveQuota ? path.resolve(envLiveQuota) : undefined) ??
-      only?.liveQuotaPath;
-    if (!singleLiveQuotaPath && only?.stateDir && !isolatedState) {
+    let singleLiveQuotaPath = isPiOnly
+      ? undefined
+      : options.liveQuotaPath ??
+        (envLiveQuota ? path.resolve(envLiveQuota) : undefined) ??
+        only?.liveQuotaPath;
+    if (!isPiOnly && !singleLiveQuotaPath && only?.stateDir && !isolatedState) {
       singleLiveQuotaPath = path.join(only.stateDir, "live-quota.json");
       inheritStateFileIfMissing(singleLiveQuotaPath, singleLegacyDirs, "live-quota.json");
     }
-    const singleScanner = targetDirs.length > 0 && (targetDirs.length > 1 || scanCacheRootDir || singlePeerScanner || archivedScanner)
-      ? createAccountDirScanner(targetDirs, pricing, t3DirForScanner, sharedT3ThreadIndex, scanCacheRootDir, singlePeerScanner)
-      : null;
+    const singleScanner = isPiOnly
+      ? createSourceScanner(only, pricing, t3DirForScanner, sharedT3ThreadIndex, scanCacheRootDir, singlePeerScanner)
+      : targetDirs.length > 0 && (targetDirs.length > 1 || scanCacheRootDir || singlePeerScanner || archivedScanner)
+        ? createAccountDirScanner(targetDirs, pricing, t3DirForScanner, sharedT3ThreadIndex, scanCacheRootDir, singlePeerScanner)
+        : null;
     const singleOpts: TelemetryServiceOptions = {
       ...options,
       t3UserdataDir: t3DirForScanner,
@@ -150,6 +160,18 @@ export function createMultiSourceTelemetryService(
       ...(singleLiveQuotaPath ? { liveQuotaPath: singleLiveQuotaPath } : {}),
       ...(singlePeerLiveQuota ? { peerLiveQuota: singlePeerLiveQuota } : {}),
       ...(only?.accountEmail && !options.expectedAccountEmail ? { expectedAccountEmail: only.accountEmail } : {}),
+      ...(isPiOnly
+        ? {
+            isolated: true,
+            resetsPath: null,
+            sharedResetsPath: undefined,
+            calibrationsPath: undefined,
+            liveQuotaPath: undefined,
+            peerLiveQuota: undefined,
+            useEnvAnchors: false,
+            expectedAccountEmail: undefined,
+          }
+        : {}),
     };
     const base = createTelemetryService(only?.dataDir ?? customDataDir, pricing, singleOpts);
     if (!only) return base;
@@ -208,6 +230,7 @@ export function createMultiSourceTelemetryService(
   const compareCanonicalSourceId = (a: string, b: string): number =>
     a === b ? 0 : a === "native" ? -1 : b === "native" ? 1 : a.localeCompare(b);
   for (const meta of discovered) {
+    if (meta.kind === "pi") continue; // Pi 源无邮箱，绝不参与 accountKey 主归属选举
     const acctKey = hashAccountEmail(meta.accountEmail);
     if (!acctKey) continue;
     const prev = primaryOwnerByAccountKey.get(acctKey);
@@ -216,27 +239,30 @@ export function createMultiSourceTelemetryService(
     }
   }
   const entries: SourceEntry[] = discovered.map((meta) => {
-    const dirs = [meta.dataDir, ...(meta.extraDataDirs ?? [])];
     if (meta.stateDir && !isolatedState && meta.legacyStateDir) {
       for (const f of ["resets.json", "calibrations.json", "live-quota.json"]) {
         inheritStateFileIfMissing(path.join(meta.stateDir, f), [meta.legacyStateDir], f);
       }
     }
     const acctKey = hashAccountEmail(meta.accountEmail);
+    const isPi = meta.kind === "pi";
     const isPrimaryOwner = !acctKey || primaryOwnerByAccountKey.get(acctKey) === meta.id;
-    const peerMatch: PeerAccountMatch | null = peersDir ? { accountKey: isPrimaryOwner ? acctKey : "", sourceId: meta.id } : null;
+    const peerMatch: PeerAccountMatch | null = isPi
+      ? (peersDir ? { sourceId: meta.id } : null)
+      : (peersDir ? { accountKey: isPrimaryOwner ? acctKey : "", sourceId: meta.id, excludePi: true } : null);
     const peerScanner = peersDir && peerMatch ? createPeerLedgerScanner(peersDir, peerMatch) : null;
-    const peerLiveQuota = makePeerLiveQuota(peerMatch);
-    const rawScanner = createAccountDirScanner(dirs, pricing, t3DirForScanner, sharedT3ThreadIndex, scanCacheRootDir, peerScanner);
+    const peerLiveQuota = isPi ? undefined : makePeerLiveQuota(peerMatch);
+    const rawScanner = createSourceScanner(meta, pricing, t3DirForScanner, sharedT3ThreadIndex, scanCacheRootDir, peerScanner);
     const taggedScanner = createTaggedScanner(rawScanner, meta);
-    const resolvedLiveQuotaPath =
-      meta.liveQuotaPath ??
-      (meta.stateDir && !isolatedState ? path.join(meta.stateDir, "live-quota.json") : undefined);
+    const resolvedLiveQuotaPath = isPi
+      ? undefined
+      : meta.liveQuotaPath ??
+        (meta.stateDir && !isolatedState ? path.join(meta.stateDir, "live-quota.json") : undefined);
     const sourceOpts: TelemetryServiceOptions = {
       ...options,
       scanner: taggedScanner,
-      ...(sharedResetsPath ? { sharedResetsPath } : {}),
-      ...(meta.stateDir && !isolatedState
+      ...(!isPi && sharedResetsPath ? { sharedResetsPath } : {}),
+      ...(!isPi && meta.stateDir && !isolatedState
         ? {
             resetsPath: path.join(meta.stateDir, "resets.json"),
             calibrationsPath: path.join(meta.stateDir, "calibrations.json"),
@@ -244,7 +270,19 @@ export function createMultiSourceTelemetryService(
         : {}),
       ...(resolvedLiveQuotaPath ? { liveQuotaPath: resolvedLiveQuotaPath } : {}),
       ...(peerLiveQuota ? { peerLiveQuota } : {}),
-      ...(meta.accountEmail ? { expectedAccountEmail: meta.accountEmail } : {}),
+      ...(!isPi && meta.accountEmail ? { expectedAccountEmail: meta.accountEmail } : {}),
+      ...(isPi
+        ? {
+            isolated: true,
+            resetsPath: null,
+            sharedResetsPath: undefined,
+            calibrationsPath: undefined,
+            liveQuotaPath: undefined,
+            peerLiveQuota: undefined,
+            useEnvAnchors: false,
+            expectedAccountEmail: undefined,
+          }
+        : {}),
     };
     return {
       meta,
@@ -272,7 +310,8 @@ export function createMultiSourceTelemetryService(
       const hit = entryById.get(trimmed);
       if (hit) return hit;
     }
-    return entryById.get("native") ?? entries[0];
+    // 无参重置/校准绝不落到 Pi 源：优先 native，其次首个非 Pi 源
+    return entryById.get("native") ?? entries.find((e) => e.meta.kind !== "pi") ?? entries[0];
   };
 
   // 多源组合响应缓存：数据版本、重置/校准代际与 live-quota 文件指纹均未变时直接复用同一对象引用（让 HTTP 层 ETag/gzip 零序列化命中）

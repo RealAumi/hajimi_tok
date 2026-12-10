@@ -288,8 +288,8 @@ export interface QuotaCycleInfo {
   available7dCycles?: QuotaCycleOption[]; // 全部可选的 7 天周周期列表（按时间倒序）
 }
 
-/** 本地数据源类型（原生 Antigravity / T3 Code 隔离账号实例 / 自定义目录） */
-export type DataSourceKind = "native" | "t3" | "custom";
+/** 本地数据源类型（原生 Antigravity / T3 Code 隔离账号实例 / Pi 独立会话源（~/.pi/agent/sessions JSONL）/ 自定义目录） */
+export type DataSourceKind = "native" | "t3" | "pi" | "custom";
 
 /** 单账号下单个配额池的 7d 周剩余摘要（供顶部多账号卡片直接展示） */
 export interface SourcePoolQuotaBadge {

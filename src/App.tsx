@@ -1,6 +1,6 @@
 /**
  * Input: React 状态/副作用/记忆化钩子、@/types/telemetry 类型、@/lib/resilientFetch 抗瞬断请求原语、@/lib/summaryCache 历史持久缓存与下拉预热工具、@/components 业务组件、@/components/ui 基础组件与 lucide-react 图标。
- * Output: 导出 App 紧凑高密度版统计主界面与 buildModelShortcuts 动态模型家族快捷项生成器（含首屏秒开快照 ETag/304 无损复用与 index.html 内联早启动 fetch 并行提速）。
+ * Output: 导出 App 紧凑高密度版统计主界面与 buildModelShortcuts 动态模型家族快捷项生成器（含首屏秒开快照 ETag/304 无损复用与 index.html 内联早启动 fetch 并行提速；选中 Pi 独立池源时隐藏 Antigravity 周倒计时与周校准）。
  * Pos: 前端单页根组件，自动识别本机已用模型生成顶栏快捷切换并展示单行四卡与主会话折叠表。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -457,6 +457,12 @@ export function App() {
     setSelectedWorkspace("");
   }, []);
 
+  // 非 Antigravity 周配额池源（Pi 独立试点池或远程合成 Pi 副机源）：隐藏周倒计时胶囊、KPI 周校准与日历 source 参数
+  const activeSourceMeta = summary?.sources?.find((s) => s.id === appliedSource);
+  const isNonQuotaPoolSource = Boolean(activeSourceMeta?.kind === "pi" || appliedSource.startsWith("pi:") || appliedSource.includes(":pi:"));
+  const selectedIsPiSource = selectedSource !== "all" && (selectedSource.startsWith("pi:") || selectedSource.includes(":pi:") || summary?.sources?.find((s) => s.id === selectedSource)?.kind === "pi");
+  const calendarUrl = selectedSource && selectedSource !== "all" && !selectedIsPiSource ? `/calendar?source=${encodeURIComponent(selectedSource)}` : "/calendar";
+
   if (isCalendarRoute) {
     return (
       <Suspense fallback={<div className="py-16 text-center text-xs text-[var(--theme-text-muted)]">正在加载重置日历...</div>}>
@@ -580,7 +586,7 @@ export function App() {
 
               {(() => {
                 const qw = summary?.quotaWindow;
-                if (!qw || qw.mode !== cycle || (summary?.sources && summary.sources.length > 1 && appliedSource === "all") || qw.mode === "all") return null;
+                if (!qw || qw.mode !== cycle || (summary?.sources && summary.sources.length > 1 && appliedSource === "all") || qw.mode === "all" || isNonQuotaPoolSource) return null;
                 const endMs = qw.windowEnd ? Date.parse(qw.windowEnd) : Number.NaN;
                 const liveResetsInMs = Number.isFinite(endMs) ? Math.max(0, endMs - Date.now()) : qw.resetsInMs;
                 if (!qw.isIdleReset && liveResetsInMs <= 0) return null;
@@ -629,13 +635,13 @@ export function App() {
                     className="h-7 w-7 shrink-0 rounded-lg p-0 sm:h-8 sm:w-8"
                   >
                     <a
-                      href={selectedSource && selectedSource !== "all" ? `/calendar?source=${encodeURIComponent(selectedSource)}` : "/calendar"}
+                      href={calendarUrl}
                       onMouseEnter={() => { void loadResetCalendar(); }}
                       onFocus={() => { void loadResetCalendar(); }}
                       onClick={(e) => {
                         if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
                           e.preventDefault();
-                          navigateTo(selectedSource && selectedSource !== "all" ? `/calendar?source=${encodeURIComponent(selectedSource)}` : "/calendar");
+                          navigateTo(calendarUrl);
                         }
                       }}
                       aria-label="打开重置日历与登记页"
@@ -706,18 +712,15 @@ export function App() {
                   appliedModelShortcut.modelQuery ? appliedModelShortcut.label : undefined
                 }
                 activePoolKey={appliedModelShortcut.modelQuery}
-                quotaWindow={summary.quotaWindow}
-                liveQuota={
-                  appliedModelShortcut.modelQuery
-                    ? summary.liveQuota?.[appliedModelShortcut.modelQuery]
-                    : undefined
-                }
+                quotaWindow={isNonQuotaPoolSource ? undefined : summary.quotaWindow}
+                liveQuota={isNonQuotaPoolSource ? undefined : (appliedModelShortcut.modelQuery ? summary.liveQuota?.[appliedModelShortcut.modelQuery] : undefined)}
                 isWorkspaceFiltered={
                   Boolean(selectedWorkspace || appliedWorkspace || selectedPeer || appliedPeer) ||
                   selectedModel !== appliedModel ||
                   selectedSource !== appliedSource ||
                   Boolean(summary.sources && summary.sources.length > 1 && appliedSource === "all") ||
-                  Boolean(summary.quotaWindow && summary.quotaWindow.mode !== cycle)
+                  Boolean(summary.quotaWindow && summary.quotaWindow.mode !== cycle) ||
+                  isNonQuotaPoolSource
                 }
                 onRefreshLiveQuota={handleRefreshLiveQuota}
               />

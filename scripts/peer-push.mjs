@@ -1,6 +1,6 @@
 /**
- * Input: Node 22 内置模块、~/.config/mitok/peer-pusher.env、./family-budget-hook.mjs、./compact-reminder-hook.mjs 与 ../server/{sources,scanner,peerLedger,resetStore,pricing}。
- * Output: 在副机或家庭拼车成员机只读扫描本机 AntiGravity/T3 会话并剥离提示词原文与本地路径后，单向 gzip 推送纯统计账本至共享远程看板，并自动同步本人家庭车预算快照供本地 Hook 提醒（支持 --once / --install / --uninstall / --url / --token / --name）。
+ * Input: Node 22 内置模块、~/.config/mitok/peer-pusher.env、./family-budget-hook.mjs、./compact-reminder-hook.mjs 与 ../server/{sources,scanner,piScanner,peerLedger,resetStore,pricing}。
+ * Output: 导出 buildPeerLedgerPayload、buildStateIndex、buildPeerAccountDelta、buildPeerEnvEntries 与 buildPeerPlistXml 等；在副机或家庭拼车成员机只读扫描本机 AntiGravity/T3/Pi 会话并剥离提示词原文与本地路径后，单向 gzip 推送纯统计账本至共享远程看板（Pi 源附带 kind: "pi" 且不带 accountKey/targetSourceId，防 PEER_TARGET_SOURCE 把 Pi 归并进 Antigravity），并自动同步本人家庭车预算快照供本地 Hook 提醒（支持 --once / --install / --uninstall / --url / --token / --name）。
  * Pos: 多机跨端与家庭拼车成员一键入车、定时上报与预算同步 CLI（scripts/peer-push.mjs，挂载为 npm run peer:push:* 与 npm run family:join）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -15,6 +15,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { DEFAULT_MODEL_PRICING } from "../server/pricing";
 import { hashAccountEmail, sanitizeConversationForPeer, sanitizePeerId } from "../server/peerLedger";
 import { readLiveQuotaSnapshots } from "../server/resetStore";
+import { createPiTelemetryScanner } from "../server/piScanner";
 import { resolveScanCachePath } from "../server/scanCache";
 import { createTelemetryScanner, openSqliteSafe } from "../server/scanner";
 import { discoverDisabledLocalDataDirs, discoverLocalDataSources } from "../server/sources";
@@ -83,34 +84,56 @@ function writeSecretEnv(filePath, entries) {
   fs.chmodSync(filePath, 0o600);
 }
 
-/** 扫描当前副机全部 AntiGravity/T3 账号并构造脱敏账本载荷（默认 14 天窗 + 完全匿名，零标题/项目名/正文/路径出网） */
-function buildPeerLedgerPayload(cfg) {
+/** 扫描当前副机全部 AntiGravity/T3/Pi 账号并构造脱敏账本载荷（默认 14 天窗 + 完全匿名，零标题/项目名/正文/路径出网；Pi 源严格拆源：不带 accountKey/targetSourceId，liveQuota 与 weeklyQuota 始终为空） */
+export function buildPeerLedgerPayload(cfg, discoverOpts = {}) {
   const peerId = sanitizePeerId(cfg.PEER_ID || os.hostname());
   const label = (cfg.PEER_LABEL || peerId).trim();
   const rawAnon = String(cfg.PEER_ANONYMIZE ?? "1").trim().toLowerCase();
   const anonymize = rawAnon !== "0" && rawAnon !== "false";
   const targetSourceId = (cfg.PEER_TARGET_SOURCE || "").trim() || undefined;
   const maxDays = parseFiniteInt(cfg.PEER_MAX_DAYS, 14, 7);
-  const cutoffMs = Date.now() - maxDays * 24 * 3600_000;
+  const nowMs = discoverOpts.nowMs ?? Date.now();
+  const cutoffMs = nowMs - maxDays * 24 * 3600_000;
 
-  const stateRoot = process.env.AGY_STATE_DIR?.trim() || path.join(os.homedir(), ".hamiji-sta");
-  const sources = discoverLocalDataSources({ customDataDir: process.env.AGY_DATA_DIR, stateRootDir: stateRoot });
-  const disabledDirs = discoverDisabledLocalDataDirs({ customDataDir: process.env.AGY_DATA_DIR, stateRootDir: stateRoot });
-  const sharedT3 = createT3ThreadIndex(openSqliteSafe);
+  const stateRoot =
+    discoverOpts.stateRootDir ||
+    process.env.AGY_STATE_DIR?.trim() ||
+    path.join(discoverOpts.homeDir ?? os.homedir(), ".hamiji-sta");
+  const discoverArgs = {
+    customDataDir: discoverOpts.customDataDir ?? process.env.AGY_DATA_DIR,
+    homeDir: discoverOpts.homeDir,
+    t3UserdataDir: discoverOpts.t3UserdataDir,
+    stateRootDir: stateRoot,
+    piSessionsDir: discoverOpts.piSessionsDir,
+  };
+  const sources = discoverLocalDataSources(discoverArgs);
+  const disabledDirs = discoverDisabledLocalDataDirs(discoverArgs);
+  const sharedT3 = createT3ThreadIndex(openSqliteSafe, discoverOpts.t3UserdataDir);
   const accounts = [];
   const allActiveConvIds = new Set();
 
   for (const src of sources) {
+    const isPi = src.kind === "pi";
     const dirs = [...new Set([src.dataDir, ...(src.extraDataDirs ?? [])].filter(Boolean))];
     const byConvId = new Map();
-    for (const dir of dirs) {
-      const cachePath = resolveScanCachePath(stateRoot, dir);
-      const scanner = createTelemetryScanner(dir, DEFAULT_MODEL_PRICING, undefined, sharedT3, cachePath);
-      const snap = scanner.scan(false);
-      for (const c of snap.conversations) {
+    if (isPi) {
+      const scanner = createPiTelemetryScanner(src.dataDir, DEFAULT_MODEL_PRICING, resolveScanCachePath(stateRoot, src.dataDir));
+      for (const c of scanner.scan(false).conversations) {
         const prev = byConvId.get(c.conversationId);
         if (!prev || c.steps.length > prev.steps.length || c.totalTokens > prev.totalTokens) {
           byConvId.set(c.conversationId, c);
+        }
+      }
+    } else {
+      for (const dir of dirs) {
+        const cachePath = resolveScanCachePath(stateRoot, dir);
+        const scanner = createTelemetryScanner(dir, DEFAULT_MODEL_PRICING, undefined, sharedT3, cachePath);
+        const snap = scanner.scan(false);
+        for (const c of snap.conversations) {
+          const prev = byConvId.get(c.conversationId);
+          if (!prev || c.steps.length > prev.steps.length || c.totalTokens > prev.totalTokens) {
+            byConvId.set(c.conversationId, c);
+          }
         }
       }
     }
@@ -134,8 +157,8 @@ function buildPeerLedgerPayload(cfg) {
       .filter((c) => !Array.isArray(c.steps) || c.steps.length > 0)
       .sort((a, b) => (b.lastModifiedAt || "").localeCompare(a.lastModifiedAt || ""));
     const sanitizedConvs = rawConvs.map((c, idx) => sanitizeConversationForPeer(c, { peerLabel: label, anonymize, index: idx }));
-    const livePath = src.liveQuotaPath ?? (src.stateDir ? path.join(src.stateDir, "live-quota.json") : undefined);
-    const liveQuota = livePath ? readLiveQuotaSnapshots(livePath, Date.now(), src.accountEmail) : {};
+    const livePath = isPi ? undefined : src.liveQuotaPath ?? (src.stateDir ? path.join(src.stateDir, "live-quota.json") : undefined);
+    const liveQuota = livePath ? readLiveQuotaSnapshots(livePath, nowMs, src.accountEmail) : {};
     const weeklyQuota = {};
     if (liveQuota["pool:gemini"]) {
       weeklyQuota.gemini = {
@@ -154,12 +177,13 @@ function buildPeerLedgerPayload(cfg) {
       };
     }
 
-    const accountKey = hashAccountEmail(src.accountEmail);
+    const accountKey = isPi ? undefined : hashAccountEmail(src.accountEmail);
     accounts.push({
       sourceId: src.id,
       label: src.label,
+      ...(isPi ? { kind: "pi" } : {}),
       ...(accountKey ? { accountKey } : {}),
-      ...(targetSourceId ? { targetSourceId } : {}),
+      ...(!isPi && targetSourceId ? { targetSourceId } : {}),
       ...(lifetimeTotalTokens > 0 ? { lifetimeTotalTokens } : {}),
       ...(Object.keys(weeklyQuota).length > 0 ? { weeklyQuota } : {}),
       ...(Object.keys(liveQuota).length > 0 ? { liveQuota } : {}),
@@ -179,7 +203,9 @@ function buildPeerLedgerPayload(cfg) {
       }
     }
     if (disabledTok > 0) {
-      accounts[0].lifetimeTotalTokens = (Number(accounts[0].lifetimeTotalTokens) || 0) + disabledTok;
+      // 已停用 T3 历史目录优先累加到首个非 Pi 账号，避免污染 Pi 源的 Google 月度池统计
+      const target = accounts.find((a) => a.kind !== "pi") ?? accounts[0];
+      target.lifetimeTotalTokens = (Number(target.lifetimeTotalTokens) || 0) + disabledTok;
     }
   }
 
@@ -209,7 +235,7 @@ export function buildStateIndex(remoteUrl, payload, cfgMeta) {
     const convHashes = {};
     for (const c of acc.conversations) convHashes[c.conversationId] = sha1(c);
     accounts[acc.sourceId] = {
-      metaHash: sha1({ label: acc.label, accountKey: acc.accountKey, targetSourceId: acc.targetSourceId, lifetimeTotalTokens: acc.lifetimeTotalTokens, weeklyQuota: acc.weeklyQuota, liveQuota: acc.liveQuota }),
+      metaHash: sha1({ label: acc.label, kind: acc.kind, accountKey: acc.accountKey, targetSourceId: acc.targetSourceId, lifetimeTotalTokens: acc.lifetimeTotalTokens, weeklyQuota: acc.weeklyQuota, liveQuota: acc.liveQuota }),
       hasWeeklyQuota: Boolean(acc.weeklyQuota && Object.keys(acc.weeklyQuota).length > 0),
       hasLiveQuota: Boolean(acc.liveQuota && Object.keys(acc.liveQuota).length > 0),
       convHashes,
@@ -242,6 +268,7 @@ export function buildPeerAccountDelta(prevAccounts, nextPayloadAccounts, nextSta
       accountPatches.push({
         sourceId: acc.sourceId,
         label: acc.label,
+        ...(acc.kind ? { kind: acc.kind } : {}),
         ...(acc.accountKey ? { accountKey: acc.accountKey } : {}),
         ...(acc.targetSourceId ? { targetSourceId: acc.targetSourceId } : {}),
         ...(Number.isFinite(acc.lifetimeTotalTokens) && acc.lifetimeTotalTokens > 0 ? { lifetimeTotalTokens: acc.lifetimeTotalTokens } : {}),

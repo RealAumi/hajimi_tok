@@ -1,7 +1,7 @@
 /**
- * Input: node:fs、node:path、../src/lib/format、../src/types/telemetry、./aggregator、./peerLedger、./resetStore、./scanCache、./scanner、./t3Threads 与 ./sources。
- * Output: 导出 SourceEntry、TelemetryScannerInstance、inheritStateFileIfMissing、combineScanners、createAccountDirScanner、createTaggedScanner、createMergedScanner、getFileStatSig、resolveSourceWeeklyQuota 与 buildSourceInfo。
- * Pos: 多数据源编排辅助层，承载跨目录/跨源扫描器去重合并、状态文件兼容继承与单账号周剩余配额汇总（server/multiSourceHelpers.ts）。
+ * Input: node:fs、node:path、../src/lib/format、../src/types/telemetry、./aggregator、./peerLedger、./piScanner、./resetStore、./scanCache、./scanner、./t3Threads 与 ./sources。
+ * Output: 导出 SourceEntry、TelemetryScannerInstance、inheritStateFileIfMissing、combineScanners、createAccountDirScanner、createSourceScanner、createTaggedScanner、createMergedScanner、getFileStatSig、resolveSourceWeeklyQuota 与 buildSourceInfo。
+ * Pos: 多数据源编排辅助层，承载跨目录/跨源扫描器去重合并、按源类型分派 Antigravity / Pi 专属扫描器、状态文件兼容继承与单账号周剩余配额汇总（server/multiSourceHelpers.ts，Pi 源为 Google 30 天试点月度池，绝不计算 Antigravity 每周配额徽章）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import fs from "node:fs";
@@ -17,6 +17,7 @@ import type {
 } from "../src/types/telemetry";
 import type { InternalTelemetryProvider, TelemetryServiceOptions } from "./aggregator";
 import { hashAccountEmail } from "./peerLedger";
+import { createPiTelemetryScanner } from "./piScanner";
 import { mergeLiveQuotaSnapshots, readLiveQuotaSnapshots } from "./resetStore";
 import { resolveScanCachePath } from "./scanCache";
 import { createTelemetryScanner } from "./scanner";
@@ -177,6 +178,43 @@ export function createAccountDirScanner(
   );
 }
 
+/**
+ * 职责：按源类型分派构建单个数据源的组合扫描器：kind === "pi" 时使用 Pi 专属只读扫描器（可选并入副机账本扫描器），其余 kind 委托 createAccountDirScanner。
+ * 参数：meta — 发现到的数据源描述符；pricing — 模型单价表；t3UserdataDir / sharedT3ThreadIndex / scanCacheRootDir / peerScanner — 可选上下文。
+ * 返回值：可直接注入 TelemetryServiceOptions.scanner 的扫描器实例。
+ */
+export function createSourceScanner(
+  meta: DiscoveredDataSource,
+  pricing: ModelPriceRate[],
+  t3UserdataDir?: string | null,
+  sharedT3ThreadIndex?: T3ThreadIndex,
+  scanCacheRootDir?: string | null,
+  peerScanner?: TelemetryScannerInstance | null
+): TelemetryScannerInstance {
+  if (meta.kind === "pi") {
+    const piScanner = createPiTelemetryScanner(
+      meta.dataDir,
+      pricing,
+      scanCacheRootDir ? resolveScanCachePath(scanCacheRootDir, meta.dataDir) : undefined
+    );
+    if (peerScanner) {
+      return combineScanners(
+        [{ key: meta.dataDir, scanner: piScanner }, { key: "__peers__", scanner: peerScanner }],
+        meta.dataDir
+      );
+    }
+    return piScanner;
+  }
+  return createAccountDirScanner(
+    [meta.dataDir, ...(meta.extraDataDirs ?? [])],
+    pricing,
+    t3UserdataDir,
+    sharedT3ThreadIndex,
+    scanCacheRootDir,
+    peerScanner
+  );
+}
+
 /** 将单个数据源的增量扫描器包装为自动附加 sourceId / sourceLabel 的代理扫描器 */
 export function createTaggedScanner(
   scanner: TelemetryScannerInstance,
@@ -232,6 +270,8 @@ export function resolveSourceWeeklyQuota(
   entry: Omit<SourceEntry, "scanner">,
   explicitNowMs?: number
 ): DataSourceInfo["weeklyQuota"] {
+  // Pi 源为 Google 30 天试点月度池，绝不计算 Antigravity 每周配额徽章
+  if (entry.meta.kind === "pi") return undefined;
   let rawLiveCache: ReturnType<typeof readLiveQuotaSnapshots> | null = null;
   const getRawLive = () => {
     if (rawLiveCache === null) {

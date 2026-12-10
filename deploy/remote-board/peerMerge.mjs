@@ -51,21 +51,17 @@ function makePeerSourceCard(target, wq, init = {}) {
   return { id: target.id, label: target.label, kind: target.kind || "custom", dataDir: "", exists: true, conversationCount: 0, callCount: 0, totalTokens: 0, todayTotalTokens: 0, todayEstimatedCostUsd: 0, estimatedCostUsd: 0, cacheHitRate: 0, lastActiveAt: "", ...init, ...(target.accountKey ? { accountKey: target.accountKey } : {}), ...(wq ? { weeklyQuota: wq } : {}) };
 }
 
+const isPiPeerAcc = (acc) => acc?.kind === "pi" || String(acc?.sourceId || "").startsWith("pi:");
+
 function resolveTargetSource(acc, peer, { keyToSource, sourceById }) {
-  const ak = typeof acc.accountKey === "string" ? acc.accountKey.trim() : "";
-  if (ak) {
-    if (keyToSource.has(ak)) return keyToSource.get(ak);
-  } else {
-    if (acc.targetSourceId && sourceById.has(acc.targetSourceId)) return sourceById.get(acc.targetSourceId);
+  if (isPiPeerAcc(acc)) {
     if (acc.sourceId && sourceById.has(acc.sourceId)) return sourceById.get(acc.sourceId);
+    return { id: `peer:${peer.peerId}:${acc.sourceId || "pi:google-ai-ultra"}`, label: acc.label ? `${acc.label} (${peer.label || peer.peerId})` : peer.label || peer.peerId, kind: "pi", isSyntheticPeer: true };
   }
-  return {
-    id: `peer:${peer.peerId}:${acc.sourceId || "default"}`,
-    label: acc.label ? `${acc.label} (${peer.label || peer.peerId})` : peer.label || peer.peerId,
-    kind: "custom",
-    accountKey: ak || undefined,
-    isSyntheticPeer: true,
-  };
+  const ak = typeof acc.accountKey === "string" ? acc.accountKey.trim() : "";
+  if (ak) { if (keyToSource.has(ak)) return keyToSource.get(ak); }
+  else { if (acc.targetSourceId && sourceById.has(acc.targetSourceId)) return sourceById.get(acc.targetSourceId); if (acc.sourceId && sourceById.has(acc.sourceId)) return sourceById.get(acc.sourceId); }
+  return { id: `peer:${peer.peerId}:${acc.sourceId || "default"}`, label: acc.label ? `${acc.label} (${peer.label || peer.peerId})` : peer.label || peer.peerId, kind: "custom", accountKey: ak || undefined, isSyntheticPeer: true };
 }
 
 function projectPeerConv(conv, startMs, endMs, modelQuery) {
@@ -172,7 +168,8 @@ export function mergePeerLedgersIntoSummary(baseView, peerState, opts = {}) {
     for (const acc of peer.accounts) {
       if (!acc || !Array.isArray(acc.conversations)) continue;
       const target = resolveTargetSource(acc, peer, keyIdx);
-      if (acc.weeklyQuota) {
+      const piAcc = isPiPeerAcc(acc);
+      if (!piAcc && acc.weeklyQuota) {
         const curQ = peerQuotaBySource.get(target.id) || {};
         peerQuotaBySource.set(target.id, {
           ...(curQ.gemini || acc.weeklyQuota.gemini ? { gemini: pickFresherQuotaBadge(curQ.gemini, acc.weeklyQuota.gemini) } : {}),
@@ -184,7 +181,7 @@ export function mergePeerLedgersIntoSummary(baseView, peerState, opts = {}) {
         continue;
       }
       matchedAccounts.push({ acc, target, peer });
-      if (acc.liveQuota && (sourceParam !== "all" || baseSources.length <= 1)) {
+      if (!piAcc && acc.liveQuota && (sourceParam !== "all" || baseSources.length <= 1)) {
         if (!mergedLiveQuota) mergedLiveQuota = {};
         for (const [pk, lq] of Object.entries(acc.liveQuota)) {
           mergedLiveQuota[pk] = pickFresherQuotaBadge(mergedLiveQuota[pk], lq);
@@ -785,7 +782,7 @@ export function mergePeerLedgersIntoSources(baseSources, peerState) {
         card = makePeerSourceCard(target, undefined, { conversationCount: (acc.conversations || []).length, callCount, totalTokens, estimatedCostUsd, lastActiveAt: peer.syncedAt || "" });
         byId.set(target.id, card);
       }
-      if (acc.weeklyQuota) {
+      if (!isPiPeerAcc(acc) && acc.weeklyQuota) {
         card.weeklyQuota = {
           ...(card.weeklyQuota?.gemini || acc.weeklyQuota.gemini ? { gemini: pickFresherQuotaBadge(card.weeklyQuota?.gemini, acc.weeklyQuota.gemini) } : {}),
           ...(card.weeklyQuota?.claude || acc.weeklyQuota.claude ? { claude: pickFresherQuotaBadge(card.weeklyQuota?.claude, acc.weeklyQuota.claude) } : {}),

@@ -1,11 +1,11 @@
 /**
  * Input: DataSourceInfo、SourcePoolQuotaBadge 与 PeerSyncStatus 类型、@/lib/format 与 @/lib/quotaForecast 格式化工具、@/components/ui/tooltip 与 lucide-react 图标。
- * Output: 导出 SourceSwitcherBar 紧凑单行分段式多账号/多数据源切换与远端副机同步健康指示条组件。
- * Pos: 看板顶部紧凑账号与副机状态条层（src/components/SourceSwitcherBar.tsx），支持多账号切换与单账号下的远端副机健康度轻提示。
+ * Output: 导出 SourceSwitcherBar 紧凑单行分段式多账号/多数据源（含 Pi 独立试点池标识与提示）切换与远端副机同步健康指示条组件。
+ * Pos: 看板顶部紧凑账号与副机状态条层（src/components/SourceSwitcherBar.tsx），支持多账号切换、Pi 源 Terminal 图标与独立池说明及单账号下的远端副机健康度轻提示。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { memo } from "react";
-import { CloudDownload, Layers, Monitor, Users, X } from "lucide-react";
+import { CloudDownload, Layers, Monitor, Terminal, Users, X } from "lucide-react";
 import type { DataSourceInfo, PeerSyncStatus, SourcePoolQuotaBadge } from "@/types/telemetry";
 import { formatDateTime, formatPercent, formatTokens, formatUsd } from "@/lib/format";
 import { formatPeerAgeShort } from "@/lib/quotaForecast";
@@ -296,7 +296,9 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
               ? "T3"
               : src.kind === "native"
                 ? "原生"
-                : "目录";
+                : src.kind === "pi"
+                  ? "Pi"
+                  : "目录";
           const gQuota = src.weeklyQuota?.gemini;
           const cQuota = src.weeklyQuota?.claude;
 
@@ -321,6 +323,8 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
                     />
                     {src.kind === "t3" ? (
                       <Layers className="size-3.5 shrink-0 text-[var(--theme-text-muted)]" />
+                    ) : src.kind === "pi" ? (
+                      <Terminal className="size-3.5 shrink-0 text-[var(--theme-text-muted)]" />
                     ) : (
                       <Monitor className="size-3.5 shrink-0 text-[var(--theme-text-muted)]" />
                     )}
@@ -371,6 +375,9 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
                     {gQuota && <div>{formatQuotaTooltipLine("Gemini 7d", gQuota)}</div>}
                     {cQuota && <div>{formatQuotaTooltipLine("Claude 7d", cQuota)}</div>}
                   </div>
+                )}
+                {src.kind === "pi" && (
+                  <div className="border-t border-white/15 pt-1 text-[10px] opacity-85">独立月度试点池（不计入 Antigravity 周配额）</div>
                 )}
               </TooltipContent>
             </Tooltip>
