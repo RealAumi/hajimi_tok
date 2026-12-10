@@ -29,7 +29,10 @@ export interface CompactHookRouteHandlers {
   getCompactHookHealth?: (force?: boolean) => Promise<CompactHookHealth> | CompactHookHealth;
   repairCompactHook?: () => Promise<CompactHookRepairOutcome> | CompactHookRepairOutcome;
   disableCompactHook?: () => Promise<CompactHookRepairOutcome> | CompactHookRepairOutcome;
-  setCompactHookThreshold?: (threshold: number | string) => Promise<CompactHookConfigOutcome> | CompactHookConfigOutcome;
+  setCompactHookThreshold?: (
+    threshold: number | string,
+    unit?: "auto" | "k" | "tokens",
+  ) => Promise<CompactHookConfigOutcome> | CompactHookConfigOutcome;
 }
 
 /** 创建基于仓库 scripts/compact-reminder-hook.mjs 的压缩提醒 Hook 体检（10s 缓存）、修复与阈值配置控制器。 */
@@ -80,14 +83,14 @@ export function createCompactHookController(
       const r = mod.disableCompactReminderHook(hookOptions);
       return { ok: r.disabled, reason: r.reason };
     }),
-    setCompactHookThreshold: async (threshold: number | string) => {
+    setCompactHookThreshold: async (threshold: number | string, unit: "auto" | "k" | "tokens" = "auto") => {
       if (!fs.existsSync(hookScript)) return { ...unavailable(), saved: false, message: "仓库脚本缺失" };
       const mod = await load();
       if (typeof mod.setCompactReminderThreshold !== "function") {
         const value = mod.inspectCompactReminderHookHealth(hookOptions);
         return { ...value, saved: false, message: "当前版本 Hook 脚本不支持阈值配置" };
       }
-      const res = mod.setCompactReminderThreshold(threshold, hookOptions);
+      const res = mod.setCompactReminderThreshold(threshold, { ...hookOptions, unit });
       const value = mod.inspectCompactReminderHookHealth(hookOptions);
       cached = { at: Date.now(), value };
       return { ...value, saved: res.saved, ...(res.lockedByEnv ? { lockedByEnv: true } : {}), message: res.reason };
@@ -131,12 +134,15 @@ export async function handleCompactHookHttpRoute(
       replyJson(400, { error: "Invalid JSON body" });
       return true;
     }
-    const raw = body.thresholdK ?? body.thresholdTokens ?? body.threshold;
+    const hasK = body.thresholdK !== undefined;
+    const hasTokens = body.thresholdTokens !== undefined;
+    const raw = hasK ? body.thresholdK : hasTokens ? body.thresholdTokens : body.threshold;
+    const unit = hasK ? "k" : hasTokens ? "tokens" : "auto";
     if (typeof raw !== "number" && typeof raw !== "string") {
       replyJson(400, { error: "请提供合法的 thresholdK 或 thresholdTokens 数值（150K~480K）" });
       return true;
     }
-    const outcome = await handlers.setCompactHookThreshold(raw);
+    const outcome = await handlers.setCompactHookThreshold(raw, unit);
     replyJson(outcome.saved ? 200 : outcome.lockedByEnv ? 409 : 400, outcome);
     return true;
   }

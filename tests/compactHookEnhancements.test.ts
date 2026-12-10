@@ -120,6 +120,24 @@ describe("Compact Hook T3 Multi-Log, Scoped Heartbeat & Configurable Threshold",
     expect(stillErr.needsRestart).toBe(false);
     expect(stillErr.recentErrorCount).toBe(2);
     expect(stillErr.lastErrorSnippet).toContain("exit status 2");
+
+    // 若新会话 C（11:27 启动，晚于配置修复 11:26）仅在 11:27 出现过一次已过期（>10m）的偶发超时，
+    // 不得污染旧会话 A 的真实报错与 needsRestart 判定
+    const laterNow = new Date(2026, 11, 10, 11, 40, 0).getTime();
+    fs.rmSync(logB, { force: true });
+    const logC = path.join(acpLogDir, "acp-server-20261210_112700-1003.log");
+    fs.writeFileSync(
+      logC,
+      "I1210 11:27:00.000000 1 serve.go:30] Starting ACP server (pid 1003)\n" +
+      'E1210 11:27:30.000000 9 provider.go:34] pre-invocation hook "jsonhook__context-compact-reminder_PreInvocation_0_0" failed: command timed out after 15s\n',
+      "utf8"
+    );
+    const timeC = new Date(2026, 11, 10, 11, 39, 0);
+    fs.utimesSync(logC, timeC, timeC);
+    const staleTimeoutIsolated = mod.inspectCompactReminderHookHealth({ homeDir, nowMs: laterNow });
+    expect(staleTimeoutIsolated.status).toBe("warn");
+    expect(staleTimeoutIsolated.needsRestart).toBe(true);
+    expect(staleTimeoutIsolated.lastErrorSnippet).toContain("nil pointer dereference");
   });
 
   it("isolates native and T3 last-ok heartbeats so native success never masks T3 errors", async () => {
@@ -169,11 +187,21 @@ describe("Compact Hook T3 Multi-Log, Scoped Heartbeat & Configurable Threshold",
     fs.utimesSync(t3LastOk, afterErr, afterErr);
     expect(mod.inspectCompactReminderHookHealth({ homeDir, nowMs: now }).status).toBe("ok");
 
-    // 3. CLI stdin 管道运行真实 T3 transcriptPath 时写入 T3 独立心跳文件（不误写原生心跳）
+    // 3. CLI stdin 管道运行真实 T3 transcriptPath（及缺省 transcriptPath 时以 T3 config cwd 兜底）均写入 T3 独立心跳文件
     fs.rmSync(nativeLastOk, { force: true });
     fs.rmSync(t3LastOk, { force: true });
     execFileSync(process.execPath, [SCRIPT_ABS], {
       input: JSON.stringify({ transcriptPath: t3Transcript }),
+      env: { ...process.env, HOME: homeDir },
+      encoding: "utf8",
+    });
+    expect(fs.existsSync(t3LastOk)).toBe(true);
+    expect(fs.existsSync(nativeLastOk)).toBe(false);
+
+    fs.rmSync(t3LastOk, { force: true });
+    execFileSync(process.execPath, [SCRIPT_ABS], {
+      input: JSON.stringify({}),
+      cwd: path.join(profileDir, "config"),
       env: { ...process.env, HOME: homeDir },
       encoding: "utf8",
     });
@@ -344,13 +372,26 @@ describe("Compact Hook T3 Multi-Log, Scoped Heartbeat & Configurable Threshold",
     expect(statusJson.thresholdTokens).toBe(300_000);
     expect(statusJson.summary).toContain("300K");
 
-    // 4.5 CLI stdin 管道在已配置 300K 时实时生效（310K 触发 [CONTEXT_COMPACT_300K]）
+    // 4.5 生产 CLI stdin（无 VITEST）读取自定义 300K 配置；VITEST 环境下不读取宿主默认配置避免污染单测
+    const prodCliEnv: NodeJS.ProcessEnv = { ...process.env, HOME: homeDir, MITOK_COMPACT_THRESHOLD_K: "" };
+    delete prodCliEnv.VITEST;
     const cliStdinOut = execFileSync(process.execPath, [SCRIPT_ABS], {
       input: JSON.stringify({ transcriptPath: stop300, modelName: "gemini-4-neon" }),
-      env: { ...process.env, HOME: homeDir, MITOK_COMPACT_THRESHOLD_K: "" },
+      env: prodCliEnv,
       encoding: "utf8",
     });
     expect(cliStdinOut).toContain("[CONTEXT_COMPACT_300K]");
+
+    const vitestCliOut = execFileSync(process.execPath, [SCRIPT_ABS], {
+      input: JSON.stringify({ transcriptPath: stop300, modelName: "gemini-4-neon" }),
+      env: { ...process.env, HOME: homeDir, MITOK_COMPACT_THRESHOLD_K: "", VITEST: "true" },
+      encoding: "utf8",
+    });
+    expect(vitestCliOut.trim()).toBe("{}");
+
+    // 4.6 配置路径为目录时优雅失败不抛未捕获异常
+    const dirCollision = mkTmp("hamiji-cfg-dir-");
+    expect(mod.setCompactReminderThreshold(300, { configPath: dirCollision }).saved).toBe(false);
 
     // 5. HTTP POST /api/hook/compact/config 路由状态码（200 / 400 / 409 / 501）
     const provider: TelemetryProvider = {
@@ -439,6 +480,24 @@ describe("Compact Hook T3 Multi-Log, Scoped Heartbeat & Configurable Threshold",
       expect(invalidEnvPostJson.saved).toBe(true);
       expect(invalidEnvPostJson.thresholdK).toBe(290);
       expect(invalidEnvPostJson.thresholdLockedByEnv).toBeUndefined();
+
+      // 严格按字段单位校验：thresholdTokens=300（非 tokens 量级）与 thresholdK=300000（非 K 量级）必须拒收 400
+      delete process.env.MITOK_COMPACT_THRESHOLD_K;
+      expect(
+        (await fetch(`http://127.0.0.1:${realPort}/api/hook/compact/config`, {
+          method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ thresholdTokens: 300 }),
+        })).status
+      ).toBe(400);
+      expect(
+        (await fetch(`http://127.0.0.1:${realPort}/api/hook/compact/config`, {
+          method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ thresholdK: 300000 }),
+        })).status
+      ).toBe(400);
+      const validTokensRes = await fetch(`http://127.0.0.1:${realPort}/api/hook/compact/config`, {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ thresholdTokens: 320_000 }),
+      });
+      expect(validTokensRes.status).toBe(200);
+      expect((await validTokensRes.json()).thresholdK).toBe(320);
     } finally {
       if (prevEnvThreshold === undefined) delete process.env.MITOK_COMPACT_THRESHOLD_K;
       else process.env.MITOK_COMPACT_THRESHOLD_K = prevEnvThreshold;

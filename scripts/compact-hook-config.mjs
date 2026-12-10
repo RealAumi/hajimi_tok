@@ -29,26 +29,30 @@ export function extractT3ProfileSlug(filePath) {
 }
 
 /**
- * 职责：解析用户或配置传入的阈值（支持 K 单位如 300/"300K" 或 token 数如 300000）。
- * 参数：raw - 原始数值或字符串；strict - 为 true 时超范围直接拒收，为 false 时钳制至 [150K, 480K]。
+ * 职责：解析用户或配置传入的阈值（unit="auto" 支持 K 单位如 300/"300K" 或 token 数如 300000；unit="k"/"tokens" 严格按对应单位校验）。
+ * 参数：raw - 原始数值或字符串；options - strict（超范围拒收或钳制）、unit（"auto" | "k" | "tokens"）。
  * 返回值：{ thresholdK: number, thresholdTokens: number } | null。
  */
-export function parseCompactThresholdInput(raw, { strict = false } = {}) {
+export function parseCompactThresholdInput(raw, { strict = false, unit = "auto" } = {}) {
   if (raw === undefined || raw === null || raw === "") return null;
   let k;
+  const fromNumeric = (n) => {
+    if (!Number.isFinite(n) || n <= 0) return null;
+    if (unit === "k") return Math.round(n);
+    if (unit === "tokens") return Math.round(n / 1000);
+    return n >= 10_000 ? Math.round(n / 1000) : Math.round(n);
+  };
   if (typeof raw === "number") {
-    if (!Number.isFinite(raw) || raw <= 0) return null;
-    k = raw >= 10_000 ? Math.round(raw / 1000) : Math.round(raw);
+    k = fromNumeric(raw);
   } else if (typeof raw === "string") {
     const trimmed = raw.trim();
     if (!trimmed) return null;
     const kMatch = /^(\d+(?:\.\d+)?)\s*k$/i.exec(trimmed);
     if (kMatch) {
+      if (unit === "tokens") return null;
       k = Math.round(Number(kMatch[1]));
     } else if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
-      const n = Number(trimmed);
-      if (!Number.isFinite(n) || n <= 0) return null;
-      k = n >= 10_000 ? Math.round(n / 1000) : Math.round(n);
+      k = fromNumeric(Number(trimmed));
     } else {
       return null;
     }
@@ -56,7 +60,7 @@ export function parseCompactThresholdInput(raw, { strict = false } = {}) {
     return null;
   }
 
-  if (!Number.isFinite(k) || k <= 0) return null;
+  if (k === null || !Number.isFinite(k) || k <= 0) return null;
   if (strict) {
     if (k < MIN_THRESHOLD_K || k > MAX_THRESHOLD_K) return null;
   } else {
@@ -162,7 +166,7 @@ export function saveCompactThreshold(rawValue, options = {}) {
     };
   }
 
-  const parsed = parseCompactThresholdInput(rawValue, { strict: true });
+  const parsed = parseCompactThresholdInput(rawValue, { strict: true, unit: options.unit || "auto" });
   if (!parsed) {
     return {
       saved: false,
@@ -171,8 +175,13 @@ export function saveCompactThreshold(rawValue, options = {}) {
   }
 
   const configPath = resolveConfigFilePath(options) || DEFAULT_CONFIG_PATH;
+  try {
+    const existing = fs.lstatSync(configPath);
+    if (existing.isDirectory()) {
+      return { saved: false, reason: "阈值配置路径为目录，无法写入" };
+    }
+  } catch { /* 文件尚未创建 */ }
   const configDir = path.dirname(configPath);
-  fs.mkdirSync(configDir, { recursive: true });
   const payload = {
     thresholdK: parsed.thresholdK,
     thresholdTokens: parsed.thresholdTokens,
@@ -180,11 +189,12 @@ export function saveCompactThreshold(rawValue, options = {}) {
   };
   const tmp = path.join(configDir, `.${path.basename(configPath)}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString("hex")}.tmp`);
   try {
+    fs.mkdirSync(configDir, { recursive: true });
     fs.writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, { encoding: "utf8", flag: "wx", mode: 0o600 });
     fs.renameSync(tmp, configPath);
-  } catch (err) {
+  } catch {
     try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
-    throw err;
+    return { saved: false, reason: "保存阈值配置失败，请检查状态目录写入权限" };
   }
   return {
     saved: true,
@@ -236,9 +246,9 @@ export function resolveTargetLastOkPath(target, { explicitLastOkPath, homeDir } 
   return path.join(stateDir, "compact-hook-last-ok");
 }
 
-/** 为运行时 stdin 载荷中的 transcriptPath 解析对应的分端 last-ok 心跳路径 */
-export function resolveTranscriptLastOkPath(transcriptPath, { homeDir } = {}) {
+/** 为运行时 stdin 载荷中的 transcriptPath 解析对应的分端 last-ok 心跳路径（缺省时可回退至 Hook 工作目录） */
+export function resolveTranscriptLastOkPath(transcriptPath, { homeDir, fallbackPath } = {}) {
   const stateDir = homeDir ? path.join(homeDir, ".hamiji-sta") : path.dirname(DEFAULT_LAST_OK_PATH);
-  const slug = extractT3ProfileSlug(transcriptPath);
+  const slug = extractT3ProfileSlug(transcriptPath) || extractT3ProfileSlug(fallbackPath);
   return slug ? path.join(stateDir, `compact-hook-last-ok-t3-${slug}`) : path.join(stateDir, "compact-hook-last-ok");
 }

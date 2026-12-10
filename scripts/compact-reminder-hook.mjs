@@ -11,7 +11,6 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { evaluateFamilyBudgetReminder } from "./family-budget-hook.mjs";
 import {
-  DEFAULT_CONFIG_PATH,
   DEFAULT_THRESHOLD_TOKENS,
   MAX_THRESHOLD_K,
   MIN_THRESHOLD_K,
@@ -323,10 +322,10 @@ if (isDirectRun) {
     process.stdin.on("end", () => {
       try {
         const payload = raw.trim() ? JSON.parse(raw) : {};
-        process.stdout.write(`${JSON.stringify(handleHookPayload(payload, { configPath: DEFAULT_CONFIG_PATH }))}\n`);
+        process.stdout.write(`${JSON.stringify(handleHookPayload(payload))}\n`);
         // 按原生 / T3 实例分别节流记录最近一次成功执行时间戳（30s），独占临时文件原子替换绝不跟随符号链接
         try {
-          touchScopedLastOkFile(resolveTranscriptLastOkPath(payload?.transcriptPath));
+          touchScopedLastOkFile(resolveTranscriptLastOkPath(payload?.transcriptPath, { fallbackPath: process.cwd() }));
         } catch { /* ignore */ }
       } catch {
         // 异常静默降级，绝不阻塞主会话

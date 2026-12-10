@@ -13,7 +13,8 @@ export const LOG_TAIL_BYTES = 128 * 1024; // 仅读日志尾 128KB 扫描近期 
 export const LOG_ACTIVE_WINDOW_MS = 30 * 60_000; // 日志 30 分钟内有写入视为当前活跃运行
 export const TRANSIENT_TIMEOUT_WINDOW_MS = 10 * 60_000; // 偶发休眠唤醒/瞬时拥塞超时的告警静默回绿窗口（10 分钟）
 
-const MAX_T3_LOG_FILES = 8; // 单个 T3 实例最多并发检查最新 8 份 ACP 日志，覆盖多会话并发且控制 I/O
+const MAX_T3_LOG_FILES = 8; // 单个 T3 实例最多并发检查最新 8 份活跃 ACP 日志，覆盖多会话并发且控制 I/O
+const MAX_T3_LOG_CANDIDATES = 32; // 先按文件名取最近 32 份做 stat 再按 mtime 择优，防长生命周期会话被短会话挤出
 const TRANSIENT_TIMEOUT_RE = /command timed out|context deadline exceeded/i;
 const LOG_NAME_TS_RE = /(\d{8}_\d{6})/;
 // 兼容宿主有引号（%q）与无引号（%s）两类报错/panic 日志格式
@@ -54,7 +55,7 @@ export function resolveT3LogPaths(acpDir, maxFiles = MAX_T3_LOG_FILES) {
         .readdirSync(logDir)
         .filter((name) => name.endsWith(".log"))
         .sort((a, b) => (LOG_NAME_TS_RE.exec(b)?.[1] || "").localeCompare(LOG_NAME_TS_RE.exec(a)?.[1] || "") || b.localeCompare(a))
-        .slice(0, maxFiles);
+        .slice(0, Math.max(maxFiles, MAX_T3_LOG_CANDIDATES));
       for (const f of files) candidates.push(path.join(logDir, f));
     } catch { /* 忽略无权限日志目录 */ }
   }
@@ -66,7 +67,7 @@ export function resolveT3LogPaths(acpDir, maxFiles = MAX_T3_LOG_FILES) {
     } catch { /* ignore */ }
   }
   withStat.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  return withStat.map((x) => x.path);
+  return withStat.slice(0, maxFiles + 1).map((x) => x.path);
 }
 
 /** 仅读单份 Antigravity / T3 ACP 日志首 2KB 与尾 128KB，提取当前进程启动时刻及 Hook 近期报错 */
@@ -131,10 +132,13 @@ export function scanAntigravityHookLog(logPath, nowMs) {
       }
     }
 
-    const useFailed = failedCount > 0;
+    // 宿主同一秒内 panic+failed 成对打印时不重复计数；若存在晚于最后一次 failed 的独立 panic，优先报告该 panic
+    const standaloneLaterPanic =
+      panicCount > 0 && lastPanicAtMs !== null && (lastFailedAtMs === null || lastPanicAtMs > lastFailedAtMs + 1000);
+    const useFailed = failedCount > 0 && !standaloneLaterPanic;
     return {
       exists: true, active, mtimeMs, serverStartedAtMs,
-      errorCount: useFailed ? failedCount : panicCount,
+      errorCount: standaloneLaterPanic ? failedCount + 1 : useFailed ? failedCount : panicCount,
       lastErrorAt: useFailed ? lastFailedAt : lastPanicAt,
       lastErrorAtMs: useFailed ? lastFailedAtMs : lastPanicAtMs,
       lastErrorSnippet: useFailed ? lastFailedSnippet : lastPanicSnippet,
@@ -177,9 +181,15 @@ export function scanAntigravityHookLogs(logPathsInput, nowMs) {
     return activeLogs[0];
   }
 
-  const totalErrorCount = errorLogs.reduce((sum, s) => sum + s.errorCount, 0);
-  const latestErrLog = [...errorLogs].sort((a, b) => (b.lastErrorAtMs ?? -1) - (a.lastErrorAtMs ?? -1) || b.mtimeMs - a.mtimeMs)[0];
-  const errStarts = errorLogs.map((s) => s.serverStartedAtMs).filter((ms) => typeof ms === "number");
+  // 过滤已超过 10 分钟静默回绿窗口的纯偶发超时日志，避免过期超时污染其他会话的真实报错或 needsRestart 判定
+  const isExpiredTransient = (s) =>
+    s.allErrorsTransientTimeout && s.lastErrorAtMs !== null && nowMs - s.lastErrorAtMs > TRANSIENT_TIMEOUT_WINDOW_MS;
+  const liveErrorLogs = errorLogs.filter((s) => !isExpiredTransient(s));
+  const targetLogs = liveErrorLogs.length > 0 ? liveErrorLogs : errorLogs;
+
+  const totalErrorCount = targetLogs.reduce((sum, s) => sum + s.errorCount, 0);
+  const latestErrLog = [...targetLogs].sort((a, b) => (b.lastErrorAtMs ?? -1) - (a.lastErrorAtMs ?? -1) || b.mtimeMs - a.mtimeMs)[0];
+  const errStarts = targetLogs.map((s) => s.serverStartedAtMs).filter((ms) => typeof ms === "number");
   const maxErrServerStartedAtMs = errStarts.length > 0 ? Math.max(...errStarts) : latestErrLog.serverStartedAtMs;
 
   return {
@@ -191,6 +201,6 @@ export function scanAntigravityHookLogs(logPathsInput, nowMs) {
     lastErrorAt: latestErrLog.lastErrorAt,
     lastErrorAtMs: latestErrLog.lastErrorAtMs,
     lastErrorSnippet: latestErrLog.lastErrorSnippet,
-    allErrorsTransientTimeout: errorLogs.every((s) => s.allErrorsTransientTimeout),
+    allErrorsTransientTimeout: targetLogs.every((s) => s.allErrorsTransientTimeout),
   };
 }
