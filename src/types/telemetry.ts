@@ -239,20 +239,24 @@ export interface DataSourceHealth {
   warnings: string[]; // 非致命告警列表
 }
 
-/** 400K 上下文压缩提醒 Hook 运行健康等级 */
+/** 上下文压缩提醒 Hook 运行健康等级 */
 export type CompactHookHealthLevel = "ok" | "warn" | "error" | "disabled" | "unavailable";
 
-/** 400K 上下文压缩提醒 Hook 实时体检快照（配置 + 路径 + Antigravity 日志状态） */
+/** 上下文压缩提醒 Hook 实时体检快照（配置 + 路径 + 多端日志状态 + 当前阈值） */
 export interface CompactHookHealth {
   status: CompactHookHealthLevel; // ok 绿灯 / warn 黄灯 / error 红灯 / disabled 已关闭 / unavailable 无本机环境
   summary: string; // 一句话中文结论
   detail: string; // 详细说明与建议动作
   canRepair: boolean; // 是否支持点击一键修复或重新启用
-  needsRestart: boolean; // 磁盘配置已更新但当前 Antigravity 尚未重启加载
+  needsRestart: boolean; // 磁盘配置已更新但当前客户端尚未重启加载
   checkedAt: string; // 体检时间（ISO-8601）
-  recentErrorCount: number; // 当前 Antigravity 进程日志中命中的报错次数
+  recentErrorCount: number; // 当前进程日志中命中的报错次数
   lastErrorAt?: string; // 最近一次报错时间（MM-DD HH:mm:ss）
   lastErrorSnippet?: string; // 最近一次报错摘要
+  thresholdTokens?: number; // 当前生效提醒阈值（tokens，默认 400000）
+  thresholdK?: number; // 当前生效提醒阈值（K，默认 400）
+  thresholdSource?: "default" | "file" | "env"; // 阈值来源（默认 / 本地配置 / 环境变量）
+  thresholdLockedByEnv?: boolean; // 是否被 MITOK_COMPACT_THRESHOLD_K 环境变量锁定
 }
 
 /** 配额周期筛选模式（对齐官方 5 小时短周期与 7 天周上限双层机制，并支持任意历史周周期窗口） */

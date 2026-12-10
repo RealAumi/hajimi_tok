@@ -1,7 +1,7 @@
 /**
  * Input: React 状态/副作用钩子、@/types/telemetry CompactHookHealth 类型、@/lib/resilientFetch 页面恢复监听、@/lib/summaryCache 本机环回判定与 @/components/ui Button/Tooltip 基础组件。
- * Output: 导出 CompactHookIndicator 顶栏右上角极简 400K 绿/红状态灯按钮（无弹窗，点击可修复或复检）。
- * Pos: 顶栏右上角极简自检指示灯组件，供主看板（App.tsx）挂载；非本机环回域名零请求静默跳过，本机未安装 Antigravity 自动隐藏（src/components/CompactHookIndicator.tsx）。
+ * Output: 导出 CompactHookIndicator 顶栏右上角极简上下文提醒绿/红状态灯按钮（动态展示当前阈值如 400K/300K，无弹窗，点击可切换关闭/修复/复检）。
+ * Pos: 顶栏右上角极简自检指示灯组件，供主看板（App.tsx）挂载；非本机环回域名零请求静默跳过，本机未安装 Antigravity / T3 Code 自动隐藏（src/components/CompactHookIndicator.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { useCallback, useEffect, useState } from "react";
@@ -81,6 +81,8 @@ export function CompactHookIndicator() {
     }
   };
 
+  const thresholdK = typeof health.thresholdK === "number" && health.thresholdK > 0 ? health.thresholdK : 400;
+  const thresholdLabel = `${thresholdK}K`;
   const statusLabel = isOk
     ? "已开启"
     : isDisabled
@@ -88,9 +90,9 @@ export function CompactHookIndicator() {
       : health.status === "warn"
         ? "需注意"
         : "异常";
-  const tooltipTitle = `400K /compact 提醒 · ${statusLabel}`;
+  const tooltipTitle = `${thresholdLabel} /compact 提醒 · ${statusLabel}`;
   const tooltipDetail = isOk
-    ? "上下文达 400K 时提醒压缩 · 点击关闭"
+    ? `上下文达 ${thresholdLabel} 时提醒压缩 · 点击关闭`
     : isDisabled
       ? health.canRepair
         ? "点击重新开启（即刻生效）"
@@ -139,7 +141,7 @@ export function CompactHookIndicator() {
               }`}
             />
           </span>
-          <span className="hidden sm:inline">400K</span>
+          <span className="hidden sm:inline">{thresholdLabel}</span>
         </Button>
       </TooltipTrigger>
       <TooltipContent className="max-w-xs space-y-1 p-2.5 text-left text-[11px]">
