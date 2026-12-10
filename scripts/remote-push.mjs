@@ -506,6 +506,7 @@ async function fetchCurrentLocalState(includeHistorical) {
 
 async function postPush(payload) {
   const gz = zlib.gzipSync(JSON.stringify(payload), { level: 6 });
+  const timeoutMs = payload?.mode === "full" ? 60_000 : 30_000;
   const res = await fetch(`${REMOTE_URL}/api/push`, {
     method: "POST",
     headers: {
@@ -514,7 +515,7 @@ async function postPush(payload) {
       "Content-Encoding": "gzip",
     },
     body: gz,
-    signal: AbortSignal.timeout(20_000),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   return { status: res.status, ok: res.ok, text: await res.text(), gzLen: gz.length };
 }
