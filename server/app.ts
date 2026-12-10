@@ -1,6 +1,6 @@
 /**
- * Input: node:crypto、node:fs、node:http、node:path、node:url、node:zlib 与 TelemetryProvider 领域服务接口。
- * Output: 导出 createTelemetryHttpServer HTTP 服务工厂、createCompactHookController 400K Hook 体检/修复控制器与 parseSummaryQuery 查询参数解析函数。
+ * Input: node:crypto、node:fs、node:http、node:path、node:url、node:zlib、./compactHook、./familyLocal 与 TelemetryProvider 领域服务接口。
+ * Output: 导出 createTelemetryHttpServer HTTP 服务工厂、parseSummaryQuery 查询参数解析函数，并重导出 createCompactHookController 压缩提醒 Hook 控制器。
  * Pos: 服务端只读 HTTP API 路由层与前端静态资源安全托管层。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -9,15 +9,23 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import { pathToFileURL, URL } from "node:url";
+import { URL } from "node:url";
 import zlib from "node:zlib";
 import type {
-  CompactHookHealth,
   QuotaCycleMode,
   TelemetryFilterOptions,
   TelemetryProvider,
 } from "../src/types/telemetry";
+import {
+  createCompactHookController,
+  handleCompactHookHttpRoute,
+  type CompactHookConfigOutcome,
+  type CompactHookRepairOutcome,
+  type CompactHookRouteHandlers,
+} from "./compactHook";
 import { handleLocalFamilyHttpRoute, type LocalFamilyController } from "./familyLocal";
+
+export { createCompactHookController, type CompactHookConfigOutcome, type CompactHookRepairOutcome };
 
 const VALID_CYCLES = new Set<QuotaCycleMode>(["5h", "prev-5h", "7d", "prev-7d", "today", "all"]); // 合法配额周期枚举集合
 const WINDOW_CYCLE_RE = /^window:\d+:\d+$/; // 任意历史周周期窗口标识正则
@@ -35,76 +43,16 @@ export interface LiveQuotaRefreshOutcome {
   error?: string;
 }
 
-/** 一键修复 400K 压缩提醒 Hook 返回载荷 */
-export interface CompactHookRepairOutcome extends CompactHookHealth {
-  repaired: boolean;
-  message: string;
-}
-
 /** HTTP 服务可选配置项 */
-export interface TelemetryHttpServerOptions {
+export interface TelemetryHttpServerOptions extends CompactHookRouteHandlers {
   staticDir?: string; // 前端构建产物静态托管目录路径
   refreshLiveQuota?: (source?: string) => Promise<LiveQuotaRefreshOutcome>; // 手动触发 agy 官方周剩刷新回调
-  getCompactHookHealth?: (force?: boolean) => Promise<CompactHookHealth> | CompactHookHealth; // 读取本机 400K Hook 体检状态
-  repairCompactHook?: () => Promise<CompactHookRepairOutcome> | CompactHookRepairOutcome; // 一键修复/重装 400K Hook
-  disableCompactHook?: () => Promise<CompactHookRepairOutcome> | CompactHookRepairOutcome; // 一键关闭/卸载 400K Hook
   enableSwr?: boolean; // 启用 /api/summary 的 Stale-While-Revalidate 非阻塞热回源（常驻服默认开启，单测默认关闭）
   swrFreshMs?: number; // SWR 新鲜直返窗口（默认 4000ms）
   swrStaleMs?: number; // SWR 容忍陈旧窗口（默认 45000ms，期间先回旧快照并后台异步刷新）
   sharedSwrCache?: Map<string, { payload: unknown; fetchedAt: number }>; // 可选：多监听实例共享的 SWR 缓存，防 127.0.0.1/::1 失效不同步
   onSummaryAccess?: (ctx: { isBrowser: boolean; usageSig: string; onRefreshed: () => void }) => void; // 可选：/api/summary 命中后的非阻塞配额唤醒钩子
   familyController?: LocalFamilyController; // 本地家庭拼车 / 个人预算护栏控制器
-}
-
-/** 创建基于仓库 scripts/compact-reminder-hook.mjs 的 400K Hook 体检（10s 缓存）与一键修复控制器。 */
-export function createCompactHookController(repoRoot: string): {
-  getCompactHookHealth: (force?: boolean) => Promise<CompactHookHealth>;
-  repairCompactHook: () => Promise<CompactHookRepairOutcome>;
-  disableCompactHook: () => Promise<CompactHookRepairOutcome>;
-} {
-  type HookMod = {
-    inspectCompactReminderHookHealth: () => CompactHookHealth;
-    installCompactReminderHook: (opts?: { auto?: boolean }) => { installed: boolean; reason: string };
-    disableCompactReminderHook: () => { disabled: boolean; reason: string };
-  };
-  const hookScript = path.join(repoRoot, "scripts", "compact-reminder-hook.mjs");
-  const unavailable = (): CompactHookHealth => ({
-    status: "unavailable",
-    summary: "未检测到 400K Hook 脚本",
-    detail: "未找到仓库内 scripts/compact-reminder-hook.mjs。",
-    canRepair: false,
-    needsRestart: false,
-    checkedAt: new Date().toISOString(),
-    recentErrorCount: 0,
-  });
-  let modPromise: Promise<HookMod> | null = null;
-  let cached: { at: number; value: CompactHookHealth } | null = null;
-  const load = () => (modPromise ??= import(pathToFileURL(hookScript).href) as Promise<HookMod>);
-  const runMutation = async (mutate: (mod: HookMod) => { ok: boolean; reason: string }) => {
-    if (!fs.existsSync(hookScript)) return { ...unavailable(), repaired: false, message: "仓库脚本缺失" };
-    const mod = await load();
-    const res = mutate(mod);
-    const value = mod.inspectCompactReminderHookHealth();
-    cached = { at: Date.now(), value };
-    return { ...value, repaired: res.ok, message: res.reason };
-  };
-  return {
-    getCompactHookHealth: async (force = false) => {
-      if (!fs.existsSync(hookScript)) return unavailable();
-      if (!force && cached && Date.now() - cached.at < 10_000) return cached.value;
-      const value = (await load()).inspectCompactReminderHookHealth();
-      cached = { at: Date.now(), value };
-      return value;
-    },
-    repairCompactHook: () => runMutation((mod) => {
-      const r = mod.installCompactReminderHook({ auto: false });
-      return { ok: r.installed, reason: r.reason };
-    }),
-    disableCompactHook: () => runMutation((mod) => {
-      const r = mod.disableCompactReminderHook();
-      return { ok: r.disabled, reason: r.reason };
-    }),
-  };
 }
 
 const MIME_TYPES: Record<string, string> = {
@@ -692,19 +640,8 @@ export function createTelemetryHttpServer(
         return;
       }
 
-      // 1.1.4. 400K 压缩提醒 Hook 体检、修复与关闭接口（/api/hook/compact/{status,repair,disable}）
-      if (pathname === "/api/hook/compact/status" && req.method === "GET") {
-        if (!options?.getCompactHookHealth) { replyJson(404, { error: "Compact hook status unavailable" }); return; }
-        const force = url.searchParams.get("force") === "1" || url.searchParams.get("force") === "true";
-        replyJson(200, await options.getCompactHookHealth(force));
-        return;
-      }
-      if ((pathname === "/api/hook/compact/repair" || pathname === "/api/hook/compact/disable") && req.method === "POST") {
-        const isDisable = pathname.endsWith("/disable");
-        const fn = isDisable ? options?.disableCompactHook : options?.repairCompactHook;
-        if (!fn) { replyJson(501, { error: `当前环境不支持一键${isDisable ? "关闭" : "修复"} 400K 提醒 Hook` }); return; }
-        const outcome = await fn();
-        replyJson(outcome.repaired ? 200 : 409, outcome);
+      // 1.1.4. 压缩提醒 Hook 体检、修复、关闭与阈值配置接口（/api/hook/compact/{status,repair,disable,config}）
+      if (await handleCompactHookHttpRoute(req, url, options, readJsonBody, replyJson)) {
         return;
       }
 

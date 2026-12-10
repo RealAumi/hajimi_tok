@@ -19,7 +19,7 @@
 - `ConversationDetailDialog.tsx`｜单会话响应式明细弹窗（移动端 76svh 底部安全抽屉与固定顶栏关闭、主会话+子代理「全部汇总」与成员切换条、2×2 汇总格、Swarm/Orchestrator 标、Top6 可展开工具条并集成 `ConversationCacheRateChart`）
 - `ConversationStepList.tsx`｜会话单步明细响应式列表（移动端单层滚动 15 轮首屏卡片流、桌面端零横滑精简表、汇总视图归属成员标、多模型色点、缓存失效/工具快筛与分页加载）
 - `ResetCalendarPage.tsx`｜`/calendar` 配额重置月历与在线登记页（移动端色点月历 + 点击展开当日明细，自动过滤不参与 Antigravity 周配额重置的 Pi 源，支持 SPA 无缝切回主面板）
-- `CompactHookIndicator.tsx`｜顶栏右上角极简 400K 绿/红状态灯按钮（无弹窗，悬浮看状态、点击一键修复或复检，非本机环回来源零请求静默跳过）
+- `CompactHookIndicator.tsx`｜顶栏右上角极简上下文提醒绿/红状态灯按钮（动态展示当前阈值如 `400K`/`300K`，无弹窗，悬浮看状态、点击切换关闭/一键修复或复检，非本机环回来源零请求静默跳过）
 - `ThemeSwitcher.tsx`｜顶栏主题配色弹窗（明暗切换、全机累计 12 档日夜头像装扮解锁栏与本机/同步/停用历史极简图标拆解、经典原版 + 7 套风格主题 2×4 缩略卡实时预览、移动端视口安全定位）与一键明暗切换控件
 - `GithubRepoButton.tsx`｜顶栏右上角极简 GitHub 仓库跳转图标按钮（新标签页直达本项目 GitHub 仓库）
 - `ui/`｜`shadcn/ui` 基础无障碍组件

@@ -45,7 +45,7 @@ npm run hook:compact:install           # 手动安装 400K 压缩提醒 Hook（�
 - **多账号自动归并**：自动发现本机 T3 Code 多实例与原生目录，同 Google 账号无侵入合并，顶部卡片直览费用与 Gemini/Claude 周剩 `%`。
 - **分池与周期**：`全部 / Claude 池 / Gemini 池`（快捷键 `1/2/3`），自动对齐 5h / 7d 窗口、公共/个人重置日历（`/calendar`）与周满额反算。
 - **趋势与缓存诊断**：每日/今日消耗、缓存命中率（区分冷启动与真失效）、TTL 衰减与端到端 TPS；主会话自动折叠同 T3 线程运行与 Subagent。
-- **400K 压缩软提醒**：`service:install`、`service:restart`、`npm run update` 与常驻启动均自动无侵入注册 `~/.gemini/config/hooks.json` 及全部活跃 T3 Code 隔离实例的 `config/hooks.json`（看板状态灯与一键修复同步巡检多端）；也支持手动 `npm run hook:compact:install` / `uninstall`（卸载后自动记住退订不再重装）。
+- **400K 压缩软提醒（支持 150K~480K 可配置）**：`service:install`、`service:restart`、`npm run update` 与常驻启动均自动无侵入注册 `~/.gemini/config/hooks.json` 及全部活跃 T3 Code 隔离实例的 `config/hooks.json`（看板状态灯与一键修复同步巡检多端）；支持 `node scripts/compact-reminder-hook.mjs --set-threshold 300` 或 `MITOK_COMPACT_THRESHOLD_K=300` 调整提醒水位（免重启生效），也支持手动 `npm run hook:compact:install` / `uninstall`（卸载后自动记住退订不再重装）。
 - **家庭拼车（多人共享 7d 总池，按需开启）**：不配置默认完全隐藏零打扰。车主在看板右上角点「家庭车」直接选人数（`2~6 人` 或自定义加人）自动按百分比平分 7d 总池，复制成员专属匿名上车码（`npm run family:join -- --url ... --token ...`，零正文/零代码路径外传），实时查看每人已用总池 `%`、心跳与未归因差值，达 80%/100% 或车主点「停手」时由本机 Hook 温和提醒。
 
 ## 进阶：自托管手机远程看板（GCP Cloud Run / 自有 VPS）

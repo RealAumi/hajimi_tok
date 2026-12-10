@@ -1,7 +1,7 @@
 /**
- * Input: 本地 ~/.gemini 与 T3 Code（~/.t3/userdata/providers/antigravity/*）配置目录、hooks.json、Antigravity / T3 ACP 运行日志及调用方可选覆盖参数。
- * Output: 导出多端目标发现（discoverCompactHookTargets）、安全无侵入安装/卸载/静默开关（installCompactReminderHook / uninstallCompactReminderHook / disableCompactReminderHook）与跨端配置/日志健康体检（inspectCompactReminderHookHealth），供 compact-reminder-hook.mjs 复用与重导出。
- * Pos: 400K 压缩与家庭预算软提醒 Hook 的多端生命周期管理与健康体检模块（scripts/compact-hook-lifecycle.mjs）。
+ * Input: 本地 ~/.gemini 与 T3 Code（~/.t3/userdata/providers/antigravity/*）配置目录、hooks.json，./compact-hook-config.mjs 阈值与分端心跳解析，./compact-hook-logs.mjs 多日志扫描器。
+ * Output: 导出多端目标发现（discoverCompactHookTargets）、安全无侵入安装/卸载/静默开关（installCompactReminderHook / uninstallCompactReminderHook / disableCompactReminderHook）、阈值持久化（setCompactReminderThreshold）与跨端配置/多日志健康体检（inspectCompactReminderHookHealth）。
+ * Pos: 上下文压缩与家庭预算软提醒 Hook 的多端生命周期管理与健康体检模块（scripts/compact-hook-lifecycle.mjs）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 
@@ -10,24 +10,30 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  DEFAULT_CONFIG_PATH,
+  DEFAULT_LAST_OK_PATH,
+  resolveCompactThreshold,
+  resolveTargetLastOkPath,
+  saveCompactThreshold,
+} from "./compact-hook-config.mjs";
+import {
+  TRANSIENT_TIMEOUT_WINDOW_MS,
+  resolveT3LogPaths,
+  scanAntigravityHookLogs,
+} from "./compact-hook-logs.mjs";
 
+export { DEFAULT_LAST_OK_PATH };
 export const HOOK_SCRIPT_PATH = fileURLToPath(new URL("./compact-reminder-hook.mjs", import.meta.url));
 export const HOOK_KEY = "context-compact-reminder"; // 注册到 hooks.json 的独立顶级键名
-export const REMINDER_MARKER = "[CONTEXT_COMPACT_400K]"; // PreInvocation 写入 systemMessage 的去重标记
+export const REMINDER_MARKER = "[CONTEXT_COMPACT_400K]"; // PreInvocation 写入 systemMessage 的默认去重标记
 export const DEFAULT_OPT_OUT_PATH = path.join(os.homedir(), ".hamiji-sta", "compact-hook-disabled");
-export const DEFAULT_LAST_OK_PATH = path.join(os.homedir(), ".hamiji-sta", "compact-hook-last-ok");
 
 const DEFAULT_LOG_PATH =
   process.platform === "darwin" ? path.join(os.homedir(), "Library", "Logs", "Antigravity", "language_server.log") : "";
 const LEGACY_SCRIPT_NAME = "context-compact-reminder.mjs";
-const LOG_HEAD_BYTES = 2048; // 仅读日志首 2KB 获取当前进程启动时间戳
-const LOG_TAIL_BYTES = 128 * 1024; // 仅读日志尾 128KB 扫描近期 Hook 报错，避免全量读大日志
-const LOG_ACTIVE_WINDOW_MS = 30 * 60_000; // 日志 30 分钟内有写入视为当前活跃运行
-const TRANSIENT_TIMEOUT_WINDOW_MS = 10 * 60_000; // 偶发休眠唤醒/瞬时拥塞超时的告警静默回绿窗口（10 分钟）
-const TRANSIENT_TIMEOUT_RE = /command timed out|context deadline exceeded/i;
 const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const SHELL_META_RE = /&&|\|\||[;|`<>\r\n]|\$\(/;
-const LOG_NAME_TS_RE = /(\d{8}_\d{6})/;
 const OWNED_HOOK_KEYS = new Set(["enabled", "PreInvocation", "Stop"]);
 
 function isDirSafe(dirPath) {
@@ -202,33 +208,6 @@ function readT3AntigravityMeta(t3Root) {
   return map;
 }
 
-/** 定位 T3 Code 隔离实例最近写入的一份 ACP/CLI 运行日志（仅检查 cli.log 与最新 3 份 .log，控制 stat 开销） */
-function resolveLatestT3LogPath(acpDir) {
-  if (!acpDir) return "";
-  const candidates = [];
-  const directCliLog = path.join(acpDir, "cli.log");
-  if (fs.existsSync(directCliLog)) candidates.push(directCliLog);
-  const logDir = path.join(acpDir, "log");
-  if (isDirSafe(logDir)) {
-    try {
-      const files = fs
-        .readdirSync(logDir)
-        .filter((name) => name.endsWith(".log"))
-        .sort((a, b) => (LOG_NAME_TS_RE.exec(b)?.[1] || "").localeCompare(LOG_NAME_TS_RE.exec(a)?.[1] || "") || b.localeCompare(a))
-        .slice(0, 3);
-      for (const f of files) candidates.push(path.join(logDir, f));
-    } catch { /* 忽略无权限日志目录 */ }
-  }
-  let bestPath = "", bestMtime = -1;
-  for (const p of candidates) {
-    try {
-      const st = fs.statSync(p);
-      if (st.isFile() && st.mtimeMs > bestMtime) { bestMtime = st.mtimeMs; bestPath = p; }
-    } catch { /* ignore */ }
-  }
-  return bestPath;
-}
-
 /** 扫描 T3 Code providers/antigravity 下的隔离实例配置目录 */
 function discoverT3Targets(t3Root, { includeDisabled = false } = {}) {
   if (!t3Root) return [];
@@ -259,13 +238,15 @@ function discoverT3Targets(t3Root, { includeDisabled = false } = {}) {
   return raw.map((item) => {
     const rawLabel = item.meta?.label || item.entName.slice(0, 8);
     const isDefaultSingle = raw.length === 1 && /^antigravity$/i.test(rawLabel);
+    const logPaths = resolveT3LogPaths(item.acpDir);
     return {
       kind: "t3",
       label: isDefaultSingle ? "T3 Code" : `T3 (${rawLabel})`,
       rootDir: item.profileDir,
       hooksPath: item.hooksPath,
       acpDir: item.acpDir,
-      logPath: resolveLatestT3LogPath(item.acpDir),
+      logPath: logPaths[0] || "",
+      logPaths,
     };
   });
 }
@@ -471,97 +452,9 @@ export function uninstallCompactReminderHook(options = {}) {
   return { removed: false, reason: `未安装 ${HOOK_KEY}，无需卸载` };
 }
 
-/** 解析 Google glog 行首时间戳（如 E1201 18:55:53.747944），自动处理跨年边界 */
-function parseGlogTimestamp(line, refMs) {
-  const m = /\b[IWEF](\d{2})(\d{2}) (\d{2}):(\d{2}):(\d{2})\.(\d{6})\b/.exec(line);
-  if (!m) return null;
-  const year = new Date(refMs).getFullYear();
-  const build = (y) =>
-    new Date(y, Number(m[1]) - 1, Number(m[2]), Number(m[3]), Number(m[4]), Number(m[5]), Math.floor(Number(m[6]) / 1000)).getTime();
-  let ms = build(year);
-  if (ms - refMs > 2 * 86_400_000) ms = build(year - 1);
-  else if (refMs - ms > 360 * 86_400_000) ms = build(year + 1);
-  return { ms, label: `${m[1]}-${m[2]} ${m[3]}:${m[4]}:${m[5]}` };
-}
-
-/** 仅读 Antigravity / T3 ACP 日志首 2KB 与尾 128KB，提取当前进程启动时刻及 400K Hook 近期报错 */
-function scanAntigravityHookLog(logPath, nowMs) {
-  const empty = {
-    exists: false, active: false, serverStartedAtMs: null, errorCount: 0,
-    lastErrorAt: "", lastErrorAtMs: null, lastErrorSnippet: "", allErrorsTransientTimeout: false,
-  };
-  if (!logPath || !fs.existsSync(logPath)) return empty;
-
-  let fd;
-  try {
-    fd = fs.openSync(logPath, "r");
-    const { size, mtimeMs } = fs.fstatSync(fd);
-    if (size <= 0) return { ...empty, exists: true };
-    const active = nowMs - mtimeMs <= LOG_ACTIVE_WINDOW_MS;
-
-    const headBuf = Buffer.allocUnsafe(Math.min(size, LOG_HEAD_BYTES));
-    fs.readSync(fd, headBuf, 0, headBuf.length, 0);
-    let serverStartedAtMs = null, firstHeadTs = null;
-    for (const line of headBuf.toString("utf8").split(/\r?\n/)) {
-      const ts = parseGlogTimestamp(line, nowMs);
-      if (!ts) continue;
-      if (firstHeadTs === null) firstHeadTs = ts.ms;
-      if (line.includes("Starting language server process") || line.includes("Starting ACP server")) {
-        serverStartedAtMs = ts.ms;
-        break;
-      }
-    }
-    if (serverStartedAtMs === null) serverStartedAtMs = firstHeadTs;
-
-    const tailStart = Math.max(0, size - LOG_TAIL_BYTES);
-    const tailBuf = Buffer.allocUnsafe(size - tailStart);
-    fs.readSync(fd, tailBuf, 0, tailBuf.length, tailStart);
-    const tailLines = tailBuf.toString("utf8").split(/\r?\n/);
-
-    let failedCount = 0, nonTimeoutFailedCount = 0, panicCount = 0;
-    let lastFailedAt = "", lastFailedAtMs = null, lastFailedSnippet = "";
-    let lastPanicAt = "", lastPanicAtMs = null, lastPanicSnippet = "";
-    const failedRe = /(?:pre-invocation|stop)\s+hook\s+"jsonhook__context-compact-reminder[^"]*"\s+failed:\s*(.+)$/i;
-    const panicRe = /hook\s+"jsonhook__context-compact-reminder[^"]*"\s+panicked:\s*(.+)$/i;
-
-    for (let i = tailStart > 0 ? 1 : 0; i < tailLines.length; i += 1) {
-      const line = tailLines[i];
-      if (!line.includes("jsonhook__context-compact-reminder")) continue;
-      const failedMatch = failedRe.exec(line);
-      if (failedMatch) {
-        failedCount += 1;
-        const ts = parseGlogTimestamp(line, nowMs);
-        if (ts) { lastFailedAt = ts.label; lastFailedAtMs = ts.ms; }
-        let snippet = failedMatch[1].trim();
-        const nextLine = (tailLines[i + 1] || "").trim();
-        if (nextLine.startsWith("Error:")) snippet = nextLine;
-        if (!TRANSIENT_TIMEOUT_RE.test(snippet)) nonTimeoutFailedCount += 1;
-        lastFailedSnippet = snippet.slice(0, 140);
-        continue;
-      }
-      const panicMatch = panicRe.exec(line);
-      if (panicMatch) {
-        panicCount += 1;
-        const ts = parseGlogTimestamp(line, nowMs);
-        if (ts) { lastPanicAt = ts.label; lastPanicAtMs = ts.ms; }
-        lastPanicSnippet = panicMatch[1].trim().slice(0, 140);
-      }
-    }
-
-    const useFailed = failedCount > 0;
-    return {
-      exists: true, active, serverStartedAtMs,
-      errorCount: useFailed ? failedCount : panicCount,
-      lastErrorAt: useFailed ? lastFailedAt : lastPanicAt,
-      lastErrorAtMs: useFailed ? lastFailedAtMs : lastPanicAtMs,
-      lastErrorSnippet: useFailed ? lastFailedSnippet : lastPanicSnippet,
-      allErrorsTransientTimeout: panicCount === 0 && failedCount > 0 && nonTimeoutFailedCount === 0,
-    };
-  } catch {
-    return empty;
-  } finally {
-    if (fd !== undefined) { try { fs.closeSync(fd); } catch { /* ignore */ } }
-  }
+/** 写入自定义提醒阈值（支持 150K~480K，免重启 Antigravity / T3 Code 即刻生效） */
+export function setCompactReminderThreshold(thresholdInput, options = {}) {
+  return saveCompactThreshold(thresholdInput, options);
 }
 
 /** 检查绝对/相对路径型可执行文件或脚本在磁盘上是否存在（裸命令名如 node 交由 PATH 解析） */
@@ -573,11 +466,11 @@ function isRunnableTargetPresent(target, hooksDir) {
   return true;
 }
 
-/** 校验单个目标环境（原生或单个 T3 实例）的 hooks.json 配置、可执行路径与运行日志 */
-function inspectSingleHooksTarget(target, allTargets, { expectedCmd, lastOkPath, nowMs }) {
-  const { hooksPath, logPath, kind, label } = target;
+/** 校验单个目标环境（原生或单个 T3 实例）的 hooks.json 配置、可执行路径与多份活跃运行日志 */
+function inspectSingleHooksTarget(target, allTargets, { expectedCmd, explicitLastOkPath, homeDir, nowMs, tLabel }) {
+  const { hooksPath, logPath, logPaths, kind, label } = target;
   const hooksDir = path.dirname(hooksPath);
-  const logInfo = scanAntigravityHookLog(logPath, nowMs);
+  const logInfo = scanAntigravityHookLogs(logPaths && logPaths.length > 0 ? logPaths : logPath, nowMs);
   const logExtra = logInfo.errorCount > 0
     ? { recentErrorCount: logInfo.errorCount, lastErrorAt: logInfo.lastErrorAt || undefined, lastErrorAtMs: logInfo.lastErrorAtMs, lastErrorSnippet: logInfo.lastErrorSnippet || undefined }
     : {};
@@ -590,12 +483,12 @@ function inspectSingleHooksTarget(target, allTargets, { expectedCmd, lastOkPath,
     try { linkTarget = resolveCanonicalPath(path.resolve(hooksDir, fs.readlinkSync(hooksPath))); } catch { /* ignore */ }
     const pointsToSibling = linkTarget && allTargets.some((t) => t !== target && resolveCanonicalPath(t.hooksPath) === linkTarget);
     if (pointsToSibling) {
-      return make("error", "未注册 400K 提醒", "hooks.json 软链指向尚未创建的共享配置，点击一键修复即可自动安装。", { canRepair: true });
+      return make("error", `未注册 ${tLabel} 提醒`, "hooks.json 软链指向尚未创建的共享配置，点击一键修复即可自动安装。", { canRepair: true });
     }
     return make("error", "hooks.json 软链失效", "hooks.json 软链指向不存在的目标文件，请手工修复后复检。", logExtra);
   }
   if (!fs.existsSync(hooksPath)) {
-    return make("error", "未注册 400K 提醒", "尚未在 hooks.json 中注册 400K 上下文提醒，点击一键修复即可安装。", { canRepair: true });
+    return make("error", `未注册 ${tLabel} 提醒`, `尚未在 hooks.json 中注册 ${tLabel} 上下文提醒，点击一键修复即可安装。`, { canRepair: true });
   }
 
   const read = readHooksJsonObject(hooksPath);
@@ -608,7 +501,7 @@ function inspectSingleHooksTarget(target, allTargets, { expectedCmd, lastOkPath,
   const { hooks, mtimeMs: hooksMtimeMs } = read;
   const entry = hooks[HOOK_KEY];
   if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
-    return make("error", "未注册 400K 提醒", "hooks.json 中缺少 context-compact-reminder 条目，点击一键修复即可自动补装。", { canRepair: true });
+    return make("error", `未注册 ${tLabel} 提醒`, "hooks.json 中缺少 context-compact-reminder 条目，点击一键修复即可自动补装。", { canRepair: true });
   }
 
   const extraKeys = Object.keys(entry).some((k) => !OWNED_HOOK_KEYS.has(k));
@@ -619,13 +512,13 @@ function inspectSingleHooksTarget(target, allTargets, { expectedCmd, lastOkPath,
   const isOwned = !extraKeys && preTarget !== null && (entry.Stop === undefined || stopTarget !== null);
 
   if (entry.enabled === false) {
-    return make("error", "400K 提醒已被禁用", "hooks.json 中 context-compact-reminder 的 enabled 为 false。", { canRepair: isOwned, ...logExtra });
+    return make("error", `${tLabel} 提醒已被禁用`, "hooks.json 中 context-compact-reminder 的 enabled 为 false。", { canRepair: isOwned, ...logExtra });
   }
   if (!isOwned) {
     if (logInfo.active && logInfo.errorCount > 0) {
-      return make("error", "自定义 400K Hook 报错", `检测到非本仓库托管的同名 Hook 在当前 ${label} 进程中报错 ${logInfo.errorCount} 次，为防误覆盖未自动改动。`, logExtra);
+      return make("error", `自定义 ${tLabel} Hook 报错`, `检测到非本仓库托管的同名 Hook 在当前 ${label} 进程中报错 ${logInfo.errorCount} 次，为防误覆盖未自动改动。`, logExtra);
     }
-    return make("warn", "使用自定义 400K Hook", "hooks.json 中的 context-compact-reminder 非本仓库托管，为防误覆盖已保留你的自定义配置。");
+    return make("warn", `使用自定义 ${tLabel} Hook`, "hooks.json 中的 context-compact-reminder 非本仓库托管，为防误覆盖已保留你的自定义配置。");
   }
   if (preTarget.kind === "legacy" || stopTarget?.kind === "legacy") {
     return make("error", "仍指向旧版崩溃脚本", "当前配置指向旧版 context-compact-reminder.mjs（会触发 Antigravity 宿主崩溃），点击一键修复可自动升级为新版。", { canRepair: true, ...logExtra });
@@ -638,8 +531,14 @@ function inspectSingleHooksTarget(target, allTargets, { expectedCmd, lastOkPath,
   }
 
   if (logInfo.exists && logInfo.active && logInfo.errorCount > 0) {
+    const targetLastOkPath = resolveTargetLastOkPath(target, { explicitLastOkPath, homeDir });
     let lastOkAtMs = null;
-    if (lastOkPath) { try { lastOkAtMs = fs.statSync(lastOkPath).mtimeMs; } catch { /* ignore */ } }
+    if (targetLastOkPath) {
+      try {
+        const st = fs.lstatSync(targetLastOkPath);
+        if (st.isFile()) lastOkAtMs = st.mtimeMs;
+      } catch { /* ignore */ }
+    }
     const recoveredAfterError = logInfo.lastErrorAtMs !== null && lastOkAtMs !== null && lastOkAtMs > logInfo.lastErrorAtMs + 1000;
     const staleTransientTimeout = logInfo.allErrorsTransientTimeout && logInfo.lastErrorAtMs !== null && nowMs - logInfo.lastErrorAtMs > TRANSIENT_TIMEOUT_WINDOW_MS;
     if (!recoveredAfterError && !staleTransientTimeout) {
@@ -653,21 +552,21 @@ function inspectSingleHooksTarget(target, allTargets, { expectedCmd, lastOkPath,
           { needsRestart: true, ...logExtra }
         );
       }
-      return make("error", "400K 提醒运行报错", `当前 ${label} 进程执行 400K Hook 已失败 ${logInfo.errorCount} 次，提醒可能未正常生效。`, logExtra);
+      return make("error", `${tLabel} 提醒运行报错`, `当前 ${label} 进程执行 ${tLabel} Hook 已失败 ${logInfo.errorCount} 次，提醒可能未正常生效。`, logExtra);
     }
   }
 
-  return make("ok", "400K 提醒运行正常", "PreInvocation 与 Stop 兜底配置完整，当前 Antigravity 日志无报错。");
+  return make("ok", `${tLabel} 提醒运行正常`, "PreInvocation 与 Stop 兜底配置完整，当前 Antigravity 日志无报错。");
 }
 
-function stripInternalHealth(item, checkedAt) {
+function stripInternalHealth(item, checkedAt, thresholdMeta) {
   const { target: _t, lastErrorAtMs: _m, ...rest } = item;
-  return { ...rest, checkedAt };
+  return { ...rest, ...thresholdMeta, checkedAt };
 }
 
 /**
- * 职责：综合校验原生 Antigravity 与全部活跃 T3 Code 隔离实例的 400K Hook 配置、可执行路径与运行日志，供看板红绿灯与 CLI `--status` 消费。
- * 参数：options - 可选 geminiDir、hooksPath、homeDir、t3UserdataDir、optOutPath、lastOkPath、logPath、expectedCmd、nowMs。
+ * 职责：综合校验原生 Antigravity 与全部活跃 T3 Code 隔离实例的压缩提醒 Hook 配置、可执行路径与运行日志，供看板红绿灯与 CLI `--status` 消费。
+ * 参数：options - 可选 geminiDir、hooksPath、homeDir、t3UserdataDir、optOutPath、lastOkPath、configPath、logPath、expectedCmd、nowMs。
  * 返回值：CompactHookHealth 结构对象（status: ok | warn | error | disabled | unavailable）。
  */
 export function inspectCompactReminderHookHealth(options = {}) {
@@ -675,10 +574,19 @@ export function inspectCompactReminderHookHealth(options = {}) {
   const checkedAt = new Date(nowMs).toISOString();
   const expectedCmd = options.expectedCmd || `"${process.execPath}" "${HOOK_SCRIPT_PATH}"`;
   const optOutPath = resolveStatePath(options.optOutPath, options.hooksPath, options.homeDir, "compact-hook-disabled", DEFAULT_OPT_OUT_PATH);
-  const lastOkPath = resolveStatePath(options.lastOkPath, options.hooksPath, options.homeDir, "compact-hook-last-ok", DEFAULT_LAST_OK_PATH);
+  const configPath = resolveStatePath(options.configPath, options.hooksPath, options.homeDir, "compact-hook-config.json", DEFAULT_CONFIG_PATH);
+  const explicitLastOkPath = options.lastOkPath !== undefined ? options.lastOkPath : options.hooksPath ? null : undefined;
+  const threshold = resolveCompactThreshold({ ...options, configPath });
+  const tLabel = `${threshold.thresholdK}K`;
+  const thresholdMeta = {
+    thresholdTokens: threshold.thresholdTokens,
+    thresholdK: threshold.thresholdK,
+    thresholdSource: threshold.source === "explicit" ? "file" : threshold.source,
+    ...(threshold.lockedByEnv ? { thresholdLockedByEnv: true } : {}),
+  };
 
   const base = (status, summary, detail, extra = {}) => ({
-    status, summary, detail, canRepair: false, needsRestart: false, checkedAt, recentErrorCount: 0, ...extra,
+    status, summary, detail, canRepair: false, needsRestart: false, checkedAt, recentErrorCount: 0, ...thresholdMeta, ...extra,
   });
 
   const targets = discoverCompactHookTargets(options);
@@ -694,15 +602,15 @@ export function inspectCompactReminderHookHealth(options = {}) {
   if (skipEnv || (optOutPath && fs.existsSync(optOutPath))) {
     return base(
       "disabled",
-      "400K 提醒已关闭",
+      `${tLabel} 提醒已关闭`,
       skipEnv ? "已通过环境变量 AGY_SKIP_COMPACT_HOOK=1 禁用自动启用。" : "已关闭（免重启 Antigravity 立即生效），需要时点击可随时重新启用。",
       { canRepair: !skipEnv }
     );
   }
 
-  const results = targets.map((t) => inspectSingleHooksTarget(t, targets, { expectedCmd, lastOkPath, nowMs }));
+  const results = targets.map((t) => inspectSingleHooksTarget(t, targets, { expectedCmd, explicitLastOkPath, homeDir: options.homeDir, nowMs, tLabel }));
   if (results.length === 1) {
-    const single = stripInternalHealth(results[0], checkedAt);
+    const single = stripInternalHealth(results[0], checkedAt, thresholdMeta);
     if (targets[0].kind === "t3") {
       if (single.status === "ok") single.detail = `已覆盖 ${targets[0].label}，PreInvocation 与 Stop 兜底配置完整，当前运行日志无报错。`;
       else if (!single.summary.includes(targets[0].label)) single.summary = `${targets[0].label} ${single.summary}`;
@@ -719,7 +627,7 @@ export function inspectCompactReminderHookHealth(options = {}) {
 
   if (issues.length === 0) {
     const covered = results.map((r) => r.target.label).join("、");
-    return base("ok", "400K 提醒运行正常", `已覆盖 ${covered}，PreInvocation 与 Stop 兜底配置完整，当前运行日志无报错。`);
+    return base("ok", `${tLabel} 提醒运行正常`, `已覆盖 ${covered}，PreInvocation 与 Stop 兜底配置完整，当前运行日志无报错。`);
   }
 
   const primary = issues[0];

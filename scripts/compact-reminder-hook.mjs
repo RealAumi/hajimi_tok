@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
- * Input: Antigravity / T3 Code PreInvocation / Stop Hook stdin JSON（含 hookEventName、transcriptPath、modelName 等），或命令行参数 --install / --auto-install / --uninstall / --status。
- * Output: 上下文 Prompt（input_tokens + cache_read_tokens）在当前压缩周期首次达到 400K 时，通过 PreInvocation 注入纯 systemMessage 引导模型在回复末尾附 1 行轻引用提示 + 1 行裸 `/compact` 复制框（保留右上角一键复制且粘贴即呼出斜杠菜单；省略 metadata 规避宿主 scrubMessage panic），并由 Stop Hook 单次兜底确保长轮次遗漏时补发同样轻量的样式 B 提示（绝不死循环、绝不熔断）；并重导出 compact-hook-lifecycle.mjs 的原生与 T3 Code 多端安装/卸载/健康体检能力。
- * Pos: Antigravity 与 T3 Code 全局 400K 上下文压缩软提醒 Hook 脚本（service:install 自动无侵入注册，支持随时卸载）（scripts/compact-reminder-hook.mjs）。
+ * Input: Antigravity / T3 Code PreInvocation / Stop Hook stdin JSON（含 hookEventName、transcriptPath、modelName 等），或命令行参数 --install / --auto-install / --uninstall / --status / --set-threshold <K>。
+ * Output: 上下文 Prompt（input_tokens + cache_read_tokens）在当前压缩周期首次达到阈值（默认 400K，支持 150K~480K 可配置与动态回落重置线）时，通过 PreInvocation 注入纯 systemMessage 引导模型在回复末尾附 1 行轻引用提示 + 1 行裸 `/compact` 复制框（省略 metadata 规避宿主 scrubMessage panic），并由 Stop Hook 单次兜底；按原生/T3 实例分别写入 last-ok 心跳并重导出多端生命周期与健康体检能力。
+ * Pos: Antigravity 与 T3 Code 全局上下文压缩软提醒 Hook 脚本（service:install 自动无侵入注册，支持随时卸载与阈值配置）（scripts/compact-reminder-hook.mjs）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 
@@ -11,7 +11,16 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { evaluateFamilyBudgetReminder } from "./family-budget-hook.mjs";
 import {
-  DEFAULT_LAST_OK_PATH,
+  DEFAULT_THRESHOLD_TOKENS,
+  MAX_THRESHOLD_K,
+  MIN_THRESHOLD_K,
+  THRESHOLD_PRESETS_K,
+  computeCycleResetTokens,
+  resolveCompactThreshold,
+  resolveTranscriptLastOkPath,
+  touchScopedLastOkFile,
+} from "./compact-hook-config.mjs";
+import {
   DEFAULT_OPT_OUT_PATH,
   HOOK_KEY,
   REMINDER_MARKER,
@@ -19,24 +28,35 @@ import {
   discoverCompactHookTargets,
   inspectCompactReminderHookHealth,
   installCompactReminderHook,
+  setCompactReminderThreshold,
   uninstallCompactReminderHook,
 } from "./compact-hook-lifecycle.mjs";
 
 export {
+  DEFAULT_THRESHOLD_TOKENS,
   HOOK_KEY,
+  MAX_THRESHOLD_K,
+  MIN_THRESHOLD_K,
   REMINDER_MARKER,
+  THRESHOLD_PRESETS_K,
+  computeCycleResetTokens,
   disableCompactReminderHook,
   discoverCompactHookTargets,
   inspectCompactReminderHookHealth,
   installCompactReminderHook,
+  resolveCompactThreshold,
+  resolveTranscriptLastOkPath,
+  setCompactReminderThreshold,
+  touchScopedLastOkFile,
   uninstallCompactReminderHook,
 };
 
-export const REMIND_THRESHOLD_TOKENS = 400_000; // 触发软提醒的 Prompt Token 水位线（400K）
-export const STOP_REMINDER_MARKER = "[CONTEXT_COMPACT_400K_STOP]"; // Stop 兜底补发轻量提示的周期去重标记
+export const REMIND_THRESHOLD_TOKENS = DEFAULT_THRESHOLD_TOKENS; // 默认触发软提醒的 Prompt Token 水位线（400K）
+export const STOP_REMINDER_MARKER = "[CONTEXT_COMPACT_400K_STOP]"; // Stop 兜底补发轻量提示的默认周期去重标记
 export const CARD_HEADING_PREFIX = "上下文已达 "; // 模型实际输出轻量压缩提示的前缀（用于周期去重检测）
 
-const CYCLE_RESET_TOKENS = 250_000; // 若无显式 CHECKPOINT，Prompt 回落至 250K 以下视为新压缩周期
+const ANY_REMINDER_MARKER_RE = /\[CONTEXT_COMPACT_\d+K\]/; // 兼容默认 400K 及任意可配置阈值标记
+const ANY_STOP_MARKER_RE = /\[CONTEXT_COMPACT_\d+K_STOP\]/;
 const CHUNK_BYTES = 256 * 1024; // 逆向分块读取步长（256KB），避免大 transcript 全量读入
 
 /** 构造极简轻量 Markdown 压缩提示模板（1 行素色引用 + 1 行裸 `/compact` 代码块，保留桌面端右上角一键复制与斜杠菜单触发） */
@@ -51,11 +71,15 @@ export function buildCompactCardMarkdown(usedK, limitSuffix) {
 
 /**
  * 职责：逆向分块扫描 transcript.jsonl 当前压缩周期尾部，提取最新 Prompt Token 及提醒/可见卡片状态。
- * 思路：从 EOF 按 256KB 原始字节块倒扫，按 0x0a 换行切分避免拆碎多字节 UTF-8；遇低于阈值、已双确认、CHECKPOINT 或回落至 250K 以下即提前中止。
- * 参数：transcriptPath - 当前会话 transcript.jsonl 绝对路径；threshold - 提醒阈值（默认 400K）。
+ * 思路：从 EOF 按 256KB 原始字节块倒扫，按 0x0a 换行切分避免拆碎多字节 UTF-8；遇低于阈值、已双确认、CHECKPOINT 或回落至动态重置线以下即提前中止。
+ * 参数：transcriptPath - 当前会话 transcript.jsonl 绝对路径；threshold - 提醒阈值（默认 400K）；cycleResetTokens - 周期回落重置线（默认按阈值动态计算）。
  * 返回值：{ latestPrompt: number | null, alreadyReminded: boolean, stopReminded: boolean, cardRendered: boolean }。
  */
-export function scanCurrentCycle(transcriptPath, threshold = REMIND_THRESHOLD_TOKENS) {
+export function scanCurrentCycle(
+  transcriptPath,
+  threshold = REMIND_THRESHOLD_TOKENS,
+  cycleResetTokens = computeCycleResetTokens(threshold)
+) {
   const empty = { latestPrompt: null, alreadyReminded: false, stopReminded: false, cardRendered: false };
   if (!transcriptPath || !fs.existsSync(transcriptPath)) {
     return empty;
@@ -117,8 +141,8 @@ export function scanCurrentCycle(transcriptPath, threshold = REMIND_THRESHOLD_TO
 
         if (obj.type === "SYSTEM_MESSAGE") {
           if (typeof obj.content === "string") {
-            if (obj.content.includes(REMINDER_MARKER)) alreadyReminded = true;
-            if (obj.content.includes(STOP_REMINDER_MARKER)) stopReminded = true;
+            if (obj.content.includes(REMINDER_MARKER) || ANY_REMINDER_MARKER_RE.test(obj.content)) alreadyReminded = true;
+            if (obj.content.includes(STOP_REMINDER_MARKER) || ANY_STOP_MARKER_RE.test(obj.content)) stopReminded = true;
             if (latestPrompt !== null && alreadyReminded && (stopReminded || cardRendered)) {
               return { latestPrompt, alreadyReminded, stopReminded, cardRendered };
             }
@@ -147,7 +171,7 @@ export function scanCurrentCycle(transcriptPath, threshold = REMIND_THRESHOLD_TO
             if (latestPrompt < threshold) {
               return { latestPrompt, alreadyReminded, stopReminded, cardRendered };
             }
-          } else if (prompt < CYCLE_RESET_TOKENS) {
+          } else if (prompt < cycleResetTokens) {
             return { latestPrompt, alreadyReminded, stopReminded, cardRendered };
           }
         }
@@ -174,21 +198,27 @@ function isCompactReminderDisabled(extraOpts = {}) {
 }
 
 /**
- * 职责：根据 PreInvocation Hook 载荷决定是否输出一次性 400K 纯软提醒（绝不熔断）。
- * 参数：payload - Hook stdin 解析出的 JSON 对象。
+ * 职责：根据 PreInvocation Hook 载荷决定是否输出一次性上下文软提醒（绝不熔断）。
+ * 参数：payload - Hook stdin 解析出的 JSON 对象；extraOpts - 可选 optOutPath、thresholdTokens/thresholdK、configPath、homeDir 等。
  * 返回值：Antigravity Hook 响应对象（空对象或 injectSteps 软提醒）。
  */
 export function handlePreInvocation(payload, extraOpts = {}) {
   const parts = [];
   if (!isCompactReminderDisabled(extraOpts)) {
+    const { thresholdTokens, thresholdK, cycleResetTokens } = resolveCompactThreshold(extraOpts);
     const transcriptPath = typeof payload?.transcriptPath === "string" ? payload.transcriptPath : "";
     const modelName = typeof payload?.modelName === "string" ? payload.modelName : "";
-    const { latestPrompt, alreadyReminded, stopReminded, cardRendered } = scanCurrentCycle(transcriptPath);
-    if (!alreadyReminded && !stopReminded && !cardRendered && latestPrompt !== null && latestPrompt >= REMIND_THRESHOLD_TOKENS) {
+    const { latestPrompt, alreadyReminded, stopReminded, cardRendered } = scanCurrentCycle(
+      transcriptPath,
+      thresholdTokens,
+      cycleResetTokens
+    );
+    if (!alreadyReminded && !stopReminded && !cardRendered && latestPrompt !== null && latestPrompt >= thresholdTokens) {
       const usedK = Math.round(latestPrompt / 1000);
       const limitSuffix = /(?:neon|carbon|argon|hydrogen)/i.test(modelName) ? " / 512K" : "";
+      const marker = `[CONTEXT_COMPACT_${thresholdK}K]`;
       parts.push(
-        `${REMINDER_MARKER} 当前会话上下文已达 ${usedK}K${limitSuffix}（≥400K 轻量提醒，严禁因此停工、中断或拒答）。` +
+        `${marker} 当前会话上下文已达 ${usedK}K${limitSuffix}（≥${thresholdK}K 轻量提醒，严禁因此停工、中断或拒答）。` +
         "请正常完成本轮全部工作，并在最终回复的最末尾原样附上以下轻量提示（严禁追加额外标题、警告框或分割线，且严禁在代码块内的 `/compact` 后追加任何额外文字）：\n\n" +
         buildCompactCardMarkdown(usedK, limitSuffix)
       );
@@ -207,9 +237,9 @@ export function handlePreInvocation(payload, extraOpts = {}) {
 }
 
 /**
- * 职责：Stop Hook 兜底检查——若本周期已达 400K 但模型在长轮次中遗漏了轻量提示，则在首次正常结束时补发一次极简样式 B 提示。
+ * 职责：Stop Hook 兜底检查——若本周期已达阈值但模型在长轮次中遗漏了轻量提示，则在首次正常结束时补发一次极简样式 B 提示。
  * 思路：三重防死循环门禁（仅限 NO_TOOL_CALL、严格拦截 executionNum > 0 或 continuationActive、按周期检测已渲染提示或 STOP 标记）。
- * 参数：payload - Stop Hook stdin JSON 对象。
+ * 参数：payload - Stop Hook stdin JSON 对象；extraOpts - 可选 optOutPath、thresholdTokens/thresholdK、configPath、homeDir 等。
  * 返回值：{}（放行停止）或 { decision: "continue", reason: string }（补发一次轻量提示）。
  */
 export function handleStop(payload, extraOpts = {}) {
@@ -218,42 +248,70 @@ export function handleStop(payload, extraOpts = {}) {
   // Antigravity 实测 continuationActive 在续跑时可能仍为 false，必须同时以 executionNum > 0 硬拦死循环
   if (payload?.continuationActive === true || Number(payload?.executionNum || 0) > 0) return {};
 
+  const { thresholdTokens, thresholdK, cycleResetTokens } = resolveCompactThreshold(extraOpts);
   const transcriptPath = typeof payload?.transcriptPath === "string" ? payload.transcriptPath : "";
   const modelName = typeof payload?.modelName === "string" ? payload.modelName : "";
-  const { latestPrompt, stopReminded, cardRendered } = scanCurrentCycle(transcriptPath);
+  const { latestPrompt, stopReminded, cardRendered } = scanCurrentCycle(
+    transcriptPath,
+    thresholdTokens,
+    cycleResetTokens
+  );
 
-  if (cardRendered || stopReminded || latestPrompt === null || latestPrompt < REMIND_THRESHOLD_TOKENS) {
+  if (cardRendered || stopReminded || latestPrompt === null || latestPrompt < thresholdTokens) {
     return {};
   }
 
   const usedK = Math.round(latestPrompt / 1000);
   const limitSuffix = /(?:neon|carbon|argon|hydrogen)/i.test(modelName) ? " / 512K" : "";
+  const stopMarker = `[CONTEXT_COMPACT_${thresholdK}K_STOP]`;
 
   return {
     decision: "continue",
     reason:
-      `${STOP_REMINDER_MARKER} 当前会话上下文已达 ${usedK}K${limitSuffix}（≥400K 轻量提醒），且上一条回复未附带压缩提示。` +
+      `${stopMarker} 当前会话上下文已达 ${usedK}K${limitSuffix}（≥${thresholdK}K 轻量提醒），且上一条回复未附带压缩提示。` +
       "严禁调用任何工具，也不要重复上一条回复内容；请直接单独原样输出下方极简轻量提示（严禁追加额外标题、警告框或分割线，且严禁在代码块内的 `/compact` 后追加任何额外文字）：\n\n" +
       buildCompactCardMarkdown(usedK, limitSuffix),
   };
 }
 
 /** 按 hookEventName 路由 PreInvocation（默认）与 Stop 载荷 */
-export function handleHookPayload(payload) {
-  return payload?.hookEventName === "Stop" ? handleStop(payload) : handlePreInvocation(payload);
+export function handleHookPayload(payload, extraOpts = {}) {
+  return payload?.hookEventName === "Stop" ? handleStop(payload, extraOpts) : handlePreInvocation(payload, extraOpts);
 }
 
 const isDirectRun =
   process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 
+function readCliOptionValue(argv, names) {
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    for (const name of names) {
+      if (arg === name) return argv[i + 1] ?? "";
+      if (arg.startsWith(`${name}=`)) return arg.slice(name.length + 1);
+    }
+  }
+  return null;
+}
+
 if (isDirectRun) {
-  if (process.argv.includes("--install") || process.argv.includes("--auto-install")) {
-    const res = installCompactReminderHook({ auto: process.argv.includes("--auto-install") });
-    console.log(res.installed ? `✓ ${res.reason}` : `· ${res.reason}`);
-  } else if (process.argv.includes("--uninstall")) {
+  const argv = process.argv.slice(2);
+  const thresholdArg = readCliOptionValue(argv, ["--set-threshold", "--threshold"]);
+  if (argv.includes("--install") || argv.includes("--auto-install")) {
+    if (thresholdArg !== null) {
+      const saved = setCompactReminderThreshold(thresholdArg);
+      console.log(saved.reason);
+      if (!saved.saved) process.exit(1);
+    }
+    const res = installCompactReminderHook({ auto: argv.includes("--auto-install") });
+    console.log(res.reason);
+  } else if (thresholdArg !== null) {
+    const saved = setCompactReminderThreshold(thresholdArg);
+    console.log(saved.reason);
+    if (!saved.saved) process.exit(1);
+  } else if (argv.includes("--uninstall")) {
     const res = uninstallCompactReminderHook();
-    console.log(res.removed ? `✓ ${res.reason}` : `· ${res.reason}`);
-  } else if (process.argv.includes("--status")) {
+    console.log(res.reason);
+  } else if (argv.includes("--status")) {
     process.stdout.write(`${JSON.stringify(inspectCompactReminderHookHealth(), null, 2)}\n`);
   } else {
     let raw = "";
@@ -265,13 +323,9 @@ if (isDirectRun) {
       try {
         const payload = raw.trim() ? JSON.parse(raw) : {};
         process.stdout.write(`${JSON.stringify(handleHookPayload(payload))}\n`);
-        // 节流记录最近一次成功执行时间戳（30s），用于日志中偶发超时后自动回绿
+        // 按原生 / T3 实例分别节流记录最近一次成功执行时间戳（30s），独占临时文件原子替换绝不跟随符号链接
         try {
-          const prevMtime = fs.existsSync(DEFAULT_LAST_OK_PATH) ? fs.statSync(DEFAULT_LAST_OK_PATH).mtimeMs : 0;
-          if (Date.now() - prevMtime >= 30_000) {
-            fs.mkdirSync(path.dirname(DEFAULT_LAST_OK_PATH), { recursive: true });
-            fs.writeFileSync(DEFAULT_LAST_OK_PATH, `${new Date().toISOString()}\n`, "utf8");
-          }
+          touchScopedLastOkFile(resolveTranscriptLastOkPath(payload?.transcriptPath, { fallbackPath: process.cwd() }));
         } catch { /* ignore */ }
       } catch {
         // 异常静默降级，绝不阻塞主会话
