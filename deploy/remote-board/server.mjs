@@ -1,6 +1,6 @@
 /**
- * Input: Node 22 内置 http/fs/path/crypto/zlib 模块、./peerMerge.mjs、./peerStore.mjs、./snapshotOps.mjs、./familyStore.mjs、环境变量（VIEW_PASSWORD/PUSH_TOKEN/COOKIE_SECRET 及可选 ADMIN_PASSWORD/COOKIE_NAME/GCS_BUCKET/SNAPSHOT_FILE）、sw.js 与 dist/ 构建产物。
- * Output: 启动带口令门禁、SW 秒开 App Shell、增量快照接收（异步让出事件循环预热热视图入缓存）、实时官方 liveQuota 叠加只读周校准、1~N 人家庭拼车分摊与成员令牌管控及非阻塞双模式持久化（GCP GCS 或 VPS 本地磁盘）的 MiTok 远程看板 HTTP 服务。
+ * Input: Node 22 内置 http/fs/path/crypto/zlib 模块、./peerMerge.mjs、./peerStore.mjs、./snapshotOps.mjs、./familyStore.mjs、环境变量（VIEW_PASSWORD/PUSH_TOKEN/COOKIE_SECRET 及可选 ADMIN_PASSWORD/COOKIE_NAME/PEER_LABEL_OVERRIDES/GCS_BUCKET/SNAPSHOT_FILE）、sw.js 与 dist/ 构建产物。
+ * Output: 启动带口令门禁、SW 秒开 App Shell、增量快照接收（异步让出事件循环预热热视图入缓存）、实时官方 liveQuota 叠加只读周校准、服务端副机别名覆写、1~N 人家庭拼车分摊与成员令牌管控及非阻塞双模式持久化（GCP GCS 或 VPS 本地磁盘）的 MiTok 远程看板 HTTP 服务。
  * Pos: 可直接部署至 GCP Cloud Run 或任意自有 VPS/Docker 的通用脱敏远程看板服务端模板（deploy/remote-board/server.mjs）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -164,6 +164,7 @@ const peerStore = createPeerLedgerStore({
   diskFile: path.join(path.dirname(SNAPSHOT_FILE), "peer-ledgers.json.gz"), getGcpToken: getGcpAccessToken,
   forceAnonymize: process.env.PEER_FORCE_ANONYMIZE === "1" || process.env.PEER_FORCE_ANONYMIZE === "true",
   maxDays: Math.max(0, Number(process.env.PEER_MAX_DAYS || 0) || 0),
+  labelOverrides: process.env.PEER_LABEL_OVERRIDES || "",
 });
 const familyStore = createFamilyStore({
   gcsBucket: GCS_BUCKET, gcsObject: String(process.env.GCS_FAMILY_OBJECT || "family-config.json.gz").trim(),
@@ -645,7 +646,7 @@ const server = http.createServer(async (req, res) => {
           sendJson(res, 429, { ok: false, throttled: true, retryAfterSec, error: `刷新过于频繁，请 ${retryAfterSec} 秒后再试` }, req, { "Retry-After": String(retryAfterSec) });
           return;
         }
-        const cleanSrc = sourceParam === "all" || sourceParam.startsWith("peer:") ? "" : sourceParam.slice(0, 64);
+        const cleanSrc = sourceParam === "all" || sourceParam.startsWith("peer:") || sourceParam.startsWith("pi:") || sourceParam.includes(":pi:") ? "" : sourceParam.slice(0, 64);
         quotaCmd = { id: crypto.randomBytes(6).toString("hex"), source: cleanSrc, requestedAt: now, status: "pending" };
         sendJson(res, 200, { ok: true, queued: true, requestId: quotaCmd.id }, req);
         return;

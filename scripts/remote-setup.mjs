@@ -169,6 +169,7 @@ function deployGcpFromConfig(cfg) {
     GCS_OBJECT: cfg.GCS_OBJECT || "snapshot-full.json.gz",
     ...(cfg.COOKIE_NAME ? { COOKIE_NAME: cfg.COOKIE_NAME } : {}),
     ...(cfg.ADMIN_PASSWORD ? { ADMIN_PASSWORD: cfg.ADMIN_PASSWORD } : {}),
+    ...(cfg.PEER_LABEL_OVERRIDES ? { PEER_LABEL_OVERRIDES: cfg.PEER_LABEL_OVERRIDES } : {}),
   });
   try {
     fs.writeFileSync(envFile, envYaml, { encoding: "utf8", mode: 0o600 });

@@ -22,3 +22,5 @@
 - `fastBoot.test.ts`｜远程看板轻量高速首屏（剥离同源 `crossorigin` 消除 Safari 双 TLS 握手、保持外链 CSS 不膨胀 HTML、轻量 Brotli `GET /`、单源 ETag 规范去重、远程 `GET /api/calibrations` 实时 `liveQuota` 叠加、本地 aggregator 自动刷盘更新周校准与早启动 fetch 不匹配自动中止）回归测试
 - `incrementalScan.test.ts`｜`transcript.jsonl` 增量尾部/半行/截断解析、SQLite `gen_metadata` 主键尾部增量扫描、`GET /api/sources?lite=1` 与根静态 PNG `ETag`/304 缓存回归测试
 - `resetCrowdSync.test.ts`｜本机官方 `live-quota` 锚点优先覆盖 18h 公共偏移、远端/共建重置表 12h 择早归并，以及 Supabase 全网共建重置日历匿名拉取与已登录脱敏上报单测
+- `piSource.test.ts`｜Pi `google-ai-ultra` 只读 JSONL 采集、严格排除 `qwen4` 与 0-token 报错、四模型 Gemini 4 官方牌价估算、增量与磁盘持久化缓存、零凭证读取、严格拆源不并入 Antigravity 周池及脱敏 `peer-push` 载荷单测
+- `peerLabelOverrides.test.ts`｜远程看板服务端 `PEER_LABEL_OVERRIDES` 别名映射解析、`upsert`/`applyDelta` 覆写与 `rawRevision` 兼容、映射变更触发 `epoch`/`revision`/`ETag` 更新防 304 漏拉，以及云端直合引擎 Pi 源隔离单测

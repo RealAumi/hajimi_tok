@@ -1,13 +1,14 @@
 /**
- * Input: Node 22 内置 crypto/fs/path/zlib 模块与副机上报的脱敏 PeerLedgerPayload / Delta 载荷。
+ * Input: Node 22 内置 crypto/fs/path/zlib 模块、./peerLabelOverrides.mjs 与副机上报的脱敏 PeerLedgerPayload / Delta 载荷。
  * Output: 导出 sanitizePeerId、createPeerLedgerStore、handlePeerLedgerRoute、findPeerConversationDetail、getClientIp、encodeStorageJson 与共享 GCS/磁盘原子存储及安全解压/解码工具。
- * Pos: 远程看板副机账本存储与双向增量同步协议层（deploy/remote-board/peerStore.mjs）。
+ * Pos: 远程看板副机账本存储与双向增量同步协议层（deploy/remote-board/peerStore.mjs，支持服务端 PEER_LABEL_OVERRIDES 别名覆写与 Pi 源 kind 透传）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
+import { applyOverridesToPeerState, computeEffectivePeerRevision, parsePeerLabelOverrides, resolveEffectivePeerLabel, rewriteAccountsForPeerLabel } from "./peerLabelOverrides.mjs";
 
 const PEER_TTL_MS = 120_000;
 export const MAX_NETWORK_GUNZIP_BYTES = 64 * 1024 * 1024;
@@ -281,24 +282,23 @@ function stampNormalizedAccounts(accounts, peerLabel, { forceAnonymize = false, 
   });
 }
 
-function computePeersRevision(peersMap) {
+function computePeersRevision(peersMap, overridesSig = "") {
   const keys = Object.keys(peersMap || {}).sort();
   if (keys.length === 0) return "";
-  return crypto
-    .createHash("sha1")
-    .update(keys.map((k) => `${k}:${peersMap[k]?.revision || ""}`).join("|"))
-    .digest("hex")
-    .slice(0, 16);
+  const base = keys.map((k) => `${k}:${peersMap[k]?.revision || ""}`).join("|");
+  return crypto.createHash("sha1").update(overridesSig ? `${base}#${overridesSig}` : base).digest("hex").slice(0, 16);
 }
 
-function ensureStateShape(raw, fallbackEpoch = "") {
+function ensureStateShape(raw, fallbackEpoch = "", overrides = null) {
   const peers = raw && typeof raw === "object" && raw.peers && typeof raw.peers === "object" ? raw.peers : {};
   const hasPeers = Object.keys(peers).length > 0;
   const epoch = typeof raw?.epoch === "string" && raw.epoch ? raw.epoch : fallbackEpoch || crypto.randomBytes(4).toString("hex");
+  const baseEpoch = typeof raw?.baseEpoch === "string" && raw.baseEpoch ? raw.baseEpoch : undefined;
   const parsedSeq = Number(raw?.seq);
   const seq = Number.isInteger(parsedSeq) && parsedSeq > 0 ? parsedSeq : hasPeers ? 1 : 0;
   const revision = typeof raw?.revision === "string" ? raw.revision : computePeersRevision(peers);
-  return { epoch, seq, revision, peers };
+  const shaped = { ...(baseEpoch ? { baseEpoch } : {}), epoch, seq, revision, peers };
+  return overrides ? applyOverridesToPeerState(shaped, overrides, computePeersRevision) : shaped;
 }
 
 /** 从副机账本集合中按 conversationId 查找原始脱敏会话详情（含完整 steps[]，已剥离内部 _seq/_sig） */
@@ -359,8 +359,9 @@ function buildPeerGetResponse(state, reqUrl) {
   const cleanPeers = {};
   for (const [pid, peer] of Object.entries(state.peers || {})) {
     if (!peer || !Array.isArray(peer.accounts)) continue;
+    const { rawRevision: _rr, ...wirePeer } = peer;
     cleanPeers[pid] = {
-      ...peer,
+      ...wirePeer,
       accounts: peer.accounts.map((acc) => ({
         ...acc,
         conversations: (Array.isArray(acc.conversations) ? acc.conversations : []).map(stripInternalConvMeta),
@@ -453,15 +454,11 @@ function isValidPeerStoreData(parsed) {
 
 /** 创建支持 GCS / 本地磁盘双模式持久化的副机账本存储管理器（支持上传 Delta Upsert 与下载 Delta Pull 序号追踪） */
 export function createPeerLedgerStore({
-  gcsBucket,
-  gcsObject = "peer-ledgers.json.gz",
-  diskFile,
-  getGcpToken,
-  forceAnonymize = false,
-  maxDays = 0,
-  maxStorageBytes = MAX_STORAGE_JSON_BYTES,
+  gcsBucket, gcsObject = "peer-ledgers.json.gz", diskFile, getGcpToken,
+  forceAnonymize = false, maxDays = 0, maxStorageBytes = MAX_STORAGE_JSON_BYTES, labelOverrides = "",
 }) {
-  let cache = ensureStateShape({});
+  const overrides = parsePeerLabelOverrides(labelOverrides);
+  let cache = ensureStateShape({}, "", overrides);
   let loadedAt = 0;
   let ready = !gcsBucket && !diskFile;
   let loadingPromise = null;
@@ -512,9 +509,10 @@ export function createPeerLedgerStore({
     const p = readFromStorage(useIfNotMatch)
       .then((res) => {
         if (res.ok && startVer === writeVersion) {
+          const fbEpoch = cache.baseEpoch || cache.epoch;
           if (res.notModified) { loadedAt = Date.now(); }
-          else if (res.empty) { cache = ensureStateShape({}, cache.epoch); if (res.generation != null) gcsGeneration = res.generation; ready = true; loadedAt = Date.now(); }
-          else if (isValidPeerStoreData(res.data)) { cache = ensureStateShape(res.data, cache.epoch); if (res.generation != null) gcsGeneration = res.generation; ready = true; loadedAt = Date.now(); }
+          else if (res.empty) { cache = ensureStateShape({}, fbEpoch, overrides); if (res.generation != null) gcsGeneration = res.generation; ready = true; loadedAt = Date.now(); }
+          else if (isValidPeerStoreData(res.data)) { cache = ensureStateShape(res.data, fbEpoch, overrides); if (res.generation != null) gcsGeneration = res.generation; ready = true; loadedAt = Date.now(); }
         }
         return { ok: res.ok, state: cache };
       })
@@ -547,7 +545,7 @@ export function createPeerLedgerStore({
         if ((gcsBucket || diskFile) && !ready) {
           return { ok: false, status: 503, persisted: false, error: "Peer store temporarily unavailable" };
         }
-        const cur = ensureStateShape(curRaw, cache.epoch);
+        const cur = ensureStateShape(curRaw, cache.baseEpoch || cache.epoch, overrides);
         const built = buildNext(cur);
         if (built.errorResult) return built.errorResult;
         const writeRes = await writeToStorage(built.nextState, gcsGeneration);
@@ -575,62 +573,50 @@ export function createPeerLedgerStore({
     },
     upsert(payload) {
       const peerId = sanitizePeerId(payload.peerId);
-      const label = String(payload.label || peerId).trim().slice(0, 64);
+      const overrideLabel = overrides.map[peerId] || "";
+      const label = resolveEffectivePeerLabel(peerId, payload.label, overrides.map);
       return runMutation((cur) => {
-        const nextSeq = cur.seq + 1;
-        const baseSeq = cur.seq > 0 ? cur.seq : 1;
+        const nextSeq = cur.seq + 1, baseSeq = cur.seq > 0 ? cur.seq : 1;
         const prevAccounts = cur.peers?.[peerId]?.accounts || [];
-        const cleanAccounts = stampNormalizedAccounts(payload.accounts, label, { forceAnonymize, maxDays, prevAccounts, seq: nextSeq, baseSeq });
+        const srcAccounts = rewriteAccountsForPeerLabel(payload.accounts, overrideLabel, payload.label);
+        const cleanAccounts = stampNormalizedAccounts(srcAccounts, label, { forceAnonymize, maxDays, prevAccounts, seq: nextSeq, baseSeq });
+        const rawRevision = String(payload.revision || crypto.randomBytes(6).toString("hex"));
+        const peerRevision = computeEffectivePeerRevision(rawRevision, overrideLabel);
         const nextPeers = {
           ...cur.peers,
-          [peerId]: {
-            schemaVersion: 1,
-            peerId,
-            label,
-            revision: String(payload.revision || crypto.randomBytes(6).toString("hex")),
-            syncedAt: payload.syncedAt || new Date().toISOString(),
-            receivedAt: new Date().toISOString(),
-            accounts: cleanAccounts,
-          },
+          [peerId]: { schemaVersion: 1, peerId, label, ...(overrideLabel ? { rawRevision } : {}), revision: peerRevision, syncedAt: payload.syncedAt || new Date().toISOString(), receivedAt: new Date().toISOString(), accounts: cleanAccounts },
         };
-        const nextRev = computePeersRevision(nextPeers);
+        const nextRev = computePeersRevision(nextPeers, overrides.sig);
         return {
-          nextState: { epoch: cur.epoch, seq: nextSeq, revision: nextRev, peers: nextPeers },
-          response: { ok: true, mode: "full", peerId, epoch: cur.epoch, seq: nextSeq, revision: nextRev, peerRevision: nextPeers[peerId].revision, peerCount: Object.keys(nextPeers).length },
+          nextState: { ...(cur.baseEpoch ? { baseEpoch: cur.baseEpoch } : {}), epoch: cur.epoch, seq: nextSeq, revision: nextRev, peers: nextPeers },
+          response: { ok: true, mode: "full", peerId, epoch: cur.epoch, seq: nextSeq, revision: nextRev, peerRevision, peerCount: Object.keys(nextPeers).length },
         };
       });
     },
     applyDelta(payload) {
       const peerId = sanitizePeerId(payload.peerId);
+      const overrideLabel = overrides.map[peerId] || "";
       return runMutation((cur) => {
         const prevPeer = cur.peers?.[peerId];
-        if (!prevPeer || !payload.baseRevision || prevPeer.revision !== payload.baseRevision) {
+        const prevBaseRev = prevPeer?.rawRevision || prevPeer?.revision;
+        if (!prevPeer || !payload.baseRevision || prevBaseRev !== payload.baseRevision) {
           return {
             errorResult: { ok: false, status: 409, needFull: true, reason: prevPeer ? "revision_mismatch" : "no_base", serverPeerRevision: prevPeer?.revision || null },
           };
         }
-        const label = String(payload.label || prevPeer.label || peerId).trim().slice(0, 64);
+        const label = resolveEffectivePeerLabel(peerId, payload.label || prevPeer.label, overrides.map);
         const prevAccBySource = new Map((prevPeer.accounts || []).map((a) => [a.sourceId, a]));
         const removedAccSet = new Set(Array.isArray(payload.removedAccountSources) ? payload.removedAccountSources : []);
-        let upserted = 0;
-        let removed = 0;
-
+        let upserted = 0, removed = 0;
         for (const patch of Array.isArray(payload.accounts) ? payload.accounts : []) {
           if (!patch || !patch.sourceId) continue;
           const prevAcc = prevAccBySource.get(patch.sourceId);
           const convMap = new Map((prevAcc?.conversations || []).map((c) => [c.conversationId, c]));
-          for (const id of Array.isArray(patch.removeIds) ? patch.removeIds : []) {
-            if (convMap.delete(id)) removed += 1;
-          }
-          for (const c of Array.isArray(patch.upsert) ? patch.upsert : []) {
-            if (!c || !c.conversationId) continue;
-            convMap.set(c.conversationId, c);
-            upserted += 1;
-          }
+          for (const id of Array.isArray(patch.removeIds) ? patch.removeIds : []) { if (convMap.delete(id)) removed += 1; }
+          for (const c of Array.isArray(patch.upsert) ? patch.upsert : []) { if (!c || !c.conversationId) continue; convMap.set(c.conversationId, c); upserted += 1; }
           const mergedAcc = {
-            ...(prevAcc || {}),
-            sourceId: patch.sourceId,
-            label: patch.label ?? prevAcc?.label ?? patch.sourceId,
+            ...(prevAcc || {}), sourceId: patch.sourceId, label: patch.label ?? prevAcc?.label ?? patch.sourceId,
+            ...(patch.kind !== undefined ? { kind: patch.kind } : {}),
             ...(patch.accountKey !== undefined ? { accountKey: patch.accountKey } : {}),
             ...(patch.targetSourceId !== undefined ? { targetSourceId: patch.targetSourceId } : {}),
             ...(Number.isFinite(patch.lifetimeTotalTokens) ? { lifetimeTotalTokens: patch.lifetimeTotalTokens } : {}),
@@ -643,32 +629,18 @@ export function createPeerLedgerStore({
           prevAccBySource.set(patch.sourceId, mergedAcc);
         }
         for (const sid of removedAccSet) prevAccBySource.delete(sid);
-
-        const nextSeq = cur.seq + 1;
-        const baseSeq = cur.seq > 0 ? cur.seq : 1;
-        const cleanAccounts = stampNormalizedAccounts([...prevAccBySource.values()], label, {
-          forceAnonymize,
-          maxDays,
-          prevAccounts: prevPeer.accounts || [],
-          seq: nextSeq,
-          baseSeq,
-        });
-        const peerRevision = String(payload.nextRevision || crypto.randomBytes(6).toString("hex"));
+        const nextSeq = cur.seq + 1, baseSeq = cur.seq > 0 ? cur.seq : 1;
+        const srcAccounts = rewriteAccountsForPeerLabel([...prevAccBySource.values()], overrideLabel, payload.label || prevPeer.label);
+        const cleanAccounts = stampNormalizedAccounts(srcAccounts, label, { forceAnonymize, maxDays, prevAccounts: prevPeer.accounts || [], seq: nextSeq, baseSeq });
+        const rawRevision = String(payload.nextRevision || crypto.randomBytes(6).toString("hex"));
+        const peerRevision = computeEffectivePeerRevision(rawRevision, overrideLabel);
         const nextPeers = {
           ...cur.peers,
-          [peerId]: {
-            schemaVersion: 1,
-            peerId,
-            label,
-            revision: peerRevision,
-            syncedAt: payload.syncedAt || new Date().toISOString(),
-            receivedAt: new Date().toISOString(),
-            accounts: cleanAccounts,
-          },
+          [peerId]: { schemaVersion: 1, peerId, label, ...(overrideLabel ? { rawRevision } : {}), revision: peerRevision, syncedAt: payload.syncedAt || new Date().toISOString(), receivedAt: new Date().toISOString(), accounts: cleanAccounts },
         };
-        const nextRev = computePeersRevision(nextPeers);
+        const nextRev = computePeersRevision(nextPeers, overrides.sig);
         return {
-          nextState: { epoch: cur.epoch, seq: nextSeq, revision: nextRev, peers: nextPeers },
+          nextState: { ...(cur.baseEpoch ? { baseEpoch: cur.baseEpoch } : {}), epoch: cur.epoch, seq: nextSeq, revision: nextRev, peers: nextPeers },
           response: { ok: true, mode: "delta", peerId, epoch: cur.epoch, seq: nextSeq, revision: nextRev, peerRevision, upserted, removed, peerCount: Object.keys(nextPeers).length },
         };
       });
@@ -680,9 +652,9 @@ export function createPeerLedgerStore({
         const existed = peerId in nextPeers;
         delete nextPeers[peerId];
         const nextSeq = existed ? cur.seq + 1 : cur.seq;
-        const nextRev = computePeersRevision(nextPeers);
+        const nextRev = computePeersRevision(nextPeers, overrides.sig);
         return {
-          nextState: { epoch: cur.epoch, seq: nextSeq, revision: nextRev, peers: nextPeers },
+          nextState: { ...(cur.baseEpoch ? { baseEpoch: cur.baseEpoch } : {}), epoch: cur.epoch, seq: nextSeq, revision: nextRev, peers: nextPeers },
           response: { ok: true, peerId, existed, epoch: cur.epoch, seq: nextSeq, peerCount: Object.keys(nextPeers).length },
         };
       });
